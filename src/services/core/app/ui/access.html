@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>知识库</title>
+  <link rel="stylesheet" href="/ui/style.css" />
+  <style>
+    .access-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+    .access-page form { width: min(360px, 100%); display: grid; gap: 12px; padding: 24px; }
+    .access-page__error { margin: 0; color: #c2410c; }
+  </style>
+</head>
+<body>
+  <main class="access-page">
+    <form id="access-form" class="card">
+      <label for="access-token">访问令牌</label>
+      <input id="access-token" class="set-input" type="password" autocomplete="off" required />
+      <p id="access-error" class="access-page__error" role="alert" hidden></p>
+      <button class="btn btn--primary" type="submit">进入</button>
+    </form>
+  </main>
+  <script>
+    /* 11-25 R15：远程设备在此输入访问令牌，换取 HttpOnly 会话 Cookie。
+       扫码进入时令牌在 # 之后，不会随请求发给服务器，读取后立即从地址栏清除。 */
+    (() => {
+      "use strict";
+      const form = document.getElementById("access-form");
+      const input = document.getElementById("access-token");
+      const error = document.getElementById("access-error");
+      async function submit(token) {
+        error.hidden = true;
+        const response = await fetch("/api/v1/access/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        }).catch(() => null);
+        if (response && response.status === 204) {
+          window.location.replace("/");
+          return;
+        }
+        error.textContent = response && response.status === 401 ? "令牌不正确" : "无法连接到知识库";
+        error.hidden = false;
+      }
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void submit(input.value.trim());
+      });
+      const fromLink = new URLSearchParams(window.location.hash.slice(1)).get("token");
+      if (fromLink) {
+        history.replaceState(null, "", window.location.pathname);
+        input.value = fromLink;
+        void submit(fromLink);
+      }
+    })();
+  </script>
+</body>
+</html>

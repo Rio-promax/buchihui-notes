@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.17763.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>LoginShell</AssemblyName>
+    <RootNamespace>LoginShell</RootNamespace>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <OutputPath>../../../local/desktop-shell/bin/$(Configuration)/</OutputPath>
+    <Version>0.3.0</Version>
+    <ApplicationIcon>ProductIcon.ico</ApplicationIcon>
+    <Product>天南笔记</Product>
+    <AssemblyTitle>天南笔记</AssemblyTitle>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="ProductIcon.ico" LogicalName="LoginShell.ProductIcon.ico" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4191.47" />
+  </ItemGroup>
+
+</Project>

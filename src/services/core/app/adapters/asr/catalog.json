@@ -1,0 +1,267 @@
+{
+  "sources": {
+    "model_base": "https://hf-mirror.com",
+    "wheel_base": "https://pypi.tuna.tsinghua.edu.cn/simple"
+  },
+  "runtime": {
+    "faster-whisper": {
+      "abi": "cp312-win_amd64",
+      "estimated_size_bytes": 91260481,
+      "packages": [
+        "anyio",
+        "av",
+        "click",
+        "colorama",
+        "ctranslate2",
+        "faster-whisper",
+        "filelock",
+        "flatbuffers",
+        "fsspec",
+        "h11",
+        "hf-xet",
+        "httpcore2",
+        "httpx2",
+        "huggingface_hub",
+        "idna",
+        "numpy",
+        "onnxruntime",
+        "packaging",
+        "protobuf",
+        "PyYAML",
+        "tokenizers",
+        "tqdm",
+        "truststore",
+        "typing_extensions"
+      ],
+      "wheels": [
+        {
+          "filename": "anyio-4.16.0-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl",
+          "sha256": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026",
+          "size": 134521
+        },
+        {
+          "filename": "av-19.0.2-cp312-abi3-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/32/5a/743a83666ded197df8b9957e2800bef9a39d52b23be2ca211bbd14b5fb22/av-19.0.2-cp312-abi3-win_amd64.whl",
+          "sha256": "3ce5a1d7b916d13c16ac58f1756f0fee4af2d53f02bc1403e18550b50d375a22",
+          "size": 28150949
+        },
+        {
+          "filename": "click-8.5.1-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl",
+          "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+          "size": 126163
+        },
+        {
+          "filename": "colorama-0.4.6-py2.py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl",
+          "sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+          "size": 25335
+        },
+        {
+          "filename": "ctranslate2-4.9.1-cp312-cp312-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/b0/d5/2c4ce0e6fc0203d64009aaa4b58ca6da877597d42d1c16054082735bba1f/ctranslate2-4.9.1-cp312-cp312-win_amd64.whl",
+          "sha256": "627aeb62a3a5a27266f9ebae820189c12eea8db713c8c202ea331c9ec47effcf",
+          "size": 23105665
+        },
+        {
+          "filename": "faster_whisper-1.2.1-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/05/99/49ee85903dee060d9f08297b4a342e5e0bcfca2f027a07b4ee0a38ab13f9/faster_whisper-1.2.1-py3-none-any.whl",
+          "sha256": "79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7",
+          "size": 1118909
+        },
+        {
+          "filename": "filelock-4.3.1-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/53/7b/678c8fbd372ff96375ac0bbdd20b78f20ef8ba6ca5966c49548fa5886557/filelock-4.3.1-py3-none-any.whl",
+          "sha256": "79e43df8e9fe509cd83a3899a7c186c8077cbbe4d200a1ed3705c2f3bb6bc487",
+          "size": 244559
+        },
+        {
+          "filename": "flatbuffers-25.12.19-py2.py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/e8/2d/d2a548598be01649e2d46231d151a6c56d10b964d94043a335ae56ea2d92/flatbuffers-25.12.19-py2.py3-none-any.whl",
+          "sha256": "7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4",
+          "size": 26661
+        },
+        {
+          "filename": "fsspec-2026.9.0-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl",
+          "sha256": "8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f",
+          "size": 221738
+        },
+        {
+          "filename": "h11-0.16.0-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl",
+          "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+          "size": 37515
+        },
+        {
+          "filename": "hf_xet-1.8.0-cp38-abi3-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/97/4d/2c76a992b370ff77d0b5219275779f8c9a7dabb8ee649deb265dfed84d0f/hf_xet-1.8.0-cp38-abi3-win_amd64.whl",
+          "sha256": "92188598dedc1e1f5609bd718d4db8687a6c89915553912571e2f587892eecec",
+          "size": 3911559
+        },
+        {
+          "filename": "httpcore2-2.16.2-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/2a/e8/009c347feac27f8960605aa98d55ed263b5870dd4fd80b82fd1d00d5716c/httpcore2-2.16.2-py3-none-any.whl",
+          "sha256": "16051ae2a42f776007543f32de9349a317b23d2cbb4e1456b4bac0e88b87419a",
+          "size": 85551
+        },
+        {
+          "filename": "httpx2-2.16.2-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/77/de/8c4306a3d6aa2495111986addf33a9e561eff4c47552e4c4b9251160d0ad/httpx2-2.16.2-py3-none-any.whl",
+          "sha256": "f05c13aade4c45dbf1c9060647a1058f0acad62398fad96e741269edb33d46f5",
+          "size": 97893
+        },
+        {
+          "filename": "huggingface_hub-2.4.0-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/d4/55/ff47f1b082ecf5f43f4bc1e3b932d68eead171dabbbd1a92666c686301d7/huggingface_hub-2.4.0-py3-none-any.whl",
+          "sha256": "42ecfd93ede47bdd333daebbf66a32d7bfe2e18752754fe4d2d4f98a0179d801",
+          "size": 857021
+        },
+        {
+          "filename": "idna-3.20-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/58/a2/bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8/idna-3.20-py3-none-any.whl",
+          "sha256": "ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c",
+          "size": 69583
+        },
+        {
+          "filename": "numpy-2.5.5-cp312-cp312-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/d1/71/b1ce51834c21020d189332979d38ba7350eb6cd7ca8c8ec424a663b0ca6f/numpy-2.5.5-cp312-cp312-win_amd64.whl",
+          "sha256": "919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30",
+          "size": 12580189
+        },
+        {
+          "filename": "onnxruntime-1.32.0-cp312-cp312-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl",
+          "sha256": "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40",
+          "size": 16698767
+        },
+        {
+          "filename": "packaging-26.4-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+          "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+          "size": 140049
+        },
+        {
+          "filename": "protobuf-7.36.2-cp310-abi3-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/8a/55/b77bda4e5e5f5971fb51b07663694690e9afdb9402136c16a522bd621cad/protobuf-7.36.2-cp310-abi3-win_amd64.whl",
+          "sha256": "a300819d441e078a5608c0d3c709796bb548136058fda017ae51d425b44fd353",
+          "size": 456514
+        },
+        {
+          "filename": "pyyaml-6.0.4-cp312-cp312-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/a3/95/307a6ceafbad9a08300743d19329c31726224e583e05c4fe5358522ba283/pyyaml-6.0.4-cp312-cp312-win_amd64.whl",
+          "sha256": "131d11bd9b60d705a6388366d77ed67850995a4d2be85fe149785a257c17e531",
+          "size": 154452
+        },
+        {
+          "filename": "tokenizers-0.23.3-cp310-abi3-win_amd64.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/d1/6c/24f074c9a0efb98e61b20aafe6b2641922d5db24e447d5d6daffd9e17555/tokenizers-0.23.3-cp310-abi3-win_amd64.whl",
+          "sha256": "1f0823bb00c5fdc98e487354d54dd55a03848d61a1a0bf29a68c77f24f3b26c3",
+          "size": 2872101
+        },
+        {
+          "filename": "tqdm-4.70.1-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl",
+          "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+          "size": 80199
+        },
+        {
+          "filename": "truststore-0.10.5-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl",
+          "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c",
+          "size": 19017
+        },
+        {
+          "filename": "typing_extensions-4.16.0-py3-none-any.whl",
+          "url": "https://pypi.tuna.tsinghua.edu.cn/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+          "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+          "size": 45571
+        }
+      ],
+      "version": "1.2.1"
+    }
+  },
+  "models": [
+    {
+      "id": "small",
+      "label": "Whisper Small",
+      "repo_id": "Systran/faster-whisper-small",
+      "size": "约 486 MB",
+      "languages": "99 种语言",
+      "description": "适合普通电脑先试用，中文和多语言可用。",
+      "estimated_size_bytes": 509607936,
+      "memory_required_mb": 1200,
+      "speed": "较快",
+      "quality": "中等",
+      "device_requirements": "CPU 可运行；建议 4 GB 可用内存",
+      "revision": "main",
+      "license": "MIT",
+      "files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    },
+    {
+      "id": "base",
+      "label": "Whisper Base",
+      "repo_id": "Systran/faster-whisper-base",
+      "size": "约 145 MB",
+      "languages": "99 种语言",
+      "description": "资源占用较低，适合已有缓存和普通电脑快速试用。",
+      "estimated_size_bytes": 152043520,
+      "memory_required_mb": 800,
+      "speed": "快",
+      "quality": "基础",
+      "device_requirements": "CPU 可运行；建议 4 GB 可用内存",
+      "revision": "main",
+      "license": "MIT",
+      "files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    },
+    {
+      "id": "medium",
+      "label": "Whisper Medium",
+      "repo_id": "Systran/faster-whisper-medium",
+      "size": "约 1.53 GB",
+      "languages": "99 种语言",
+      "description": "准确率和资源占用的平衡选项。",
+      "estimated_size_bytes": 1604321280,
+      "memory_required_mb": 2600,
+      "speed": "中等",
+      "quality": "较高",
+      "device_requirements": "CPU 可运行；建议 8 GB 可用内存",
+      "revision": "main",
+      "license": "MIT",
+      "files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    },
+    {
+      "id": "large-v3-turbo",
+      "label": "Whisper Large-v3 Turbo",
+      "repo_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+      "size": "约 1.62 GB",
+      "languages": "99 种语言",
+      "description": "多语言高质量与较快速度，优先推荐有较大内存的电脑。",
+      "estimated_size_bytes": 1698693120,
+      "memory_required_mb": 3200,
+      "speed": "较快",
+      "quality": "高",
+      "device_requirements": "建议 8 GB 可用内存；GPU 可加速",
+      "revision": "main",
+      "license": "MIT",
+      "files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    },
+    {
+      "id": "large-v3",
+      "label": "Whisper Large-v3",
+      "repo_id": "Systran/faster-whisper-large-v3",
+      "size": "约 3.09 GB",
+      "languages": "100 种语言",
+      "description": "质量优先的多语言模型，CPU 运行较慢且占用内存较高。",
+      "estimated_size_bytes": 3240099840,
+      "memory_required_mb": 5200,
+      "speed": "较慢",
+      "quality": "最高",
+      "device_requirements": "建议 16 GB 可用内存；GPU 更合适",
+      "revision": "main",
+      "license": "MIT",
+      "files": ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    }
+  ]
+}
