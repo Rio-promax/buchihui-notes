@@ -6,7 +6,7 @@
 
 ### Windows x64 免环境安装包（v0.3.0）
 
-[直接下载天南笔记 Windows x64 安装包](https://github.com/Rio-promax/tiannan-notes/releases/download/v0.3.0/tiannan-notes-setup-v0.3.0-win-x64.exe)
+[直接下载天南笔记 Windows x64 安装包](https://github.com/Rio-promax/buchihui-notes/releases/download/v0.3.0/tiannan-notes-setup-v0.3.0-win-x64.exe)
 
 - 安装包约 116.2 MiB（约 121.8 MB），自带 Python 运行环境及依赖、FFmpeg/FFprobe 和自包含 .NET 桌面运行环境。
 - Windows x64 用户无需预装 Python、.NET 或 FFmpeg，下载后运行安装器即可。
@@ -14,7 +14,7 @@
 
 ### 源码包
 
-[下载当前 main 源码 ZIP](https://github.com/Rio-promax/tiannan-notes/archive/refs/heads/main.zip)
+[下载当前 main 源码 ZIP](https://github.com/Rio-promax/buchihui-notes/archive/refs/heads/main.zip)
 
 下载源码 ZIP 本身无需安装运行环境。仓库源码约 4.6 MiB、334 个文件；运行和开发源码需要配置对应环境：
 
