@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,13 +40,17 @@ def retention_report(
             if not directory.is_dir():
                 continue
             for path in directory.rglob("*"):
-                if not path.is_file() or path.is_symlink():
+                try:
+                    file_stat = path.lstat()
+                except OSError:
                     continue
-                modified = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+                if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+                    continue
+                modified = datetime.fromtimestamp(file_stat.st_mtime, UTC)
                 if modified >= cutoff:
                     continue
                 relative = path.relative_to(root)
-                size = path.stat().st_size
+                size = file_stat.st_size
                 candidates.append(
                     {
                         "kind": kind,

@@ -1034,3 +1034,174 @@ test("aiTriageSuggest renders readable error and supports retry for AbortError t
     assert.equal(draft.candidates[0].name, "技术复盘");
   }
 });
+
+test("aiTriagePriorMaybe keeps multi-group pairs beyond 5 and alreadyInIds stays out of unmatched/continue", () => {
+  const bodies = ["aiTriagePriorMaybe", "aiTriageUnassignedIds", "aiTriageApplyRefine"]
+    .map(functionSource)
+    .join("\n");
+  const review = {
+    contentIds: ["c1", "c2", "c3", "c4", "c5", "already-tagged"],
+    insufficientIds: new Set(),
+    alreadyInIds: new Set(["already-tagged"]),
+    unmatchedIds: new Set(),
+    assignments: new Map([["g1", new Set()], ["g2", new Set()]]),
+    assignmentOverrides: new Set(),
+    matchesByGroup: new Map([
+      ["g1", new Map([
+        ["c1", { group_id: "g1", content_id: "c1", tier: "maybe", evidence: "e1" }],
+        ["c2", { group_id: "g1", content_id: "c2", tier: "maybe", evidence: "e2" }],
+        ["c3", { group_id: "g1", content_id: "c3", tier: "maybe", evidence: "e3" }],
+        ["already-tagged", { group_id: "g1", content_id: "already-tagged", tier: "maybe", evidence: "e" }],
+      ])],
+      ["g2", new Map([
+        ["c1", { group_id: "g2", content_id: "c1", tier: "maybe", evidence: "e4" }],
+        ["c2", { group_id: "g2", content_id: "c2", tier: "maybe", evidence: "e5" }],
+        ["c3", { group_id: "g2", content_id: "c3", tier: "maybe", evidence: "e6" }],
+      ])],
+    ]),
+    rowByPair: new Map(),
+    maybeRowByPair: new Map(),
+    nonMatchRows: new Map(),
+    receipt: null,
+  };
+  const appendedNonMatch = [];
+  const context = {
+    S: { aiTriage: { review } },
+    aiTriageAppendNonMatch: (bucket, id) => appendedNonMatch.push([bucket, id]),
+    aiTriageAppendMatch: () => {},
+    renderAiTriageReviewStats: () => {},
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    `${bodies}\nglobalThis.prior = aiTriagePriorMaybe; globalThis.remaining = aiTriageUnassignedIds; globalThis.applyRefine = aiTriageApplyRefine;`,
+    context,
+  );
+  assert.equal(context.prior(["c1", "c2", "c3"]).length, 6);
+  assert.equal(context.remaining().includes("already-tagged"), false);
+  context.applyRefine([{ group_id: "g1", content_id: "already-tagged", tier: "none", evidence: "" }]);
+  assert.equal(review.unmatchedIds.has("already-tagged"), false);
+  assert.deepEqual(appendedNonMatch, []);
+});
+
+test("maybe bucket excludes items already resolved as high or assigned in another group", () => {
+  const bodies = [
+    "appendAiTriageNode", "aiTriageAppendMatch", "aiTriagePopulateBucket", "renderAiTriageReviewStats",
+  ].map(functionSource).join("\n");
+  const makeList = () => ({
+    children: [],
+    appendChild(row) {
+      this.children.push(row);
+      row.parentElement = this;
+      return row;
+    },
+  });
+  const maybeList = makeList();
+  const lists = new Map([["maybe", maybeList], ["group:g1", makeList()], ["group:g2", makeList()]]);
+  const counts = new Map([
+    ["#ai-triage-count-g1", {}], ["#ai-triage-count-g2", {}],
+    ["#ai-triage-count-maybe", {}], ["#ai-triage-count-unmatched", {}],
+    ["#ai-triage-count-insufficient", {}], ["#ai-triage-count-failed", {}],
+    ["#ai-triage-failed-bucket", {}], ["#ai-triage-progress", {}],
+    ["#ai-triage-back", {}], ["#ai-triage-review-summary", {}],
+    ["#ai-triage-apply", {}], ["#ai-triage-apply-check", {}],
+    ["#ai-triage-apply-error", {}], ["#ai-triage-stop", {}],
+    ["#ai-triage-retry-failed", {}], ["#ai-triage-continue", {}],
+    ["#ai-triage-done-continue", {}],
+  ]);
+  const matchHigh = { group_id: "g1", content_id: "c-both", tier: "high", evidence: "主命中" };
+  const matchMaybeBoth = { group_id: "g2", content_id: "c-both", tier: "maybe", evidence: "边缘沾边" };
+  const matchMaybeOnly = { group_id: "g2", content_id: "c-only", tier: "maybe", evidence: "待确认" };
+  const review = {
+    activeBucket: "group:g1",
+    contentIds: ["c-both", "c-only"],
+    targetGroups: [{ id: "g1", name: "组一" }, { id: "g2", name: "组二" }],
+    matchesByGroup: new Map([
+      ["g1", new Map([["c-both", matchHigh]])],
+      ["g2", new Map([["c-both", matchMaybeBoth], ["c-only", matchMaybeOnly]])],
+    ]),
+    assignments: new Map([["g1", new Set(["c-both"])], ["g2", new Set()]]),
+    rowByPair: new Map(),
+    maybeRowByPair: new Map(),
+    nonMatchRows: new Map(),
+    unmatchedIds: new Set(),
+    insufficientIds: new Set(),
+    failedIds: new Map(),
+    processedIds: new Set(["c-both", "c-only"]),
+    analyzing: false,
+    applying: false,
+    applyPending: false,
+    inputLocked: false,
+  };
+  const context = {
+    S: { aiTriage: { review } },
+    aiTriageDomSuffix: (value) => String(value),
+    aiTriageList: (bucket) => lists.get(bucket),
+    aiTriageMatchCount: () => 1,
+    aiTriageUnassignedIds: () => ["c-only"],
+    aiTriageReviewRow: (contentId, options) => ({
+      contentId, quickAssign: Boolean(options.quickAssign), parentElement: null,
+      remove() {
+        if (this.parentElement) {
+          this.parentElement.children = this.parentElement.children.filter((item) => item !== this);
+        }
+        this.parentElement = null;
+      },
+      querySelector: () => null,
+    }),
+    $: (selector) => counts.get(selector) || {},
+    $$: () => [],
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    `${bodies}\nglobalThis.addMatch = aiTriageAppendMatch; globalThis.populate = aiTriagePopulateBucket; globalThis.stats = renderAiTriageReviewStats;`,
+    context,
+  );
+
+  context.addMatch(matchMaybeBoth);
+  context.addMatch(matchMaybeOnly);
+  context.addMatch(matchHigh);
+  context.populate("maybe");
+  context.stats();
+
+  assert.equal(counts.get("#ai-triage-count-maybe").textContent, "1");
+  assert.deepEqual(maybeList.children.map((row) => row.contentId), ["c-only"]);
+  assert.equal(review.maybeRowByPair.has("g2\u0000c-both"), false);
+});
+
+test("aiTriageSuggest includes concrete selected folder or tag names in scope_label", async () => {
+  const body = functionSource("aiTriageSuggest");
+  let capturedBody = null;
+  const draft = {
+    suggesting: false, suggestSeq: 0, suggestController: null, suggestError: "",
+    goal: "", candidates: [], existingIds: new Set(),
+  };
+  const triage = {
+    activeKind: "folder",
+    scopeMode: "folder",
+    scopeGroupIds: new Set(["f1", "f2"]),
+    scopeContents: new Set(["c1"]),
+  };
+  const context = {
+    AbortController,
+    S: { aiTriage: triage },
+    aiTriageCurrentDraft: () => draft,
+    aiTriageRequireModel: () => true,
+    aiTriageTargetGroups: () => [],
+    aiTriageExistingGroups: () => [
+      { id: "f1", name: "研究资料" },
+      { id: "f2", name: "产品设计" },
+      { id: "f3", name: "未选中组" },
+    ],
+    aiTriageRequest: async (_path, payload) => {
+      capturedBody = payload;
+      return { groups: [] };
+    },
+    renderAiTriage: () => {},
+    toast: () => {},
+  };
+  vm.createContext(context);
+  vm.runInContext(`${body}\nglobalThis.runSuggest = aiTriageSuggest;`, context);
+
+  await context.runSuggest();
+  assert.equal(capturedBody.scope_label, "收藏夹：研究资料、产品设计");
+});

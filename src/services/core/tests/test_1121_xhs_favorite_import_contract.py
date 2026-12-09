@@ -99,7 +99,8 @@ def test_native_card_read_restores_the_pre_search_list_position_if_card_is_missi
         "public async Task<XhsSessionResult> ReadNoteAsync(",
         "private async Task<bool> EnsureFavoriteCollectionAsync(",
     )
-    assert "string originalListState = await CaptureFavoriteListStateAsync();" in read
+    assert "string originalListState = null;" in read
+    assert "originalListState = await CaptureFavoriteListStateAsync();" in read
     assert read.index("originalListState = await CaptureFavoriteListStateAsync()") < read.index("OpenFavoriteNoteAsync(noteId")
     assert "if (string.IsNullOrWhiteSpace(listState))" in read
     assert "RestoreFavoriteListAsync(scope, collectionUrl, originalListState)" in read
@@ -187,7 +188,7 @@ def test_empty_favorite_page_does_not_close_the_scan_before_real_pages():
     scan = _section(
         SHELL,
         "public async Task<XhsSessionResult> ScanFavoritesAsync(",
-        "private XhsSessionResult FinishFavoriteScan(",
+        "private async Task<XhsSessionResult> FinishFavoriteScan(",
     )
     assert "firstPage.IsEmptyPage && !firstPage.HasMore" in scan
     assert "emptyPageGrace" in scan
@@ -217,12 +218,84 @@ def test_favorite_scan_renders_candidates_while_still_reading():
     assert 'body.querySelector(".account-import__list")' in renderer
     assert 'insertAdjacentHTML("beforeend"' in renderer
     assert 'data-candidate-id="${esc(id)}"' in renderer
-    assert "state.message ||" in renderer
-    assert "正在扫描收藏" in JS
-    assert "elapsedLabel(task.startedAt)" in renderer
+
+
+def test_album_scan_observes_first_page_dom_before_waiting_for_api_response():
+    album = _section(
+        SHELL,
+        "private async Task<XhsSessionResult> ScanFavoriteAlbumAsync(",
+        "private async Task<bool> ClickFavoriteAlbumLinkAsync(",
+    )
+    dom_read = album.index("ReadFavoriteNotesFromDomAsync(requestId, false)")
+    api_wait = album.index("WaitForFavoriteResponseOrLoginWallAsync(waiter.Task, requestId)")
+    assert dom_read < api_wait
+    assert "MergeFavoriteCandidates(domFirst)" in album
+
+
+def test_incomplete_dom_url_does_not_replace_existing_direct_access_url():
+    merge = _section(
+        SHELL,
+        "private void MergeFavoriteCandidatesLocked(",
+        "private void ApplyObservedXsecSourceLocked(",
+    )
+    assert "candidateHasDirectLink" in merge
+    assert "previousHasDirectLink" in merge
+    assert "candidateHasDirectLink || !previousHasDirectLink" in merge
+
+
+def test_fallback_reads_map_http_login_and_risk_status_for_notes_and_albums():
+    intervention = _section(
+        SHELL,
+        "private async Task<XhsSessionResult> FavoriteReadInterventionAsync(",
+        "private async Task<bool> EnsureFavoriteCollectionAsync(",
+    )
+    assert "httpStatus == 401 || httpStatus == 403" in intervention
+    assert "httpStatus == 412 || httpStatus == 429" in intervention
+
+    ensure = _section(
+        SHELL,
+        "private async Task<bool> EnsureFavoriteCollectionAsync(",
+        "private bool IsExpectedFavoriteCollectionPage(",
+    )
+    assert "NavigateAndWaitAsync(collectionUrl, onHttpStatus: observeHttpStatus)" in ensure
+    assert "ClickFavoriteAlbumLinkAsync(collectionUrl, album.AbsolutePath, null, observeHttpStatus)" in ensure
+
+    click = _section(
+        SHELL,
+        "private async Task<bool> ClickFavoriteAlbumLinkAsync(",
+        "private static bool TryResolveFavoriteAlbum(",
+    )
+    assert "Action<int> onHttpStatus" in click
+    assert "onHttpStatus?.Invoke" in click
+
+    read = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ReadNoteAsync(",
+        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+    )
+    assert "statusCode == 401 || statusCode == 403" in read
+    assert "collectionStatusCode" in read
+    assert "httpStatus: collectionStatusCode" in read
+
+
+def test_favorite_scan_reads_dom_only_when_the_page_api_did_not_return_candidates():
+    scan = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ScanFavoritesAsync(",
+        "private async Task<XhsSessionResult> FinishFavoriteScan(",
+    )
+    assert "if (nextPage == null || nextPage.IsEmptyPage)" in scan
+    assert "ReadFavoriteNotesFromDomAsync(requestId, false)" in scan
 
 def test_favorite_import_pauses_on_explicit_verification():
-    assert 'verificationRequired ? "VERIFY_REQUIRED" : "REAUTH_REQUIRED"' in SHELL
+    read = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ReadNoteAsync(",
+        "private async Task<bool> EnsureFavoriteCollectionAsync(",
+    )
+    assert 'if (observation == "phone_qr_prompt")' in SHELL
+    assert 'new XhsSessionResult("PHONE_QR_PROMPT"' in SHELL
+    assert "FavoriteReadInterventionAsync(detailObservation)" in read
     assert 'error.status = result.status' in JS
     submit = _section(JS, "async function submitAccountImport()", "function jobTitle(job)")
     assert '["VERIFY_REQUIRED", "RISK_CONTROLLED"].includes(error.status)' in submit
@@ -231,3 +304,32 @@ def test_favorite_import_pauses_on_explicit_verification():
     verification = submit.split("if (needsVerification) {", 1)[1].split("batch.failures.push", 1)[0]
     assert "break;" in verification
     assert "batch.nextIndex += 1;" not in verification
+
+
+def test_favorite_scan_keeps_dom_tokens_and_uses_progress_deltas():
+    dom_script = _section(
+        SHELL,
+        "private const string FavoriteNoteDomScript =",
+        "private const string FavoriteNoteDetailVisibleScript =",
+    )
+    assert "xsecSource" in dom_script and "xsec_source" in dom_script
+    parser = _section(
+        SHELL,
+        "private static FavoriteEvidence ParseFavoritePage(",
+        "private static FavoriteEvidence ParseBoardFavoritePage(",
+    )
+    assert 'FirstString(note, "xsec_token", "xsecToken")' in parser
+    merge = _section(
+        SHELL,
+        "private void MergeFavoriteCandidatesLocked(",
+        "private void ApplyObservedXsecSourceLocked(",
+    )
+    assert "candidate.HasOriginalDomUrl" in merge
+    assert "_favoriteScanPendingDelta.Add(candidate)" in merge
+    delta = _section(
+        SHELL,
+        "private IReadOnlyList<XhsFavoriteCandidate> TakeFavoriteScanProgressDelta()",
+        "private static string BuildFavoriteNoteUrl(",
+    )
+    assert "_favoriteScanPendingDelta.Count < 30" in delta
+    assert "now - _favoriteScanProgressLastSentAt < 800" in delta

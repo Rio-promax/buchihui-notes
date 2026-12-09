@@ -13,66 +13,92 @@ function extractDeclaration(startMarker, endMarker) {
   return appScript.slice(start, end);
 }
 
-test("summary model discovery debounces rapid configuration changes", () => {
-  const state = { summaryDiscoveryTimer: null };
-  const pending = new Map();
-  let nextTimer = 1;
-  let discoveryCalls = 0;
-  const context = {
-    state,
-    window: {
-      clearTimeout(timerId) {
-        pending.delete(timerId);
-      },
-      setTimeout(callback, delay) {
-        const timerId = nextTimer++;
-        pending.set(timerId, { callback, delay });
-        return timerId;
-      },
-    },
-    discoverSummaryModels() {
-      discoveryCalls += 1;
-    },
+function modelSettingsHarness() {
+  const pane = {};
+  const url = { value: "https://models.example/v1" };
+  const key = { value: "entered-key" };
+  const list = {
+    id: "summary-model-options", hidden: true, innerHTML: "",
+    replaceChildren() { this.innerHTML = ""; },
   };
-  const source = `${extractDeclaration("function scheduleSummaryModelDiscovery() {", "\nfunction invalidateSummaryConnection")}\nscheduleSummaryModelDiscovery();`;
+  const input = {
+    id: "summary-model-input", value: "old model",
+    dataset: { modelPicker: "summary_model", settingKey: "summary_model" },
+    attributes: {}, focused: false,
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    focus() { this.focused = true; },
+  };
+  const fields = {
+    "[data-setting-key='summary_api_url']": url,
+    "[data-setting-key='summary_api_key']": key,
+    "[data-model-picker='summary_model']": input,
+    "#summary-model-input": input,
+    "#summary-model-options": list,
+    "#set-pane": pane,
+  };
+  const requests = [];
+  const notices = [];
+  const context = {
+    S: { summaryModels: [], asrModels: [] },
+    $: (selector) => fields[selector] || null,
+    $$: () => [],
+    esc: (value) => String(value),
+    post: async (path, body) => {
+      requests.push({ path, body });
+      return { models: ["Qwen-Plus", "Qwen-Max"] };
+    },
+    toast: (message) => notices.push(message),
+  };
+  vm.createContext(context);
+  vm.runInContext(`
+    ${extractDeclaration("  function modelPickerOptions(input) {", "\n  function moveModelCandidate")}
+    ${extractDeclaration("  function selectModelCandidate(input, value) {", "\n  function enhanceProductSelect")}
+    ${extractDeclaration("  function settingValue(key) {", "\n  // 服务器凭证")}
+    async function handleModelAction(act, target) {
+      switch (act) {
+        ${extractDeclaration('      case "summary-models": {', '\n      case "summary-test":')}
+        ${extractDeclaration('      case "model-candidate": {', '\n      /* 11-22 R5')}
+      }
+    }
+    globalThis.handleModelAction = handleModelAction;
+  `, context);
+  return { context, input, list, requests, notices };
+}
 
-  vm.runInNewContext(source, context);
-  const firstTimer = state.summaryDiscoveryTimer;
-  vm.runInNewContext("scheduleSummaryModelDiscovery();", context);
+test("explicit model discovery requests the current endpoint and presents returned candidates", async () => {
+  const { context, input, list, requests, notices } = modelSettingsHarness();
+  assert.equal(requests.length, 0);
 
-  assert.equal(pending.has(firstTimer), false);
-  assert.equal(pending.size, 1);
-  const [latestTimer] = [...pending.values()];
-  assert.equal(latestTimer.delay, 700);
-  latestTimer.callback();
-  assert.equal(discoveryCalls, 1);
-  assert.equal(state.summaryDiscoveryTimer, null);
+  await context.handleModelAction("summary-models", { dataset: {} });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/settings/summary/models");
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].body)), {
+    summary_api_url: "https://models.example/v1",
+    summary_api_key: "entered-key",
+  });
+  assert.deepEqual(Array.from(context.S.summaryModels), ["Qwen-Plus", "Qwen-Max"]);
+  assert.match(list.innerHTML, /data-act="model-candidate"[^>]*data-setting-key="summary_model"[^>]*data-model-value="Qwen-Plus"/);
+  assert.match(list.innerHTML, /data-model-value="Qwen-Max"/);
+  assert.equal(list.hidden, false);
+  assert.equal(input.attributes["aria-expanded"], "true");
+  assert.equal(notices.at(-1), "已获取 2 个模型");
 });
 
-test("invalid settings do not cancel a pending automatic model discovery", async () => {
-  let clearCalls = 0;
-  const state = { summaryDiscoveryTimer: 7 };
-  const context = {
-    state,
-    window: {
-      clearTimeout() {
-        clearCalls += 1;
-      },
-    },
-    summaryConfigFromForm() {
-      return {};
-    },
-    validateSummaryDraft() {
-      return false;
-    },
-  };
-  const saveFunction = extractDeclaration(
-    "async function saveSummarySettings(event) {",
-    "\nasync function clearSummarySettings",
-  );
+test("selecting a discovered candidate fills the model field and closes the list", async () => {
+  const { context, input, list, requests } = modelSettingsHarness();
+  await context.handleModelAction("summary-models", { dataset: {} });
+  assert.equal(list.hidden, false);
 
-  await vm.runInNewContext(`${saveFunction}\nsaveSummarySettings({ preventDefault() {} });`, context);
+  await context.handleModelAction("model-candidate", {
+    dataset: { settingKey: "summary_model", modelValue: "Qwen-Max" },
+  });
 
-  assert.equal(clearCalls, 0);
-  assert.equal(state.summaryDiscoveryTimer, 7);
+  assert.equal(input.value, "Qwen-Max");
+  assert.equal(list.hidden, true);
+  assert.equal(list.innerHTML, "");
+  assert.equal(input.attributes["aria-expanded"], "false");
+  assert.equal(input.focused, true);
+  assert.equal(requests.length, 1);
 });

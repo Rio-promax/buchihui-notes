@@ -29,6 +29,7 @@ from fastapi import BackgroundTasks, Body, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from app.paths import is_packaged_runtime, resolve_product_data_dir
 from app.adapters.sources.local_text import TEXT_SUFFIXES
@@ -365,11 +366,17 @@ SUMMARY_VALIDATION_TOKEN_TTL_SECONDS = 5 * 60
 MODEL_DISCOVERY_TIMEOUT_SECONDS = 15
 CONNECTION_TEST_TIMEOUT_SECONDS = 30
 LINK_QUERY_TTL_SECONDS = 60 * 60
+LINK_QUERY_CLEANUP_INTERVAL_SECONDS = 5.0
 LINK_QUERY_DEADLINE_SECONDS = 180
 CREATOR_SCAN_MAX_PAGES = 100
 CREATOR_SCAN_DEADLINE_SECONDS = 900
 CREATOR_SCAN_PAGE_INTERVAL_SECONDS = 1.2
 MAX_LOCAL_UPLOAD_BYTES = 500 * 1024 * 1024
+_CONTENT_ARCHIVE_LOCKS = tuple(RLock() for _ in range(64))
+
+
+def _content_archive_lock(content_id: str) -> RLock:
+    return _CONTENT_ARCHIVE_LOCKS[hash(content_id) % len(_CONTENT_ARCHIVE_LOCKS)]
 _RUNNING_JOB_STATES = frozenset({
     JobState.ACQUIRING,
     JobState.EXTRACTING,
@@ -504,6 +511,7 @@ def create_app(
     # material between the explicit “查询” and “确认提交” actions.
     app.state.link_queries = {}
     app.state.link_query_lock = Lock()
+    app.state.link_query_last_cleanup_at = 0.0
     app.state.link_query_store_lock = Lock()
     app.state.link_query_workers = {}
     # QR login progress is deliberately process-local.  It must not replace
@@ -559,13 +567,23 @@ def create_app(
     app.state.ask_index_backfill_future = None
     app.state.ask_index_backfill_status = None
     app.state.ask_index_backfill_lock = Lock()
-    ask_index_lock = Lock()
+    app.state.ask_index_backfill_generation = 0
+    app.state.ask_index_restore_lock = RLock()
+    app.state.ask_index_restore_in_progress = False
+    ask_index_lock = app.state.ask_index_restore_lock
     app.state.rag_service = None
     app.state.ask_workers = set()
     app.state.ask_workers_lock = Lock()
     app.state.rag_tag_workers = {}
     app.state.rag_tag_workers_lock = Lock()
     app.state.rag_tag_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-tag")
+    app.state.ask_index_backfill_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="ask-index-backfill",
+    )
+    app.state.ask_index_content_lock = Lock()
+    app.state.ask_index_content_work = {}
+    app.state.ask_index_content_futures = {}
+    app.state.ask_index_backfill_content_ids = {}
     app.state.rag_tag_review_running = False
     app.state.rag_tag_review_lock = Lock()
     app.state.rag_tag_review_future = None
@@ -713,6 +731,9 @@ def create_app(
     def start_rag_tagging(content_id: str) -> None:
         if not store.get_secret_setting("summary_api_key", purpose="总结模型 API Key"):
             return
+        if not get_ask_index().read_content_spans(content_id, evidence_kind="summary"):
+            enqueue_content_embedding(content_id, classify_after=True)
+            return
         with app.state.rag_tag_workers_lock:
             existing = app.state.rag_tag_workers.get(content_id)
             if existing is not None and not existing.done():
@@ -774,10 +795,22 @@ def create_app(
             "manual_required": False,
         }
 
-    def backfill_ask_index(profile_id: str, *, classify_after: bool) -> None:
+    def backfill_generation_is_current(generation: int) -> bool:
+        return app.state.ask_index_backfill_generation == generation
+
+    def backfill_ask_index(
+        profile_id: str, *, classify_after: bool, generation: int, force: bool,
+    ) -> None:
         index = get_ask_index()
-        if index.profile_id != profile_id:
+        if index.profile_id != profile_id or not backfill_generation_is_current(generation):
             return
+        history = store.list_history(archived_only=True, include_deleted=True)
+        content_ids = {entry.content.id for entry in history}
+        with app.state.ask_index_content_lock:
+            active_content_ids = set(app.state.ask_index_content_work) & content_ids
+            app.state.ask_index_backfill_content_ids[generation] = content_ids
+        if force:
+            active_content_ids.clear()
         state: dict[str, object] = {
             "profile_id": profile_id,
             "status": "running",
@@ -787,7 +820,12 @@ def create_app(
         store.set_setting(ask_index_backfill_setting, json.dumps(state))
         app.state.ask_index_backfill_status = state
         try:
-            result = index.backfill()
+            result = index.backfill(
+                should_continue=lambda: backfill_generation_is_current(generation),
+                skip_content_ids=active_content_ids,
+            )
+            if not backfill_generation_is_current(generation):
+                return
             text_coverage = index.coverage_snapshot()
             vector_coverage = (
                 index.vector_state_coverage_snapshot() if index.vector_configured else None
@@ -815,6 +853,8 @@ def create_app(
             app.state.ask_index_backfill_status = state
             logger.info("Q&A source index backfill completed: %s", result)
         except Exception:
+            if not backfill_generation_is_current(generation):
+                return
             state = {
                 **state,
                 "status": "failed",
@@ -825,17 +865,36 @@ def create_app(
             app.state.ask_index_backfill_status = state
             logger.exception("Q&A source index backfill failed")
             return
+        finally:
+            with app.state.ask_index_content_lock:
+                app.state.ask_index_backfill_content_ids.pop(generation, None)
+                for content_id, task in app.state.ask_index_content_work.items():
+                    still_backfilled = any(
+                        content_id in ids
+                        for ids in app.state.ask_index_backfill_content_ids.values()
+                    )
+                    if task["deferred"] and not still_backfilled:
+                        task["deferred"] = False
+                        _submit_content_embedding_locked(content_id, task)
         if classify_after:
             try:
                 backfill_rag_classification()
             except Exception:
                 logger.exception("RAG classification backfill failed")
 
-    def schedule_ask_index_backfill(index: AskIndex, *, classify_after: bool) -> bool:
+    def schedule_ask_index_backfill(
+        index: AskIndex, *, classify_after: bool, force: bool = False,
+    ) -> bool:
         with app.state.ask_index_backfill_lock:
-            future = app.state.ask_index_backfill_future
-            if future is not None and not future.done():
+            if app.state.ask_index_restore_in_progress:
                 return False
+            future = app.state.ask_index_backfill_future
+            if future is not None and not future.done() and not force:
+                return False
+            app.state.ask_index_backfill_generation += 1
+            generation = app.state.ask_index_backfill_generation
+            if force:
+                index.invalidate_inflight_work()
             state = {
                 "profile_id": index.profile_id,
                 "status": "running",
@@ -844,8 +903,9 @@ def create_app(
             }
             store.set_setting(ask_index_backfill_setting, json.dumps(state))
             app.state.ask_index_backfill_status = state
-            app.state.ask_index_backfill_future = app.state.rag_tag_executor.submit(
-                backfill_ask_index, index.profile_id, classify_after=classify_after,
+            app.state.ask_index_backfill_future = app.state.ask_index_backfill_executor.submit(
+                backfill_ask_index, index.profile_id,
+                classify_after=classify_after, generation=generation, force=force,
             )
         return True
 
@@ -922,43 +982,44 @@ def create_app(
             return
         schedule_ask_index_backfill(index, classify_after=True)
 
-    def _run_content_embedding(content_id: str, job_id: str | None) -> None:
+    def _run_content_embedding_once(
+        content_id: str, job_ids: set[str], *, classify_after: bool,
+    ) -> None:
         key, _ = _read_ask_siliconflow_key(store)
-        if not key:
-            if job_id:
-                try:
-                    j = store.get_job(job_id)
-                    j.metadata.setdefault("stage_results", {})["embedding"] = "disabled"
-                    store.save_job(j)
-                except LookupError:
-                    pass
-            return
-        if job_id:
+        for job_id in job_ids:
             try:
                 j = store.get_job(job_id)
-                j.metadata.setdefault("stage_results", {})["embedding"] = "running"
+                j.metadata.setdefault("stage_results", {})["embedding"] = (
+                    "running" if key else "disabled"
+                )
                 j.metadata.pop("embedding_error", None)
                 store.save_job(j)
             except LookupError:
                 pass
-        status_value = "failed"
+        status_value: str | None = "failed" if key else "disabled"
         error_note: str | None = None
+        result = None
         try:
             result = get_ask_index().sync_latest(content_id)
-            if (
+            if key and (
                 result.status in {"indexed", "partial"}
                 and result.vector_status in {"indexed", "partial"}
                 and not result.error_code
                 and not result.vector_error_code
             ):
                 status_value = "completed"
-            else:
+            elif key and result.error_code == "index_superseded":
+                status_value = None
+            elif key:
                 error_note = result.vector_error_code or result.error_code or "embedding_failed"
         except Exception as error:
-            logger.warning("Async embedding failed for %s", content_id, exc_info=True)
-            error_note = str(error)[:200]
-        if job_id:
+            logger.warning("Async Q&A indexing failed for %s", content_id, exc_info=True)
+            if key:
+                error_note = str(error)[:200]
+        for job_id in job_ids:
             try:
+                if status_value is None:
+                    continue
                 j = store.get_job(job_id)
                 j.metadata.setdefault("stage_results", {})["embedding"] = status_value
                 if error_note:
@@ -968,19 +1029,88 @@ def create_app(
                 store.save_job(j)
             except LookupError:
                 pass
+        if (
+            classify_after
+            and result is not None
+            and result.status in {"indexed", "partial"}
+            and get_ask_index().read_content_spans(content_id, evidence_kind="summary")
+        ):
+            start_rag_tagging(content_id)
 
-    def enqueue_content_embedding(content_id: str, job_id: str | None = None) -> None:
-        key, _ = _read_ask_siliconflow_key(store)
-        if not key:
-            if job_id:
-                try:
-                    j = store.get_job(job_id)
-                    j.metadata.setdefault("stage_results", {})["embedding"] = "disabled"
-                    store.save_job(j)
-                except LookupError:
-                    pass
+    def _run_content_embedding_task(content_id: str) -> None:
+        while True:
+            with app.state.ask_index_content_lock:
+                task = app.state.ask_index_content_work.get(content_id)
+                if task is None:
+                    return
+                task["started"] = True
+                job_ids = set(task["job_ids"])
+                task["job_ids"].clear()
+                classify_after = task["classify_after"]
+                task["classify_after"] = False
+                task["pending_rerun"] = False
+            try:
+                _run_content_embedding_once(
+                    content_id, job_ids, classify_after=classify_after,
+                )
+            except Exception:
+                logger.exception("Q&A index worker failed for %s", content_id)
+            with app.state.ask_index_content_lock:
+                task = app.state.ask_index_content_work.get(content_id)
+                if task is None:
+                    return
+                if task["pending_rerun"]:
+                    continue
+                app.state.ask_index_content_work.pop(content_id, None)
+                return
+
+    def _submit_content_embedding_locked(content_id: str, task: dict) -> None:
+        if task["future"] is not None or task["deferred"]:
             return
-        app.state.rag_tag_executor.submit(_run_content_embedding, content_id, job_id)
+        task["future"] = app.state.rag_tag_executor.submit(
+            _run_content_embedding_task, content_id,
+        )
+        app.state.ask_index_content_futures[content_id] = task["future"]
+
+    def enqueue_content_embedding(
+        content_id: str, job_id: str | None = None, *, classify_after: bool = True,
+    ) -> None:
+        with app.state.ask_index_content_lock:
+            task = app.state.ask_index_content_work.get(content_id)
+            if task is None:
+                deferred = any(
+                    content_id in content_ids
+                    for content_ids in app.state.ask_index_backfill_content_ids.values()
+                )
+                task = {
+                    "future": None,
+                    "started": False,
+                    "job_ids": set(),
+                    "classify_after": False,
+                    "pending_rerun": False,
+                    "deferred": deferred,
+                }
+                app.state.ask_index_content_work[content_id] = task
+            elif task["started"]:
+                task["pending_rerun"] = True
+            if job_id:
+                task["job_ids"].add(job_id)
+            task["classify_after"] = task["classify_after"] or classify_after
+            _submit_content_embedding_locked(content_id, task)
+
+    def restore_content_with_side_effects(
+        content_id: str, *, trigger_tagging: bool = False,
+    ):
+        content = store.get_content(content_id)
+        was_deleted = content.deleted_at is not None
+        if was_deleted:
+            content = store.restore_content(content_id)
+        result = get_ask_index().restore_deleted(content_id)
+        if result.needs_backfill:
+            enqueue_content_embedding(content_id, classify_after=trigger_tagging)
+        elif trigger_tagging and was_deleted:
+            start_rag_tagging(content_id)
+        return content
 
     workflow.on_archived = enqueue_content_embedding
 
@@ -1000,6 +1130,7 @@ def create_app(
 
     def close_ask_index() -> None:
         app.state.rag_tag_executor.shutdown(wait=True, cancel_futures=True)
+        app.state.ask_index_backfill_executor.shutdown(wait=True, cancel_futures=True)
         with app.state.rag_tag_workers_lock:
             app.state.rag_tag_workers.clear()
         index = app.state.ask_index
@@ -1092,25 +1223,7 @@ def create_app(
             raise
 
     def run_analysis_job(job_id: str, transcript) -> None:
-        try:
-            workflow.run(job_id, transcript, acquire_source=acquire_scan_source)
-        finally:
-            try:
-                job = store.get_job(job_id)
-                if job.state is JobState.COMPLETED:
-                    run = store.get_analysis_run(job.analysis_run_id)
-                    archive_path = job.metadata.get("archive_path")
-                    if isinstance(archive_path, str):
-                        get_ask_index().sync_content(
-                            run.content_id,
-                            archive_path,
-                            summary_text=store.get_summary(run.content_id),
-                        )
-                        start_rag_tagging(run.content_id)
-                    else:
-                        get_ask_index().record_failure(run.content_id, "completed_archive_missing")
-            except Exception:
-                logger.exception("Q&A source index sync failed after job %s", job_id)
+        workflow.run(job_id, transcript, acquire_source=acquire_scan_source)
 
     def schedule_job(job_id: str, transcript, *, front: bool = False) -> None:
         job = store.get_job(job_id)
@@ -1180,7 +1293,7 @@ def create_app(
                                 content_id,
                                 introduction=introduction,
                             )
-                            _sync_content_introduction(store, content_id, updated.introduction)
+                            _sync_content_introduction(store, content_id, None)
                             item = {
                                 "status": "succeeded",
                                 "message": "已生成并保存",
@@ -1230,15 +1343,28 @@ def create_app(
             raise
         return worker
 
-    def _cleanup_link_queries() -> None:
+    def _cleanup_link_queries(*, throttle: bool = False) -> None:
         now = datetime.now(UTC)
         expired: list[dict[str, object]] = []
         with app.state.link_query_lock:
+            now_monotonic = monotonic()
+            if throttle and (
+                now_monotonic - app.state.link_query_last_cleanup_at
+                < LINK_QUERY_CLEANUP_INTERVAL_SECONDS
+            ):
+                return
+            app.state.link_query_last_cleanup_at = now_monotonic
             for query_id, record in list(app.state.link_queries.items()):
                 created_at = record.get("created_at")
                 if not isinstance(created_at, datetime):
                     continue
                 if (now - created_at).total_seconds() <= LINK_QUERY_TTL_SECONDS:
+                    continue
+                items = record.get("items")
+                if isinstance(items, dict) and any(
+                    isinstance(item, dict) and item.get("status") == "submitting"
+                    for item in items.values()
+                ):
                     continue
                 expired.append(record)
                 del app.state.link_queries[query_id]
@@ -1406,11 +1532,9 @@ def create_app(
                 ]
                 asr_configured = True
             else:
-                check = summary_configuration_check(store)
-                if check.blocking:
-                    failure = f"无法开始：{check.message}。{check.action}"
-                else:
-                    with app.state.link_query_store_lock:
+                with app.state.link_query_store_lock:
+                    check = summary_configuration_check(store)
+                    if not check.blocking:
                         _preflight_link_connection(store, url)
                         bilibili_cookie = _bilibili_cookie(store)
                         asr_configured = _asr_is_configured(
@@ -1418,6 +1542,9 @@ def create_app(
                             app.state.asr_model_root,
                             runtime_root=app.state.asr_root,
                         )
+                if check.blocking:
+                    failure = f"无法开始：{check.message}。{check.action}"
+                else:
                     page_query = parse_qs(urlsplit(url).query).get("p")
                     try:
                         page_number = int(page_query[0]) if page_query else None
@@ -2465,7 +2592,7 @@ def create_app(
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         for content_id in report["tag_changed_ids"]:
-            _sync_content_tags(store, content_id, store.tag_names(content_id))
+            _sync_content_tags(store, content_id, None)
         return ContentBatchGroupsResponse(**report)
 
     def triage_summarizer_factory() -> OpenAICompatibleSummarizer:
@@ -2537,6 +2664,7 @@ def create_app(
     def triage_apply(request: TriageApplyRequest) -> TriageApplyResponse:
         if any(group.kind != request.target_kind for group in request.groups):
             raise HTTPException(status_code=422, detail="分组类型与目标容器不一致")
+        tag_sync_ids: list[str] = []
         with app.state.triage_receipt_lock:
             receipt = app.state.triage_receipts.get(request.apply_token)
             if receipt is not None:
@@ -2550,8 +2678,7 @@ def create_app(
                 )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
-            for content_id in report.pop("tag_sync_ids"):
-                _sync_content_tags(store, content_id, store.tag_names(content_id))
+            tag_sync_ids = report.pop("tag_sync_ids")
             receipt = {
                 "apply_token": request.apply_token,
                 "status": "completed",
@@ -2560,7 +2687,9 @@ def create_app(
             app.state.triage_receipts[request.apply_token] = receipt
             while len(app.state.triage_receipts) > 200:
                 app.state.triage_receipts.popitem(last=False)
-            return TriageApplyResponse(**receipt)
+        for content_id in tag_sync_ids:
+            _sync_content_tags(store, content_id, None)
+        return TriageApplyResponse(**receipt)
 
     @app.get("/api/v1/triage/apply/{apply_token}", response_model=TriageApplyResponse)
     def triage_apply_receipt(apply_token: str) -> TriageApplyResponse:
@@ -2596,9 +2725,9 @@ def create_app(
                 favorite_folder_ids=request.favorite_folder_ids,
             )
             if request.introduction is not None:
-                _sync_content_introduction(store, content_id, content.introduction)
+                _sync_content_introduction(store, content_id, None)
             if request.tag_ids is not None:
-                _sync_content_tags(store, content_id, store.tag_names(content_id))
+                _sync_content_tags(store, content_id, None)
             return _content_response(
                 content,
                 favorite_folder_ids=store.favorite_folder_ids(content_id),
@@ -2650,7 +2779,7 @@ def create_app(
         except SummaryProviderError as error:
             raise HTTPException(status_code=502, detail=str(error)) from error
         updated = store.update_content(content_id, introduction=introduction)
-        _sync_content_introduction(store, content_id, updated.introduction)
+        _sync_content_introduction(store, content_id, None)
         return _content_response(
             updated,
             favorite_folder_ids=store.favorite_folder_ids(content_id),
@@ -2681,9 +2810,9 @@ def create_app(
     @app.post("/api/v1/contents/{content_id}/restore", response_model=ContentResponse)
     def restore_content(content_id: str) -> ContentResponse:
         try:
-            content = store.restore_content(content_id)
-            get_ask_index().sync_latest(content_id)
-            start_rag_tagging(content_id)
+            content = restore_content_with_side_effects(
+                content_id, trigger_tagging=True,
+            )
             return _content_response(
                 content,
                 favorite_folder_ids=store.favorite_folder_ids(content_id),
@@ -2693,7 +2822,7 @@ def create_app(
         except ContentNotFoundError as error:
             raise HTTPException(status_code=404, detail="content_not_found") from error
 
-    def _purge_single_content(content_id: str) -> None:
+    def _stage_purge_directories(content_id: str) -> Path | None:
         try:
             content = store.get_content(content_id)
         except ContentNotFoundError as error:
@@ -2716,21 +2845,23 @@ def create_app(
                 if directory == root or root not in directory.parents:
                     raise HTTPException(status_code=409, detail="archive_path_out_of_root")
                 directories.append(directory)
-        # 11-25 R7：先把所有归档目录移入暂存区，数据库删除成功后再清空；任一步
+        if not directories:
+            return None
+        try:
+            return archive_purge.stage(root, content_id, directories)
+        except archive_purge.PurgeStagingError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="归档文件被占用或无法移动，请关闭正在使用这些文件的程序后重试",
+            ) from error
+
+    def _purge_single_content(content_id: str) -> None:
+        # 11-25 R7：先把所有归档目录移入暂存区，数据库删除成功后再异步清空；任一步
         # 失败都整体恢复，不会出现"记录还在、归档已删一半"。
-        operation = None
-        if directories:
-            try:
-                operation = archive_purge.stage(root, content_id, directories)
-            except archive_purge.PurgeStagingError as error:
-                raise HTTPException(
-                    status_code=409,
-                    detail="归档文件被占用或无法移动，请关闭正在使用这些文件的程序后重试",
-                ) from error
+        operation = _stage_purge_directories(content_id)
         try:
             cleanup_content_artifacts(content_id)
-            get_ask_index().mark_deleted(content_id)
-            get_rag_service().rag_store.invalidate_content(content_id)
+            get_ask_index().invalidate_generations([content_id])
             try:
                 store.purge_content(content_id)
             except ContentNotFoundError as error:
@@ -2742,7 +2873,7 @@ def create_app(
                 archive_purge.restore(operation)
             raise
         if operation is not None:
-            archive_purge.finish(operation)
+            archive_purge.finish_async(operation)
 
     @app.delete("/api/v1/contents/{content_id}/purge")
     def purge_content(content_id: str) -> dict[str, bool]:
@@ -2751,13 +2882,14 @@ def create_app(
 
     @app.post("/api/v1/trash/restore-all")
     def restore_all_trash() -> dict[str, object]:
-        entries = store.list_history(include_deleted=True, deleted_only=True)
+        content_ids = store.list_deleted_content_ids()
         succeeded = 0
         failed: list[dict[str, str]] = []
-        for entry in entries:
-            content_id = entry.content.id
+        for content_id in content_ids:
             try:
-                restore_content(content_id)
+                restore_content_with_side_effects(
+                    content_id, trigger_tagging=True,
+                )
                 succeeded += 1
             except HTTPException as error:
                 failed.append({"content_id": content_id, "error": str(error.detail)})
@@ -2767,19 +2899,34 @@ def create_app(
 
     @app.post("/api/v1/trash/purge-all")
     def purge_all_trash() -> dict[str, object]:
-        entries = store.list_history(include_deleted=True, deleted_only=True)
-        succeeded = 0
+        content_ids = store.list_deleted_content_ids()
+        staged_items: list[tuple[str, Path | None]] = []
         failed: list[dict[str, str]] = []
-        for entry in entries:
-            content_id = entry.content.id
+        for content_id in content_ids:
             try:
-                _purge_single_content(content_id)
-                succeeded += 1
+                operation = _stage_purge_directories(content_id)
+                staged_items.append((content_id, operation))
             except HTTPException as error:
                 failed.append({"content_id": content_id, "error": str(error.detail)})
             except Exception as error:
                 failed.append({"content_id": content_id, "error": str(error)})
-        return {"succeeded": succeeded, "failed": failed}
+        if not staged_items:
+            return {"succeeded": 0, "failed": failed}
+        staged_ids = [cid for cid, _ in staged_items]
+        try:
+            for cid in staged_ids:
+                cleanup_content_artifacts(cid)
+            get_ask_index().invalidate_generations(staged_ids)
+            store.purge_contents_batch(staged_ids)
+        except BaseException:
+            for _, operation in staged_items:
+                if operation is not None:
+                    archive_purge.restore(operation)
+            raise
+        for _, operation in staged_items:
+            if operation is not None:
+                archive_purge.finish_async(operation)
+        return {"succeeded": len(staged_ids), "failed": failed}
 
     @app.get("/api/v1/trash", response_model=list[HistoryEntryResponse])
     def list_trash(
@@ -2842,7 +2989,7 @@ def create_app(
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         for content_id in content_ids:
-            _sync_content_tags(store, content_id, store.tag_names(content_id))
+            _sync_content_tags(store, content_id, None)
         return TagResponse(
             id=tag.id,
             name=tag.name,
@@ -2860,7 +3007,7 @@ def create_app(
         except TagNotFoundError as error:
             raise HTTPException(status_code=404, detail="tag_not_found") from error
         for content_id in content_ids:
-            _sync_content_tags(store, content_id, store.tag_names(content_id))
+            _sync_content_tags(store, content_id, None)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @app.get("/api/v1/content-categories", response_model=list[CategoryResponse])
@@ -2937,7 +3084,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from error
         if request.operation in {"add_tag", "remove_tag"}:
             for content_id in report["succeeded"]:
-                _sync_content_tags(store, content_id, store.tag_names(content_id))
+                _sync_content_tags(store, content_id, None)
         return ContentBatchOrganizeResponse(**report)
 
     @app.post(
@@ -2945,16 +3092,18 @@ def create_app(
         response_model=ContentBatchDeleteResponse,
     )
     def batch_delete_contents(request: ContentBatchDeleteRequest) -> ContentBatchDeleteResponse:
-        succeeded: list[str] = []
-        failed: list[dict[str, str]] = []
-        for content_id in dict.fromkeys(request.ids):
-            try:
-                soft_delete_content_with_side_effects(content_id)
-                succeeded.append(content_id)
-            except ContentNotFoundError:
-                failed.append({"id": content_id, "reason": "content_not_found"})
-            except Exception:
-                failed.append({"id": content_id, "reason": "delete_failed"})
+        unique_ids = list(dict.fromkeys(request.ids))
+        if not unique_ids:
+            return ContentBatchDeleteResponse(succeeded=[], failed=[])
+        succeeded, missing = store.soft_delete_contents_batch(unique_ids)
+        failed: list[dict[str, str]] = [
+            {"id": content_id, "reason": "content_not_found"} for content_id in missing
+        ]
+        if succeeded:
+            get_ask_index().mark_deleted_batch(succeeded)
+            get_rag_service().rag_store.invalidate_contents_batch(succeeded)
+            for content_id in succeeded:
+                cleanup_content_artifacts(content_id)
         return ContentBatchDeleteResponse(succeeded=succeeded, failed=failed)
 
     @app.post("/api/v1/contents/batch", response_model=list[ContentResponse])
@@ -2972,9 +3121,9 @@ def create_app(
                     get_rag_service().rag_store.invalidate_content(content_id)
                     cleanup_content_artifacts(content_id)
                 else:
-                    content = store.restore_content(content_id)
-                    get_ask_index().sync_latest(content_id)
-                    start_rag_tagging(content_id)
+                    content = restore_content_with_side_effects(
+                        content_id, trigger_tagging=True,
+                    )
                 contents.append(_content_response(content))
         except ContentNotFoundError as error:
             raise HTTPException(status_code=404, detail="content_not_found") from error
@@ -3219,48 +3368,14 @@ def create_app(
         with app.state.link_query_lock:
             return _link_query_snapshot(record)
 
-    def _confirm_link_query(
+    def _confirm_link_query_claimed(
         request: LinkQueryConfirmRequest,
         background_tasks: BackgroundTasks,
+        selected: list[dict[str, object]],
+        submitted_ids: set[str],
         *,
         collection_metadata: dict[str, object] | None = None,
     ) -> LinkImportResponse:
-        _cleanup_link_queries()
-        _expire_link_query(request.query_id)
-        if request.favorite_folder_ids:
-            available_folders = {
-                folder.id for folder in store.list_favorite_folders()
-            }
-            missing = set(request.favorite_folder_ids) - available_folders
-            if missing:
-                raise HTTPException(status_code=404, detail="favorite_folder_not_found")
-        if request.tag_ids:
-            missing_tags = set(request.tag_ids) - {tag.id for tag in store.list_tags()}
-            if missing_tags:
-                raise HTTPException(status_code=404, detail="tag_not_found")
-
-        with app.state.link_query_lock:
-            record = app.state.link_queries.get(request.query_id)
-            if record is None:
-                raise HTTPException(status_code=404, detail="link_query_expired")
-            records = record.get("items")
-            if not isinstance(records, dict):
-                raise HTTPException(status_code=409, detail="link_query_invalid")
-            selected: list[dict[str, object]] = []
-            seen_item_ids: set[str] = set()
-            for item_id in request.item_ids:
-                if item_id in seen_item_ids:
-                    continue
-                seen_item_ids.add(item_id)
-                item = records.get(item_id)
-                if not isinstance(item, dict) or item.get("source") is None:
-                    raise HTTPException(status_code=422, detail="只能提交查询通过的链接")
-                if item.get("status") not in {"ready", "duplicate"}:
-                    raise HTTPException(status_code=422, detail="查询结果中存在不可提交的链接")
-                selected.append(item)
-
-        if not selected:
-            raise HTTPException(status_code=422, detail="请至少选择一条可提交链接")
         duplicate_matches = [
             store.find_duplicate_content(
                 canonical_url=item["source"].source_url,
@@ -3305,7 +3420,6 @@ def create_app(
         skipped: list[str] = []
         failed: list[LinkImportFailure] = []
         association_failures: list[LinkImportAssociationFailure] = []
-        submitted_ids: set[str] = set()
         for index, (item, duplicate) in enumerate(
             zip(selected, duplicate_matches, strict=True), start=1,
         ):
@@ -3319,8 +3433,9 @@ def create_app(
             if duplicate and request.duplicate_action == "reuse":
                 try:
                     if duplicate.deleted_at is not None:
-                        store.restore_content(duplicate.id)
-                        get_ask_index().sync_latest(duplicate.id)
+                        restore_content_with_side_effects(
+                            duplicate.id, trigger_tagging=False,
+                        )
                 except ContentNotFoundError:
                     duplicate = None
                 else:
@@ -3429,15 +3544,6 @@ def create_app(
                 )
                 failed.append(LinkImportFailure(url=input_url, reason=reason))
 
-        with app.state.link_query_lock:
-            record = app.state.link_queries.get(request.query_id)
-            if record is not None:
-                records = record.get("items")
-                if isinstance(records, dict):
-                    for item_id in submitted_ids:
-                        records.pop(item_id, None)
-                    if not records:
-                        app.state.link_queries.pop(request.query_id, None)
         first = accepted[0] if accepted else None
         return LinkImportResponse(
             content=first.content if first else None,
@@ -3448,6 +3554,67 @@ def create_app(
             failed=failed,
             association_failures=association_failures,
         )
+
+    def _confirm_link_query(
+        request: LinkQueryConfirmRequest,
+        background_tasks: BackgroundTasks,
+        *,
+        collection_metadata: dict[str, object] | None = None,
+    ) -> LinkImportResponse:
+        _cleanup_link_queries()
+        _expire_link_query(request.query_id)
+        if request.favorite_folder_ids:
+            available_folders = {
+                folder.id for folder in store.list_favorite_folders()
+            }
+            if set(request.favorite_folder_ids) - available_folders:
+                raise HTTPException(status_code=404, detail="favorite_folder_not_found")
+        if request.tag_ids:
+            if set(request.tag_ids) - {tag.id for tag in store.list_tags()}:
+                raise HTTPException(status_code=404, detail="tag_not_found")
+
+        with app.state.link_query_lock:
+            record = app.state.link_queries.get(request.query_id)
+            if not isinstance(record, dict):
+                raise HTTPException(status_code=404, detail="link_query_expired")
+            records = record.get("items")
+            if not isinstance(records, dict):
+                raise HTTPException(status_code=409, detail="link_query_invalid")
+            selected: list[dict[str, object]] = []
+            selected_statuses: dict[str, str] = {}
+            for item_id in dict.fromkeys(request.item_ids):
+                item = records.get(item_id)
+                if not isinstance(item, dict) or item.get("source") is None:
+                    raise HTTPException(status_code=422, detail="只能提交查询通过的链接")
+                original_status = item.get("status")
+                if original_status not in {"ready", "duplicate"}:
+                    raise HTTPException(status_code=422, detail="查询结果中存在不可提交的链接")
+                selected.append(item)
+                selected_statuses[item_id] = str(original_status)
+            if not selected:
+                raise HTTPException(status_code=422, detail="请至少选择一条可提交链接")
+            for item_id in selected_statuses:
+                records[item_id]["status"] = "submitting"
+
+        submitted_ids: set[str] = set()
+        try:
+            return _confirm_link_query_claimed(
+                request, background_tasks, selected, submitted_ids,
+                collection_metadata=collection_metadata,
+            )
+        finally:
+            with app.state.link_query_lock:
+                record = app.state.link_queries.get(request.query_id)
+                records = record.get("items") if isinstance(record, dict) else None
+                if isinstance(records, dict):
+                    for item_id in submitted_ids:
+                        records.pop(item_id, None)
+                    for item_id, original_status in selected_statuses.items():
+                        item = records.get(item_id)
+                        if isinstance(item, dict) and item.get("status") == "submitting":
+                            item["status"] = original_status
+                    if not records:
+                        app.state.link_queries.pop(request.query_id, None)
 
     @app.post(
         "/api/v1/imports/query/confirm",
@@ -3558,7 +3725,7 @@ def create_app(
 
     @app.get("/api/v1/imports/query/{query_id}", response_model=LinkQueryResponse)
     def get_link_query(query_id: str) -> LinkQueryResponse:
-        _cleanup_link_queries()
+        _cleanup_link_queries(throttle=True)
         _expire_link_query(query_id)
         with app.state.link_query_lock:
             record = app.state.link_queries.get(query_id)
@@ -3700,8 +3867,9 @@ def create_app(
         if duplicate and request.duplicate_action == "reuse":
             try:
                 if duplicate.deleted_at is not None:
-                    store.restore_content(duplicate.id)
-                    get_ask_index().sync_latest(duplicate.id)
+                    restore_content_with_side_effects(
+                        duplicate.id, trigger_tagging=False,
+                    )
                 if request.tag_ids or request.favorite_folder_ids or request.category:
                     store.update_content(
                         duplicate.id,
@@ -3802,31 +3970,34 @@ def create_app(
                     raise HTTPException(status_code=413, detail="文件大小超过 500MB 限制")
             except ValueError:
                 pass
-        if duplicate_action != "reuse":
-            check = summary_configuration_check(store)
-            if check.blocking:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"无法开始：{check.message}。{check.action}",
-                )
         uploads_dir = resolve_product_data_dir() / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
+        await run_in_threadpool(uploads_dir.mkdir, parents=True, exist_ok=True)
         upload_path = uploads_dir / f"{uuid4().hex}_{filename[-80:]}"
         total_bytes = 0
         try:
-            with upload_path.open("wb") as handle:
+            handle = await run_in_threadpool(upload_path.open, "wb")
+            try:
                 async for chunk in request.stream():
                     if not chunk:
                         continue
                     total_bytes += len(chunk)
                     if total_bytes > max_upload_bytes:
                         raise HTTPException(status_code=413, detail="文件大小超过 500MB 限制")
-                    handle.write(chunk)
+                    await run_in_threadpool(handle.write, chunk)
+            finally:
+                await run_in_threadpool(handle.close)
             if total_bytes == 0:
                 raise HTTPException(status_code=422, detail="上传文件内容为空")
+            if duplicate_action != "reuse":
+                check = await run_in_threadpool(summary_configuration_check, store)
+                if check.blocking:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"无法开始：{check.message}。{check.action}",
+                    )
         except Exception:
             try:
-                upload_path.unlink(missing_ok=True)
+                await run_in_threadpool(upload_path.unlink, missing_ok=True)
             except OSError:
                 pass
             raise
@@ -3838,16 +4009,18 @@ def create_app(
             duplicate_action=duplicate_action,
         )
         try:
-            result = _import_local_content(import_req, background_tasks, managed_upload=True)
+            result = await run_in_threadpool(
+                _import_local_content, import_req, background_tasks, managed_upload=True,
+            )
         except Exception:
             try:
-                upload_path.unlink(missing_ok=True)
+                await run_in_threadpool(upload_path.unlink, missing_ok=True)
             except OSError:
                 pass
             raise
         if result.reused or upload_path.suffix.lower() not in AUDIO_SUFFIXES:
             try:
-                upload_path.unlink(missing_ok=True)
+                await run_in_threadpool(upload_path.unlink, missing_ok=True)
             except OSError:
                 pass
         return result
@@ -3870,8 +4043,9 @@ def create_app(
             if duplicate is not None:
                 try:
                     if duplicate.deleted_at is not None:
-                        store.restore_content(duplicate.id)
-                        get_ask_index().sync_latest(duplicate.id)
+                        restore_content_with_side_effects(
+                            duplicate.id, trigger_tagging=False,
+                        )
                     reused = _duplicate_import_response(store, duplicate.id)
                     return LinkImportResponse(
                         content=reused.content,
@@ -3936,8 +4110,9 @@ def create_app(
         if duplicate and request.duplicate_action == "reuse":
             try:
                 if duplicate.deleted_at is not None:
-                    store.restore_content(duplicate.id)
-                    get_ask_index().sync_latest(duplicate.id)
+                    restore_content_with_side_effects(
+                        duplicate.id, trigger_tagging=False,
+                    )
                 reused = _duplicate_import_response(store, duplicate.id)
                 for source in sources:
                     _discard_temporary_audio(source)
@@ -3955,8 +4130,9 @@ def create_app(
             if duplicate_item and request.duplicate_action == "reuse":
                 try:
                     if duplicate_item.deleted_at is not None:
-                        store.restore_content(duplicate_item.id)
-                        get_ask_index().sync_latest(duplicate_item.id)
+                        restore_content_with_side_effects(
+                            duplicate_item.id, trigger_tagging=False,
+                        )
                     _discard_temporary_audio(source)
                     skipped.append(source.source_url or duplicate_item.id)
                     continue
@@ -4366,8 +4542,9 @@ def create_app(
                 if duplicate is not None:
                     try:
                         if duplicate.deleted_at is not None:
-                            store.restore_content(duplicate.id)
-                            get_ask_index().sync_latest(duplicate.id)
+                            restore_content_with_side_effects(
+                                duplicate.id, trigger_tagging=False,
+                            )
                     except ContentNotFoundError:
                         duplicate = None
                     else:
@@ -4429,8 +4606,9 @@ def create_app(
                 if duplicate and request.duplicate_action == "reuse":
                     try:
                         if duplicate.deleted_at is not None:
-                            store.restore_content(duplicate.id)
-                            get_ask_index().sync_latest(duplicate.id)
+                            restore_content_with_side_effects(
+                                duplicate.id, trigger_tagging=False,
+                            )
                         _discard_temporary_audio(source)
                         skipped.append(source.source_url or duplicate.id)
                         continue
@@ -4493,7 +4671,7 @@ def create_app(
             states = {JobState(state)} if state else None
         except ValueError as error:
             raise HTTPException(status_code=422, detail="invalid_job_state") from error
-        jobs = store.list_jobs(states=states)[:limit]
+        jobs = store.list_jobs(states=states, limit=limit)
         contents_by_run = store.get_contents_for_analysis_runs(
             [job.analysis_run_id for job in jobs]
         )
@@ -4528,8 +4706,22 @@ def create_app(
 
     def _queue_snapshot() -> dict[str, object]:
         snapshot = app.state.job_queue.snapshot()
-        persisted_queued = store.list_jobs(states={JobState.QUEUED})
-        persisted_paused = store.list_jobs(states={JobState.PAUSED})
+        all_jobs = store.list_jobs()
+        active_id = snapshot.get("active_job_id")
+        if not active_id:
+            active_id = next(
+                (
+                    job.id
+                    for job in all_jobs
+                    if job.state in _RUNNING_JOB_STATES
+                ),
+                None,
+            )
+        persisted_queued = [
+            job for job in all_jobs
+            if job.state is JobState.QUEUED and job.id != active_id
+        ]
+        persisted_queued_by_id = {job.id: job for job in persisted_queued}
         pending_ids = list(snapshot.get("job_ids", []))
         pending_set = set(pending_ids)
         ordered_ids = pending_ids + [job.id for job in persisted_queued if job.id not in pending_set]
@@ -4538,28 +4730,19 @@ def create_app(
         snapshot["items"] = [
             {
                 "job_id": job_id,
-                "priority": next((job.priority for job in persisted_queued if job.id == job_id), 0),
+                "priority": persisted_queued_by_id[job_id].priority
+                if job_id in persisted_queued_by_id else 0,
                 "queue_position": index,
             }
             for index, job_id in enumerate(ordered_ids, start=1)
         ]
         snapshot["persisted_queued"] = len(persisted_queued)
-        snapshot["persisted_paused"] = len(persisted_paused)
-        active_id = snapshot.get("active_job_id")
-        if not active_id:
-            active_id = next(
-                (
-                    job.id
-                    for job in store.list_jobs()
-                    if job.state in _RUNNING_JOB_STATES
-                ),
-                None,
-            )
+        snapshot["persisted_paused"] = sum(job.state is JobState.PAUSED for job in all_jobs)
         snapshot["active_job_id"] = active_id
         snapshot["active"] = 1 if active_id else 0
         snapshot["concurrency_limit"] = 1
         totals = {"total": 0, "waiting": 0, "paused": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0}
-        for job in store.list_jobs():
+        for job in all_jobs:
             totals["total"] += 1
             execution = _job_execution_state(job)
             if execution in {"running", "switching"}:
@@ -4612,19 +4795,32 @@ def create_app(
             raise HTTPException(status_code=404, detail="job_not_found") from error
         if job.state is not JobState.QUEUED and not _is_switch_requeue(job):
             raise HTTPException(status_code=409, detail="job_not_waiting")
-        snapshot = app.state.job_queue.move(request.job_id, request.target_index)
-        pending_ids = list(snapshot.get("job_ids", []))
-        if request.job_id not in pending_ids:
-            waiting_ids = [
-                item.id for item in store.list_jobs(states={JobState.QUEUED})
-            ]
-            waiting_ids.remove(request.job_id) if request.job_id in waiting_ids else None
-            target_index = max(0, min(request.target_index, len(waiting_ids)))
-            waiting_ids.insert(target_index, request.job_id)
-            for position, waiting_id in enumerate(waiting_ids, start=1):
-                waiting_job = store.get_job(waiting_id)
-                waiting_job.queue_position = position
-                store.save_job(waiting_job)
+        queue = app.state.job_queue
+        queue_state = queue.snapshot()
+        pending_ids = list(queue_state.get("job_ids", []))
+        pending_set = set(pending_ids)
+        active_job_id = queue_state.get("active_job_id")
+        if request.job_id == active_job_id:
+            raise HTTPException(status_code=409, detail="job_not_waiting")
+        ordered_ids = pending_ids + [
+            queued.id for queued in store.list_jobs(states={JobState.QUEUED})
+            if queued.id not in pending_set and queued.id != active_job_id
+        ]
+        if request.job_id not in ordered_ids:
+            return _queue_snapshot()
+        ordered_ids.remove(request.job_id)
+        target_index = max(0, min(request.target_index, len(ordered_ids)))
+        ordered_ids.insert(target_index, request.job_id)
+
+        for index, waiting_id in enumerate(ordered_ids):
+            if waiting_id not in pending_set:
+                queue.requeue(waiting_id, index=index)
+                pending_set.add(waiting_id)
+        queue.reorder(ordered_ids)
+        for position, waiting_id in enumerate(ordered_ids, start=1):
+            waiting_job = store.get_job(waiting_id)
+            waiting_job.queue_position = position
+            store.save_job(waiting_job)
         return _queue_snapshot()
 
     @app.post("/api/v1/queue/promote/{job_id}")
@@ -4664,21 +4860,42 @@ def create_app(
         ② 跨 ID 时用 store.find_duplicate_content（canonical_url + BVID+P 兜底）判重，
         且命中的内容必须仍在活跃归档集合里（回收站不算）。进行中任务不误判。
         """
-        archived_entries = store.list_history(archived_only=True, include_deleted=False)
-        archived_ids = {entry.content.id for entry in archived_entries}
-        items: list[DuplicateCheckItem] = []
-        for job_id in request.job_ids:
-            base = DuplicateCheckItem(job_id=job_id)
+        eligible_states = {JobState.FAILED, JobState.CANCELLED, JobState.PAUSED}
+        jobs_by_id: dict[str, object] = {}
+        candidate_by_job_id: dict[str, object] = {}
+        candidate_ids: set[str] = set()
+        for job_id in dict.fromkeys(request.job_ids):
             try:
                 job = store.get_job(job_id)
             except LookupError:
+                continue
+            jobs_by_id[job_id] = job
+            if job.state not in eligible_states:
+                continue
+            content = _job_content(job)
+            if content is None:
+                continue
+            candidate_by_job_id[job_id] = content
+            candidate_ids.add(content.id)
+            source_url = job.metadata.get("source_url")
+            if isinstance(source_url, str) and source_url.strip():
+                duplicate = store.find_duplicate_content(canonical_url=source_url)
+                if duplicate is not None:
+                    candidate_by_job_id[f"{job_id}:duplicate"] = duplicate
+                    candidate_ids.add(duplicate.id)
+        archived_ids = store.archived_content_ids(candidate_ids)
+        items: list[DuplicateCheckItem] = []
+        for job_id in request.job_ids:
+            base = DuplicateCheckItem(job_id=job_id)
+            job = jobs_by_id.get(job_id)
+            if job is None:
                 items.append(base)
                 continue
             # 只标记用户可见的失败/暂停项；进行中/排队/完成不判为重复。
-            if job.state not in {JobState.FAILED, JobState.CANCELLED, JobState.PAUSED}:
+            if job.state not in eligible_states:
                 items.append(base)
                 continue
-            content = _job_content(job)
+            content = candidate_by_job_id.get(job_id)
             if content is None:
                 items.append(base)
                 continue
@@ -4688,11 +4905,9 @@ def create_app(
                 matched = content
             # 第二层：跨 ID 用来源身份判重，且命中内容必须仍在活跃归档集合里。
             if matched is None:
-                source_url = job.metadata.get("source_url")
-                if isinstance(source_url, str) and source_url.strip():
-                    candidate = store.find_duplicate_content(canonical_url=source_url)
-                    if candidate is not None and candidate.id in archived_ids:
-                        matched = candidate
+                candidate = candidate_by_job_id.get(f"{job_id}:duplicate")
+                if candidate is not None and candidate.id in archived_ids:
+                    matched = candidate
             if matched is not None:
                 base.is_duplicate = True
                 base.matched_content_id = matched.id
@@ -5853,7 +6068,9 @@ def create_app(
         )
         if not _is_partial_summary_version(store, version):
             store.update_summary_text(content_id, version.markdown)
-            _sync_edited_full_summary_archive(store, content_id, version.markdown, get_ask_index)
+            _sync_edited_full_summary_archive(
+                store, content_id, version.markdown, enqueue_content_embedding,
+            )
         return _summary_version_response(version)
 
     @app.post(
@@ -6206,11 +6423,20 @@ def create_app(
     @app.get("/api/v1/ask/index/status")
     def get_ask_index_status() -> dict[str, object]:
         index = get_ask_index() if _read_ask_siliconflow_key(store)[0] else app.state.ask_index
-        text_coverage = index.coverage_snapshot() if index is not None else None
+        archived_content_ids = {
+            entry.content.id
+            for entry in store.list_history(archived_only=True, include_deleted=False)
+        }
+        text_coverage = (
+            index.coverage_snapshot(content_ids=archived_content_ids)
+            if index is not None else None
+        )
         vector_coverage = None
         if index is not None and index.vector_configured:
             try:
-                vector_coverage = index.vector_state_coverage_snapshot()
+                vector_coverage = index.vector_state_coverage_snapshot(
+                    content_ids=archived_content_ids,
+                )
             except AskEmbeddingUnavailableError:
                 vector_coverage = None
         rebuild_state = app.state.ask_index_backfill_status
@@ -6224,7 +6450,7 @@ def create_app(
         total_completed = (
             text_coverage["total_completed"]
             if text_coverage is not None
-            else len(store.list_history(archived_only=True, include_deleted=False))
+            else len(archived_content_ids)
         )
         return {
             "retrieval_configured": bool(_read_ask_siliconflow_key(store)[0]),
@@ -6638,6 +6864,11 @@ def create_app(
         except LookupError as error:
             raise HTTPException(status_code=404, detail="问答会话不存在") from error
 
+    @app.delete("/api/v1/ask/sessions/archived")
+    def delete_archived_ask_sessions() -> dict[str, int]:
+        deleted = get_rag_service().rag_store.delete_archived_sessions()
+        return {"deleted": deleted}
+
     @app.delete("/api/v1/ask/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
     def delete_ask_session(session_id: str) -> None:
         try:
@@ -6808,15 +7039,37 @@ def create_app(
         backup_root = (app.state.archive_root / "backups").resolve()
         if backup_root not in backup_path.parents:
             raise HTTPException(status_code=422, detail="backup_path_must_be_in_backup_directory")
+        if not backup_path.is_file():
+            raise HTTPException(status_code=404, detail="backup_not_found")
         try:
-            restored = restore_backup(store, app.state.archive_root, backup_path)
-            ask_index = get_ask_index()
-            ask_index_backfill = ask_index.backfill()
+            ask_index_backfill = {"indexed": 0, "partial": 0, "failed": 0, "deleted": 0}
+            ask_index_backfill_status = "failed"
+            with app.state.ask_index_restore_lock:
+                ask_index = get_ask_index()
+                with app.state.ask_index_backfill_lock:
+                    app.state.ask_index_restore_in_progress = True
+                    app.state.ask_index_backfill_generation += 1
+                    ask_index.begin_restore()
+                try:
+                    restored = restore_backup(store, app.state.archive_root, backup_path)
+                finally:
+                    ask_index.end_restore()
+                    with app.state.ask_index_backfill_lock:
+                        app.state.ask_index_restore_in_progress = False
+                    try:
+                        scheduled = schedule_ask_index_backfill(
+                            ask_index, classify_after=True, force=True,
+                        )
+                        ask_index_backfill_status = "scheduled" if scheduled else "running"
+                    except Exception:
+                        logger.exception(
+                            "Q&A index backfill could not be scheduled after restore"
+                        )
             ask_index_coverage = ask_index.coverage_snapshot()
             ask_index_vector_coverage = {}
             if ask_index.vector_configured:
                 try:
-                    ask_index_vector_coverage = ask_index.vector_coverage_snapshot()
+                    ask_index_vector_coverage = ask_index.vector_state_coverage_snapshot()
                 except AskEmbeddingUnavailableError as error:
                     ask_index_vector_coverage = {
                         "status": "unavailable",
@@ -6824,15 +7077,16 @@ def create_app(
                         "message": str(error),
                     }
             logger.info(
-                "Q&A indexes reconciled after backup restore: "
-                "backfill=%s coverage=%s vector_coverage=%s",
-                ask_index_backfill,
+                "Q&A index backfill scheduled after backup restore: "
+                "status=%s coverage=%s vector_coverage=%s",
+                ask_index_backfill_status,
                 ask_index_coverage,
                 ask_index_vector_coverage,
             )
             return BackupRestoreResponse(
                 **restored,
                 ask_index_backfill=ask_index_backfill,
+                ask_index_backfill_status=ask_index_backfill_status,
                 ask_index_coverage=ask_index_coverage,
                 ask_index_vector_coverage=ask_index_vector_coverage,
             )
@@ -7610,6 +7864,7 @@ def create_app(
                     status_code=409,
                     detail="有任务正在排队或运行，请等待完成或暂停后再切换归档目录",
                 )
+            archive_purge.drain()
             try:
                 archive_plan = plan_migration(
                     current_archive_root,
@@ -8470,37 +8725,67 @@ def _sync_edited_full_summary_archive(
     store: SQLiteStore,
     content_id: str,
     summary_markdown: str,
-    get_ask_index,
+    enqueue_content_embedding,
 ) -> None:
+    with _content_archive_lock(content_id):
+        latest_summary = store.get_summary(content_id)
+        if latest_summary is not None:
+            summary_markdown = latest_summary
+        updated = _write_edited_full_summary_archive(
+            store, content_id, summary_markdown,
+        )
+    if updated:
+        enqueue_content_embedding(content_id, classify_after=True)
+
+
+def _write_edited_full_summary_archive(
+    store: SQLiteStore,
+    content_id: str,
+    summary_markdown: str,
+) -> bool:
     try:
         entry = store.get_history_entry(content_id)
     except ContentNotFoundError:
-        return
+        return False
     archive_path = entry.job.metadata.get("archive_path")
     if not isinstance(archive_path, str) or not archive_path.strip():
-        return
+        return False
     directory = Path(archive_path)
     record_path = directory / "record.json"
     index_path = directory / "index.md"
     if not record_path.is_file():
-        return
+        return False
     try:
         if index_path.is_file():
             _restore_archive_index_rollback(record_path, index_path)
         record = json.loads(record_path.read_text(encoding="utf-8"))
         if not isinstance(record, dict):
-            return
+            return False
         rendered = render_markdown(record, summary_markdown)
         if index_path.is_file():
             _write_archive_record_and_index(record_path, index_path, record, rendered)
         else:
             index_path.write_text(rendered, encoding="utf-8")
     except (OSError, ValueError):
-        return
-    get_ask_index().sync_latest(content_id)
+        return False
+    return True
 
 
-def _sync_content_introduction(store: SQLiteStore, content_id: str, introduction: str) -> None:
+def _sync_content_introduction(
+    store: SQLiteStore, content_id: str, introduction: str | None,
+) -> None:
+    with _content_archive_lock(content_id):
+        if introduction is None:
+            try:
+                introduction = store.get_content(content_id).introduction or ""
+            except ContentNotFoundError:
+                return
+        _write_content_introduction_archive(store, content_id, introduction)
+
+
+def _write_content_introduction_archive(
+    store: SQLiteStore, content_id: str, introduction: str,
+) -> None:
     """Keep the structured archive record and its Markdown header in sync."""
 
     try:
@@ -8541,7 +8826,21 @@ def _sync_content_introduction(store: SQLiteStore, content_id: str, introduction
         return
 
 
-def _sync_content_tags(store: SQLiteStore, content_id: str, tag_names: list[str]) -> None:
+def _sync_content_tags(
+    store: SQLiteStore, content_id: str, tag_names: list[str] | None,
+) -> None:
+    with _content_archive_lock(content_id):
+        if tag_names is None:
+            try:
+                tag_names = store.tag_names(content_id)
+            except ContentNotFoundError:
+                return
+        _write_content_tags_archive(store, content_id, tag_names)
+
+
+def _write_content_tags_archive(
+    store: SQLiteStore, content_id: str, tag_names: list[str],
+) -> None:
     """Update tag metadata in an existing portable archive when relations change."""
 
     try:

@@ -313,7 +313,6 @@ class RagService:
             self.rag_store.set_coverage(content_id, source_version=source_version,
                 material_level=material_level, status="failed", error_code="summary_missing", trace=trace)
             return {"status": "failed", "error_code": "summary_missing", "trace": trace}
-        self.index.sync_latest(content_id)
         spans = self.index.read_content_spans(content_id, evidence_kind="summary")
         if not spans:
             self.rag_store.set_coverage(content_id, source_version=source_version,
@@ -339,13 +338,13 @@ class RagService:
             payload_bytes = generator.structured_json_request_bytes(
                 prompt, TAG_SCHEMA, max_output_tokens=1000
             )
-            if payload_bytes > 8000:
+            if payload_bytes > 16000:
                 self.rag_store.set_coverage(content_id, source_version=source_version,
                     material_level=material_level, status="failed", error_code="tag_input_budget_exceeded",
                     trace={**trace, "input_bytes": payload_bytes})
                 return {"status": "failed", "error_code": "tag_input_budget_exceeded", "trace": trace}
             output, meta = generator.complete_json(
-                prompt, TAG_SCHEMA, timeout=20, max_output_tokens=1000, max_input_bytes=8000
+                prompt, TAG_SCHEMA, timeout=20, max_output_tokens=1000, max_input_bytes=16000
             )
             _strict_keys(output, {"topics", "detail_tags"})
             if (not isinstance(output["topics"], list) or len(output["topics"]) > 5

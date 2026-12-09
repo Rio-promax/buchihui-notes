@@ -15,6 +15,8 @@ const chunkingPage = document.querySelector("#chunking-page");
 const chunkingPrevious = document.querySelector("#chunking-previous");
 const chunkingNext = document.querySelector("#chunking-next");
 const chunkingRun = document.querySelector("#chunking-run");
+let chunkingRunBusy = false;
+const tagReviewBusy = new Map();
 const chunkingResults = document.querySelector("#chunking-results");
 const indexRebuild = document.querySelector("#index-rebuild");
 let graphState = { query: "", contentId: "", facetId: "", offset: 0 };
@@ -158,8 +160,8 @@ function selectedChunkingContentIds() {
 
 function updateChunkingSelection() {
   const selected = selectedChunkingContentIds();
-  chunkingRun.disabled = selected.length === 0;
-  chunkingRun.textContent = `重建选中 · ${selected.length}/5`;
+  chunkingRun.disabled = chunkingRunBusy || selected.length === 0;
+  chunkingRun.textContent = chunkingRunBusy ? "重建中…" : `重建选中 · ${selected.length}/5`;
 }
 
 function renderChunkingSamples(data) {
@@ -265,6 +267,9 @@ function renderTagReviews(items) {
       const button = element("button", "", label);
       button.type = "button";
       button.dataset.decision = decision;
+      const busyDecision = tagReviewBusy.get(candidate.id);
+      button.disabled = Boolean(busyDecision);
+      if (busyDecision === decision) button.textContent = "提交中…";
       controls.append(button);
     }
     card.append(controls);
@@ -733,8 +738,9 @@ chunkingNext.addEventListener("click", () => {
 
 chunkingRun.addEventListener("click", async () => {
   const contentIds = selectedChunkingContentIds();
-  if (!contentIds.length || contentIds.length > 5) return;
-  chunkingRun.disabled = true;
+  if (chunkingRunBusy || !contentIds.length || contentIds.length > 5) return;
+  chunkingRunBusy = true;
+  updateChunkingSelection();
   notice.textContent = "";
   try {
     const result = await request("/api/v1/dev/rag/chunking/backfill", {
@@ -747,6 +753,7 @@ chunkingRun.addEventListener("click", async () => {
   } catch (error) {
     notice.textContent = `样本重建失败 · ${error.message}`;
   } finally {
+    chunkingRunBusy = false;
     updateChunkingSelection();
   }
 });
@@ -755,20 +762,32 @@ tagReviewList.addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-decision]");
   const card = button?.closest("[data-tag-id]");
   if (!button || !card) return;
-  button.disabled = true;
+  const tagId = card.dataset.tagId;
+  if (tagReviewBusy.has(tagId)) return;
+  const decision = button.dataset.decision;
+  tagReviewBusy.set(tagId, decision);
+  card.querySelectorAll("button[data-decision]").forEach((item) => {
+    item.disabled = true;
+    if (item === button) item.textContent = "提交中…";
+  });
   try {
-    await request(`/api/v1/dev/rag/tag-reviews/${encodeURIComponent(card.dataset.tagId)}`, {
+    await request(`/api/v1/dev/rag/tag-reviews/${encodeURIComponent(tagId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        decision: button.dataset.decision,
+        decision,
         note: card.querySelector("[data-review-note]").value,
       }),
     });
+    tagReviewBusy.delete(tagId);
     await refresh();
   } catch (error) {
+    tagReviewBusy.delete(tagId);
     notice.textContent = `审核失败 · ${error.message}`;
-    button.disabled = false;
+    card.querySelectorAll("button[data-decision]").forEach((item) => {
+      item.disabled = false;
+      item.textContent = item.dataset.decision === "approved" ? "通过" : "拒绝";
+    });
   }
 });
 

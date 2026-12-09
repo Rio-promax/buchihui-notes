@@ -22,7 +22,115 @@ DEFAULT_SUMMARY_TIMEOUT_SECONDS = 120
 SUMMARY_API_MODE_CHAT = "chat_completions"
 SUMMARY_API_MODE_RESPONSES = "responses"
 SUMMARY_API_MODES = frozenset({SUMMARY_API_MODE_CHAT, SUMMARY_API_MODE_RESPONSES})
-_DEEPSEEK_THINKING_MODELS = frozenset({"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"})
+_THINKING_CONTROL_KEYS = ("reasoning", "thinking", "enable_thinking", "reasoning_effort")
+_THINKING_CONTROL_CACHE: dict[tuple[str, str, str], dict[str, object]] = {}
+_THINKING_ENABLE_FALSE_HOSTS = frozenset({
+    "api.siliconflow.cn",
+    "api.siliconflow.com",
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+})
+_THINKING_DISABLED_OBJ_HOSTS = frozenset({
+    "api.deepseek.com",
+    "open.bigmodel.cn",
+    "api.moonshot.cn",
+    "api.moonshot.ai",
+})
+_REASONING_EFFORT_NONE_HOSTS = frozenset({
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.groq.com",
+    "api.x.ai",
+})
+_REASONING_OBJ_NONE_HOSTS = frozenset({
+    "openrouter.ai",
+})
+
+
+def _thinking_disable_candidates(api_url: str, api_mode: str) -> tuple[dict[str, object], ...]:
+    """Return ordered parameter patches to disable reasoning/thinking for any API."""
+    if api_mode == SUMMARY_API_MODE_RESPONSES:
+        return ({"reasoning": {"effort": "none"}}, {})
+    host = (urlsplit(api_url.strip()).hostname or "").lower()
+    if host in _THINKING_ENABLE_FALSE_HOSTS or host.endswith(".maas.aliyuncs.com"):
+        return ({"enable_thinking": False}, {})
+    if host in _THINKING_DISABLED_OBJ_HOSTS or host.endswith(".volces.com"):
+        return ({"thinking": {"type": "disabled"}}, {})
+    if host in _REASONING_OBJ_NONE_HOSTS:
+        return ({"reasoning": {"effort": "none"}}, {})
+    if host in _REASONING_EFFORT_NONE_HOSTS:
+        return ({"reasoning_effort": "none"}, {})
+    return (
+        {"enable_thinking": False},
+        {"thinking": {"type": "disabled"}},
+        {"reasoning_effort": "none"},
+        {},
+    )
+
+
+def _is_thinking_param_rejection(error: SummaryProviderError, patch: dict[str, object]) -> bool:
+    """True when a provider rejected a thinking-control field with HTTP 400/422."""
+    if not patch:
+        return False
+    message = str(error)
+    if "HTTP 400" not in message and "HTTP 422" not in message:
+        return False
+    lowered = message.lower()
+    non_param_signals = (
+        "context length",
+        "maximum context",
+        "context_length_exceeded",
+        "too many tokens",
+        "token limit",
+        "insufficient",
+        "quota",
+        "balance",
+        "credit",
+        "rate limit",
+        "model_not_found",
+        "model not found",
+        "does not exist",
+        "unauthorized",
+        "invalid api key",
+    )
+    if any(signal in lowered for signal in non_param_signals):
+        return False
+    if any(key.lower() in lowered for key in patch):
+        return True
+    other_field_signals = (
+        "json_schema",
+        "response_format",
+        "max_tokens",
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "tools",
+        "tool_choice",
+        "messages",
+        "instructions",
+        "image_url",
+        "input_image",
+    )
+    if any(field in lowered for field in other_field_signals):
+        return False
+    param_signals = (
+        "unknown",
+        "unrecognized",
+        "unsupported",
+        "unexpected",
+        "extra_forbidden",
+        "extra inputs are not permitted",
+        "not permitted",
+        "not allowed",
+        "invalid",
+        "parameter",
+        "field",
+        "reasoning",
+        "thinking",
+        "参数",
+        "不支持",
+    )
+    return any(signal in lowered for signal in param_signals)
 
 
 class SummaryProviderError(RuntimeError):
@@ -238,25 +346,34 @@ class OpenAICompatibleSummarizer:
     name = "openai-compatible"
 
     def __init__(self, settings: SummarySettings, *, json_object_mode: bool = False,
-                 disable_qwen_thinking: bool = False) -> None:
+                 disable_qwen_thinking: bool = False,
+                 disable_agent_thinking: bool = False) -> None:
         self.settings = settings
         self.json_object_mode = json_object_mode
         self.disable_qwen_thinking = disable_qwen_thinking
+        self.disable_agent_thinking = disable_agent_thinking
 
     @classmethod
     def for_tool_agent(cls, settings: SummarySettings) -> OpenAICompatibleSummarizer:
         url = urlsplit(settings.api_url)
         if url.hostname != "api.deepseek.com":
-            return cls(settings, disable_qwen_thinking=(
-                url.hostname == "dashscope.aliyuncs.com"
-                and settings.model.lower().startswith("qwen3.8")
-            ))
+            return cls(
+                settings,
+                disable_qwen_thinking=(
+                    url.hostname == "dashscope.aliyuncs.com"
+                    and settings.model.lower().startswith("qwen3.8")
+                ),
+                disable_agent_thinking=True,
+            )
         # The DeepSeek endpoint accepts JSON output, but rejects the action
         # union in the agent's strict response schema.
         path = url.path.rstrip("/").removesuffix("/responses").removesuffix("/chat/completions")
         endpoint = urlunsplit(url._replace(path=path + "/chat/completions"))
-        return cls(replace(settings, api_url=endpoint, api_mode=SUMMARY_API_MODE_CHAT),
-                   json_object_mode=True)
+        return cls(
+            replace(settings, api_url=endpoint, api_mode=SUMMARY_API_MODE_CHAT),
+            json_object_mode=True,
+            disable_agent_thinking=True,
+        )
 
     def summarize_chunks(
         self,
@@ -275,6 +392,7 @@ class OpenAICompatibleSummarizer:
             raise SummaryProviderError("没有可发送给总结模型的转写分块")
         if not prompt.strip():
             raise SummaryProviderError("总结 Prompt 不能为空")
+        api_mode = resolve_summary_api_mode(self.settings.api_url, self.settings.api_mode)
         user_content = _summary_input(
             title,
             strength,
@@ -285,12 +403,13 @@ class OpenAICompatibleSummarizer:
             text_material=text_material,
             has_images=bool(image_data_urls),
         )
-        response = self._request(
+        response = self._request_with_thinking_fallback(
             self._summary_payload(
                 prompt=prompt,
                 user_content=user_content,
                 image_data_urls=image_data_urls,
-            )
+            ),
+            api_mode=api_mode,
         )
         try:
             return _parse_summary(_extract_summary_text(response))
@@ -299,12 +418,13 @@ class OpenAICompatibleSummarizer:
                 f"{user_content}\n\n上次响应未提供可交付的总结。"
                 "请只输出一份最终正文，省略写作计划、推理和所有中间版本。"
             )
-        response = self._request(
+        response = self._request_with_thinking_fallback(
             self._summary_payload(
                 prompt=prompt,
                 user_content=retry_content,
                 image_data_urls=image_data_urls,
-            )
+            ),
+            api_mode=api_mode,
         )
         return _parse_summary(_extract_summary_text(response))
 
@@ -320,26 +440,33 @@ class OpenAICompatibleSummarizer:
         summary = summary_markdown.strip()
         if not summary:
             raise SummaryProviderError("没有可用于生成简介的正文总结")
+        api_mode = resolve_summary_api_mode(self.settings.api_url, self.settings.api_mode)
         user_content = (
             f"标题（简介会展示在其下方）：{title.strip()}\n\n"
             f"<summary>\n{summary}\n</summary>\n\n"
             "请直接输出一条符合规则的简介。"
         )
-        response = self._request(self._summary_payload(
-            prompt=prompt, disable_thinking=True, user_content=user_content,
-        ))
+        response = self._request_with_thinking_fallback(
+            self._summary_payload(
+                prompt=prompt, disable_thinking=True, user_content=user_content,
+            ),
+            api_mode=api_mode,
+        )
         try:
             return _normalize_introduction(_extract_text(response))
         except SummaryProviderError:
             # A malformed reply can be corrected once without changing the saved summary.
-            response = self._request(self._summary_payload(
-                prompt=prompt,
-                disable_thinking=True,
-                user_content=(
-                    f"{user_content}\n\n上一条回复格式不合格。"
-                    f"用 1–{MAX_INTRODUCTION_CHARS} 个可见字符写一句简介，说明这篇内容具体讲了什么。"
+            response = self._request_with_thinking_fallback(
+                self._summary_payload(
+                    prompt=prompt,
+                    disable_thinking=True,
+                    user_content=(
+                        f"{user_content}\n\n上一条回复格式不合格。"
+                        f"用 1–{MAX_INTRODUCTION_CHARS} 个可见字符写一句简介，说明这篇内容具体讲了什么。"
+                    ),
                 ),
-            ))
+                api_mode=api_mode,
+            )
             return _normalize_introduction(_extract_text(response))
 
     def test_connection(self) -> None:
@@ -351,7 +478,7 @@ class OpenAICompatibleSummarizer:
         )
         req_payload[limit_key] = 16
         try:
-            payload = self._request(req_payload)
+            payload = self._request_with_thinking_fallback(req_payload, api_mode=api_mode)
         except SummaryProviderError as error:
             message = str(error)
             lowered = message.lower()
@@ -359,7 +486,7 @@ class OpenAICompatibleSummarizer:
                 "max_tokens" in lowered or "max_output_tokens" in lowered
             ):
                 req_payload.pop(limit_key, None)
-                payload = self._request(req_payload)
+                payload = self._request_with_thinking_fallback(req_payload, api_mode=api_mode)
             else:
                 raise
         if not _extract_text(payload).strip():
@@ -393,15 +520,25 @@ class OpenAICompatibleSummarizer:
             raise SummaryProviderError(
                 f"问答请求超过 {max_input_bytes} 字节输入预算（当前 {input_bytes} 字节）"
             )
-        bounded = OpenAICompatibleSummarizer(SummarySettings(
-            api_url=self.settings.api_url,
-            api_key=self.settings.api_key,
-            model=self.settings.model,
-            timeout_seconds=max(1, int(timeout)),
-            api_mode=self.settings.api_mode,
-            provider=self.settings.provider,
-        ))
-        response = bounded._request(payload) if on_answer is None else bounded._request(payload, on_answer=on_answer)
+        bounded = OpenAICompatibleSummarizer(
+            SummarySettings(
+                api_url=self.settings.api_url,
+                api_key=self.settings.api_key,
+                model=self.settings.model,
+                timeout_seconds=max(1, int(timeout)),
+                api_mode=self.settings.api_mode,
+                provider=self.settings.provider,
+            ),
+            json_object_mode=self.json_object_mode,
+            disable_qwen_thinking=self.disable_qwen_thinking,
+            disable_agent_thinking=self.disable_agent_thinking,
+        )
+        if self.disable_agent_thinking:
+            response = bounded._request_with_thinking_fallback(
+                payload, api_mode=api_mode, disable_thinking=True, on_answer=on_answer,
+            )
+        else:
+            response = bounded._request(payload) if on_answer is None else bounded._request(payload, on_answer=on_answer)
         try:
             result = json.loads(_extract_text(response))
         except (SummaryProviderError, json.JSONDecodeError) as error:
@@ -532,6 +669,16 @@ class OpenAICompatibleSummarizer:
             )
         return unique_models
 
+    def _thinking_cache_key(self, api_mode: str) -> tuple[str, str, str]:
+        endpoint = summary_endpoint(self.settings.api_url, api_mode)
+        return (endpoint.lower(), api_mode, self.settings.model.strip().lower())
+
+    def _preferred_thinking_patch(self, api_mode: str) -> dict[str, object]:
+        cache_key = self._thinking_cache_key(api_mode)
+        if cache_key in _THINKING_CONTROL_CACHE:
+            return dict(_THINKING_CONTROL_CACHE[cache_key])
+        return dict(_thinking_disable_candidates(self.settings.api_url, api_mode)[0])
+
     def _summary_payload(
         self,
         *,
@@ -544,13 +691,6 @@ class OpenAICompatibleSummarizer:
 
         user_content = f"{user_content}\n\n请按以下要求处理上面的素材：\n<summary_instructions>\n{prompt}\n</summary_instructions>"
         api_mode = resolve_summary_api_mode(self.settings.api_url, self.settings.api_mode)
-        endpoint = urlsplit(self.settings.api_url.strip())
-        disable_deepseek_thinking = (
-            disable_thinking
-            and endpoint.scheme == "https"
-            and endpoint.hostname == "api.deepseek.com"
-            and self.settings.model.strip().lower() in _DEEPSEEK_THINKING_MODELS
-        )
         valid_images = tuple(url for url in image_data_urls if isinstance(url, str) and url.strip())
         if api_mode == SUMMARY_API_MODE_RESPONSES:
             input_value: object = user_content
@@ -569,8 +709,8 @@ class OpenAICompatibleSummarizer:
                 "instructions": prompt,
                 "input": input_value,
             }
-            if disable_deepseek_thinking:
-                payload["reasoning"] = {"effort": "none"}
+            if disable_thinking:
+                payload.update(self._preferred_thinking_patch(api_mode))
             return payload
         user_message_content: object = user_content
         if valid_images:
@@ -586,9 +726,49 @@ class OpenAICompatibleSummarizer:
             ],
             "temperature": 0.2,
         }
-        if disable_deepseek_thinking:
-            payload["thinking"] = {"type": "disabled"}
+        if disable_thinking:
+            payload.update(self._preferred_thinking_patch(api_mode))
         return payload
+
+    def _request_with_thinking_fallback(
+        self,
+        payload: dict[str, object],
+        *,
+        api_mode: str,
+        disable_thinking: bool = True,
+        on_answer=None,
+    ) -> dict[str, object]:
+        def _send(body: dict[str, object]) -> dict[str, object]:
+            return self._request(body) if on_answer is None else self._request(body, on_answer=on_answer)
+
+        if not disable_thinking:
+            return _send(payload)
+        cache_key = self._thinking_cache_key(api_mode)
+        base_payload = {k: v for k, v in payload.items() if k not in _THINKING_CONTROL_KEYS}
+        candidates: list[dict[str, object]] = []
+        cached = _THINKING_CONTROL_CACHE.get(cache_key)
+        if cached is not None:
+            candidates.append(dict(cached))
+        for item in _thinking_disable_candidates(self.settings.api_url, api_mode):
+            if item not in candidates:
+                candidates.append(dict(item))
+        last_error: SummaryProviderError | None = None
+        for index, patch in enumerate(candidates):
+            attempt_payload = {**base_payload, **patch}
+            try:
+                response = _send(attempt_payload)
+            except SummaryProviderError as error:
+                last_error = error
+                has_next = index + 1 < len(candidates)
+                if has_next and _is_thinking_param_rejection(error, patch):
+                    continue
+                raise
+            if len(_THINKING_CONTROL_CACHE) > 256:
+                _THINKING_CONTROL_CACHE.clear()
+            _THINKING_CONTROL_CACHE[cache_key] = dict(patch)
+            return response
+        assert last_error is not None
+        raise last_error
 
     def _request(self, payload: dict[str, object], *, on_answer=None) -> dict[str, object]:
         api_key = self.settings.api_key.strip()

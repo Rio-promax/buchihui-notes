@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from threading import Event, Thread
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -170,3 +171,82 @@ def test_startup_held_queued_job_can_resume_through_existing_endpoint(tmp_path, 
 
     assert response.status_code == 200
     assert submitted == [job.id]
+
+
+def test_queue_move_uses_the_full_order_for_in_memory_and_persisted_waiting_jobs(tmp_path) -> None:
+    app = _app(tmp_path)
+    store = app.state.store
+    _, first = _create_job(store, "memory-first")
+    _, persisted = _create_job(store, "persisted-middle")
+    _, third = _create_job(store, "memory-third")
+    app.state.job_queue.requeue(first.id, index=0)
+    app.state.job_queue.requeue(third.id, index=1)
+
+    with TestClient(app) as client:
+        initial = client.get("/api/v1/queue").json()
+        assert initial["job_ids"] == [first.id, third.id, persisted.id]
+
+        response = client.post(
+            "/api/v1/queue/move",
+            json={"job_id": first.id, "target_index": 2},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["job_ids"] == [third.id, persisted.id, first.id]
+    assert app.state.job_queue.snapshot()["job_ids"] == [third.id, persisted.id, first.id]
+
+
+def test_queue_move_does_not_requeue_active_job_still_stored_as_queued(tmp_path, monkeypatch) -> None:
+    app = _app(tmp_path)
+    store = app.state.store
+    _, active = _create_job(store, "active-still-queued")
+    _, waiting = _create_job(store, "waiting")
+    queue = app.state.job_queue
+    started: list[str] = []
+    active_started = Event()
+    finish_active = Event()
+
+    def runner(job_id: str, _transcript) -> None:
+        started.append(job_id)
+        if job_id == active.id and len(started) == 1:
+            active_started.set()
+            assert finish_active.wait(timeout=5)
+
+    worker = Thread(target=lambda: queue.submit(active.id, None, runner))
+    worker.start()
+    assert active_started.wait(timeout=5)
+
+    try:
+        with TestClient(app) as client:
+            original_snapshot = queue.snapshot
+            stale_snapshot_returned = False
+
+            def snapshot_with_stale_active_id():
+                nonlocal stale_snapshot_returned
+                snapshot = original_snapshot()
+                if not stale_snapshot_returned:
+                    stale_snapshot_returned = True
+                    snapshot["active_job_id"] = None
+                    snapshot["active"] = 0
+                return snapshot
+
+            monkeypatch.setattr(queue, "snapshot", snapshot_with_stale_active_id)
+            response = client.post(
+                "/api/v1/queue/move",
+                json={"job_id": waiting.id, "target_index": 0},
+            )
+            active_response = client.post(
+                "/api/v1/queue/move",
+                json={"job_id": active.id, "target_index": 0},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["active_job_id"] == active.id
+        assert response.json()["job_ids"] == [waiting.id]
+        assert active_response.status_code == 409
+    finally:
+        finish_active.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert started == [active.id, waiting.id]

@@ -123,6 +123,18 @@ class LocalJobQueue:
         """
 
         with self._lock:
+            if job_id == self._active:
+                try:
+                    stored = self.store.get_job(job_id)
+                except LookupError:
+                    return self.snapshot()
+                stored_state = getattr(
+                    getattr(stored, "state", None),
+                    "value",
+                    getattr(stored, "state", None),
+                )
+                if stored_state != "paused":
+                    return self.snapshot()
             if any(item.job_id == job_id for item in self._pending):
                 return self.snapshot()
             item = _QueueItem(job_id, None, 0, self._sequence)

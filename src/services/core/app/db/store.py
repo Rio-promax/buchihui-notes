@@ -897,6 +897,75 @@ class SQLiteStore:
             row.updated_at = now
         return _content_from_row(row)
 
+    def soft_delete_contents_batch(
+        self, content_ids: Sequence[str], *, chunk_size: int = 200,
+    ) -> tuple[list[str], list[str]]:
+        """Soft-delete multiple contents in batched transactions.
+
+        Returns ``(succeeded_ids, missing_ids)`` preserving input order.
+        """
+        unique_ids = list(dict.fromkeys(content_ids))
+        if not unique_ids:
+            return [], []
+        succeeded: list[str] = []
+        missing: list[str] = []
+        now = datetime.now(UTC)
+        terminal_job_states = {
+            JobState.COMPLETED.value,
+            JobState.FAILED.value,
+            JobState.CANCELLED.value,
+        }
+        terminal_run_states = {"completed", "failed", "cancelled"}
+        for offset in range(0, len(unique_ids), chunk_size):
+            batch = unique_ids[offset : offset + chunk_size]
+            with self.session_factory.begin() as session:
+                rows = session.execute(
+                    select(ContentRow).where(ContentRow.id.in_(batch))
+                ).scalars().all()
+                row_map = {row.id: row for row in rows}
+                existing_ids = [cid for cid in batch if cid in row_map]
+                missing.extend(cid for cid in batch if cid not in row_map)
+                if not existing_ids:
+                    continue
+                job_rows = session.execute(
+                    select(JobRow)
+                    .join(AnalysisRunRow, AnalysisRunRow.id == JobRow.analysis_run_id)
+                    .where(AnalysisRunRow.content_id.in_(existing_ids))
+                ).scalars().all()
+                job_ids = [job.id for job in job_rows]
+                if job_ids:
+                    for j_offset in range(0, len(job_ids), chunk_size):
+                        session.execute(
+                            delete(AsrSegmentRow).where(
+                                AsrSegmentRow.job_id.in_(job_ids[j_offset : j_offset + chunk_size])
+                            )
+                        )
+                for job in job_rows:
+                    if job.state not in terminal_job_states:
+                        job.state = JobState.CANCELLED.value
+                        job.completed_at = now
+                        job.lease_until = None
+                        job.error_message = "内容已删除，任务不会继续执行"
+                    metadata = dict(job.metadata_json or {})
+                    metadata.pop("last_stable_checkpoint", None)
+                    metadata.pop("resume_checkpoint", None)
+                    metadata.pop("checkpoint_saved_at", None)
+                    job.metadata_json = metadata
+                    job.updated_at = now
+                run_rows = session.execute(
+                    select(AnalysisRunRow).where(AnalysisRunRow.content_id.in_(existing_ids))
+                ).scalars().all()
+                for run in run_rows:
+                    if run.status not in terminal_run_states:
+                        run.status = "cancelled"
+                    run.updated_at = now
+                for cid in existing_ids:
+                    row = row_map[cid]
+                    row.deleted_at = now
+                    row.updated_at = now
+                succeeded.extend(existing_ids)
+        return succeeded, missing
+
     def restore_content(self, content_id: str) -> ContentItem:
         with self.session_factory.begin() as session:
             row = session.get(ContentRow, content_id)
@@ -905,6 +974,15 @@ class SQLiteStore:
             row.deleted_at = None
             row.updated_at = datetime.now(UTC)
         return _content_from_row(row)
+
+    def list_deleted_content_ids(self) -> list[str]:
+        statement = (
+            select(ContentRow.id)
+            .where(ContentRow.deleted_at.is_not(None))
+            .order_by(ContentRow.deleted_at.asc(), ContentRow.created_at.asc(), ContentRow.id.asc())
+        )
+        with self.session_factory() as session:
+            return list(session.execute(statement).scalars())
 
     def purge_content(self, content_id: str) -> None:
         """Permanently remove a soft-deleted content row and every dependent row."""
@@ -960,6 +1038,88 @@ class SQLiteStore:
                 if "content_id" in table.c and table.name != ContentRow.__tablename__:
                     session.execute(table.delete().where(table.c.content_id == content_id))
             session.delete(row)
+
+    def purge_contents_batch(
+        self, content_ids: Sequence[str], *, chunk_size: int = 200,
+    ) -> None:
+        """Permanently remove multiple soft-deleted content rows in one transaction."""
+        unique_ids = list(dict.fromkeys(content_ids))
+        if not unique_ids:
+            return
+        with self.session_factory.begin() as session:
+            connection = session.connection()
+            dbapi_connection = connection.connection.driver_connection
+            vector_tables = [
+                name
+                for name, create_sql in dbapi_connection.execute(
+                    "SELECT name, sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name GLOB 'ask_index_vectors_d*'"
+                ).fetchall()
+                if re.fullmatch(r"ask_index_vectors_d[0-9]+", name)
+                and isinstance(create_sql, str)
+                and re.match(
+                    r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?\bUSING\s+vec0\b",
+                    create_sql,
+                    flags=re.IGNORECASE | re.DOTALL,
+                )
+            ]
+            if vector_tables:
+                load_sqlite_vec(dbapi_connection)
+            dependent_tables = [
+                table
+                for table in reversed(Base.metadata.sorted_tables)
+                if "content_id" in table.c and table.name != ContentRow.__tablename__
+            ]
+            for offset in range(0, len(unique_ids), chunk_size):
+                batch = unique_ids[offset : offset + chunk_size]
+                rows = session.execute(
+                    select(ContentRow).where(ContentRow.id.in_(batch))
+                ).scalars().all()
+                row_map = {row.id: row for row in rows}
+                for cid in batch:
+                    row = row_map.get(cid)
+                    if row is None:
+                        raise ContentNotFoundError(cid)
+                    if row.deleted_at is None:
+                        raise ValueError("content_not_deleted")
+                run_ids = list(session.execute(
+                    select(AnalysisRunRow.id).where(AnalysisRunRow.content_id.in_(batch))
+                ).scalars())
+                job_ids = list(session.execute(
+                    select(JobRow.id).where(JobRow.analysis_run_id.in_(run_ids))
+                ).scalars()) if run_ids else []
+                session.execute(
+                    delete(JobFeedbackRow).where(JobFeedbackRow.content_id.in_(batch))
+                )
+                if job_ids:
+                    for j_offset in range(0, len(job_ids), chunk_size):
+                        j_batch = job_ids[j_offset : j_offset + chunk_size]
+                        session.execute(
+                            delete(JobFeedbackRow).where(JobFeedbackRow.job_id.in_(j_batch))
+                        )
+                        session.execute(
+                            delete(AsrSegmentRow).where(AsrSegmentRow.job_id.in_(j_batch))
+                        )
+                        session.execute(
+                            delete(JobEventRow).where(JobEventRow.job_id.in_(j_batch))
+                        )
+                if run_ids:
+                    for r_offset in range(0, len(run_ids), chunk_size):
+                        session.execute(
+                            delete(JobRow).where(
+                                JobRow.analysis_run_id.in_(run_ids[r_offset : r_offset + chunk_size])
+                            )
+                        )
+                if vector_tables:
+                    placeholders = ", ".join("?" for _ in batch)
+                    for table_name in vector_tables:
+                        dbapi_connection.execute(
+                            f'DELETE FROM "{table_name}" WHERE content_id IN ({placeholders})',
+                            tuple(batch),
+                        )
+                for table in dependent_tables:
+                    session.execute(table.delete().where(table.c.content_id.in_(batch)))
+                session.execute(delete(ContentRow).where(ContentRow.id.in_(batch)))
 
     def list_categories(self, *, include_deleted: bool = False) -> list[str]:
         statement = select(ContentRow.category).distinct().order_by(ContentRow.category.asc())
@@ -1222,6 +1382,8 @@ class SQLiteStore:
         tag_changed_ids: list[str] = []
         with self.session_factory.begin() as session:
             content_rows: dict[str, ContentRow] = {}
+            current_tags_by_content: dict[str, set[str]] = {}
+            current_folders_by_content: dict[str, set[str]] = {}
             for offset in range(0, len(normalized_content_ids), _SQLITE_ID_CHUNK_SIZE):
                 chunk = normalized_content_ids[offset:offset + _SQLITE_ID_CHUNK_SIZE]
                 content_rows.update({
@@ -1230,6 +1392,25 @@ class SQLiteStore:
                         select(ContentRow).where(ContentRow.id.in_(chunk))
                     ).scalars().all()
                 })
+                current_tags_by_content.update({
+                    content_id: set() for content_id in chunk
+                })
+                current_folders_by_content.update({
+                    content_id: set() for content_id in chunk
+                })
+                for content_id, tag_id in session.execute(
+                    select(ContentTagRow.content_id, ContentTagRow.tag_id).where(
+                        ContentTagRow.content_id.in_(chunk)
+                    )
+                ):
+                    current_tags_by_content[content_id].add(tag_id)
+                for content_id, folder_id in session.execute(
+                    select(
+                        ContentFavoriteFolderRow.content_id,
+                        ContentFavoriteFolderRow.folder_id,
+                    ).where(ContentFavoriteFolderRow.content_id.in_(chunk))
+                ):
+                    current_folders_by_content[content_id].add(folder_id)
             missing_content_ids = [item for item in normalized_content_ids if item not in content_rows]
             if missing_content_ids:
                 raise ContentNotFoundError(missing_content_ids[0])
@@ -1250,14 +1431,8 @@ class SQLiteStore:
 
             for content_id in normalized_content_ids:
                 row = content_rows[content_id]
-                current_tags = set(session.execute(
-                    select(ContentTagRow.tag_id).where(ContentTagRow.content_id == content_id)
-                ).scalars().all())
-                current_folders = set(session.execute(
-                    select(ContentFavoriteFolderRow.folder_id).where(
-                        ContentFavoriteFolderRow.content_id == content_id
-                    )
-                ).scalars().all())
+                current_tags = current_tags_by_content[content_id]
+                current_folders = current_folders_by_content[content_id]
                 if mode == "sync":
                     next_tags = set(normalized_tag_ids)
                     next_folders = set(normalized_folder_ids)
@@ -1973,6 +2148,7 @@ class SQLiteStore:
         *,
         states: set[JobState] | None = None,
         include_hidden: bool = False,
+        limit: int | None = None,
     ) -> list[Job]:
         running_states = {
             JobState.ACQUIRING.value,
@@ -2025,6 +2201,8 @@ class SQLiteStore:
         )
         if states:
             statement = statement.where(JobRow.state.in_([state.value for state in states]))
+        if limit is not None:
+            statement = statement.limit(max(0, limit))
         with self.session_factory() as session:
             rows = session.execute(statement).scalars().all()
         return [_job_from_row(row) for row in rows]
@@ -3186,6 +3364,27 @@ class SQLiteStore:
         with self.session_factory() as session:
             return int(session.scalar(statement) or 0)
 
+    def archived_content_ids(self, content_ids: list[str] | set[str]) -> set[str]:
+        normalized_ids = list(dict.fromkeys(content_id for content_id in content_ids if content_id))
+        archived_ids: set[str] = set()
+        if not normalized_ids:
+            return archived_ids
+        with self.session_factory() as session:
+            for offset in range(0, len(normalized_ids), _SQLITE_ID_CHUNK_SIZE):
+                chunk = normalized_ids[offset:offset + _SQLITE_ID_CHUNK_SIZE]
+                archived_ids.update(session.execute(
+                    select(ContentRow.id)
+                    .join(AnalysisRunRow, AnalysisRunRow.content_id == ContentRow.id)
+                    .join(JobRow, JobRow.analysis_run_id == AnalysisRunRow.id)
+                    .where(
+                        ContentRow.id.in_(chunk),
+                        ContentRow.deleted_at.is_(None),
+                        JobRow.state == JobState.COMPLETED.value,
+                    )
+                    .distinct()
+                ).scalars().all())
+        return archived_ids
+
     def list_history(
         self,
         query: str | None = None,
@@ -3277,6 +3476,23 @@ class SQLiteStore:
                     summary_hit,
                 )
             )
+        ranked_run_ids = statement.with_only_columns(
+            AnalysisRunRow.id.label("run_id"),
+            func.row_number().over(
+                partition_by=ContentRow.id,
+                order_by=(AnalysisRunRow.created_at.desc(), AnalysisRunRow.id.desc()),
+            ).label("run_rank"),
+        ).order_by(None).subquery()
+        statement = (
+            select(ContentRow, AnalysisRunRow, JobRow)
+            .join(AnalysisRunRow, AnalysisRunRow.content_id == ContentRow.id)
+            .join(JobRow, JobRow.analysis_run_id == AnalysisRunRow.id)
+            .where(
+                AnalysisRunRow.id.in_(
+                    select(ranked_run_ids.c.run_id).where(ranked_run_ids.c.run_rank == 1)
+                )
+            )
+        )
         order = sort_column.desc() if descending else sort_column.asc()
         statement = statement.order_by(order, AnalysisRunRow.created_at.desc())
         with self.session_factory() as session:

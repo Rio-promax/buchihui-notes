@@ -361,8 +361,8 @@ def test_bounded_agent_prompt_separates_stable_rules_from_dynamic_material():
 
 def test_final_prompt_keeps_full_top_evidence_and_removes_duplicate_blocks():
     top = {"id": "E1", "content_id": "first", "text": "甲" * 450 + "512 token 是例子"}
-    extra = [{"id": f"E{n}", "content_id": "first", "text": "乙" * 700} for n in range(2, 17)]
-    other = {"id": "E17", "content_id": "second", "text": "另一来源的适用条件"}
+    extra = [{"id": f"E{n}", "content_id": "first", "text": "乙" * 700} for n in range(2, 25)]
+    other = {"id": "E25", "content_id": "second", "text": "另一来源的适用条件"}
     state = {"tools": [], "results": [
         {"tool": "read_chunks", "result": {"evidence": [top, *extra, other]}},
         {"result": {"evidence": [top, *extra]}},
@@ -374,7 +374,7 @@ def test_final_prompt_keeps_full_top_evidence_and_removes_duplicate_blocks():
     assert prompt.count('"id":"E1"') == 1
     assert top["text"] in prompt
     assert "E1" in {span["id"] for span in sent}
-    assert "E17" not in {span["id"] for span in sent}
+    assert "E25" not in {span["id"] for span in sent}
     payload = json.loads(prompt)
     assert sent == [
         {"id": span["id"], "chars": len(span["text"]),
@@ -397,8 +397,8 @@ def test_context_block_limit_is_shared_across_search_lanes(final):
     sent = []
     system_instructions, prompt = _bounded_agent_prompt(state, generator, 1300, final=final, sent_evidence=sent)
     assert system_instructions and prompt
-    assert len(sent) == (16 if final else 6)
-    assert sum(span["id"].startswith("search_summaries") for span in sent) == (8 if final else 3)
+    assert len(sent) == (24 if final else 6)
+    assert sum(span["id"].startswith("search_summaries") for span in sent) == (12 if final else 3)
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -412,7 +412,7 @@ def test_context_budget_keeps_ranked_adjacent_blocks_whole(final):
         {"tool": "search_summaries", "result": {"evidence": pair}},
         {"tool": "search_original", "result": {"evidence": [
             {"id": f"other-{n}", "content_id": str(n), "text": "乙" * 1500}
-            for n in range(16)
+            for n in range(24)
         ]}},
     ]}
     generator = SimpleNamespace(
@@ -425,9 +425,9 @@ def test_context_budget_keeps_ranked_adjacent_blocks_whole(final):
         state, generator, 1300, final=final, sent_evidence=sent, packing_trace=packing,
     )
     assert system_instructions
-    assert prompt and len(prompt.encode("utf-8")) <= (50000 if final else 24000)
+    assert prompt and len(prompt.encode("utf-8")) <= (75000 if final else 24000)
     assert packing["dropped_by_block_limit"] and packing["dropped_by_byte_limit"]
-    assert len(sent) < 16
+    assert len(sent) < 24
     assert {span["id"]: span["chars"] for span in sent if span["id"].startswith("pair-")} == {
         "pair-1": 600, "pair-2": 600,
     }
@@ -672,6 +672,9 @@ def test_inline_source_numbers_follow_first_mention_and_reuse_content():
     assert answer == "乙[[source:1]]、甲[[source:2]]、乙[[source:1]]"
     assert [item["content_id"] for item in ordered] == ["two", "two", "one"]
 
+    deduped, _ = _number_answer_sources("结论[[E2]][[E3]] [[E1]][[E3]]。", citations)
+    assert deduped == "结论[[source:1]][[source:2]]。"
+
     with pytest.raises(ValueError, match="引用"):
         _number_answer_sources("未知[[E9]]", citations)
 
@@ -862,4 +865,73 @@ def test_read_chunks_cache_trims_chunk_id_elements(tmp_path, monkeypatch):
     }]
     duplicate, = [packet for packet in payload["results"] if packet.get("result", {}).get("duplicate")]
     assert duplicate["tool"] == "read_chunks"
+    store.engine.dispose()
+
+
+def test_p_final_tolerates_extra_fields_and_object_citations(tmp_path, monkeypatch) -> None:
+    from .test_rag import _versioned_original_evidence
+
+    store, content, _, _, index, service, scope, _ = _versioned_original_evidence(tmp_path)
+    hit_id = index.search_keyword("版本A", content_ids=[content.id], evidence_kind="original")[0].stable_id
+    session = service.rag_store.create_session("final-normalize", scope)
+    query = service.rag_store.create_query(session["id"], "文章中有哪些版本相关内容", scope)
+    calls = 0
+
+    class Generator:
+        def structured_json_request_bytes(self, prompt, schema, **kwargs):
+            return mock_request_bytes(prompt, schema, kwargs.get("system_instructions"))
+
+        def complete_json(self, prompt, schema, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                return {"actions": [{"tool": "read_chunks", "args": {"chunk_ids": [hit_id], "neighbor_window": 0}}], "answer": "", "citations": []}, {}
+            assert schema is FINAL_SCHEMA
+            return {
+                "answer": "文章提到了版本A。[[E1]]",
+                "citations": [{"id": "E1", "quote": "版本A"}],
+                "notes": "模型多输出的字段",
+            }, {}
+
+    monkeypatch.setattr(service, "summarizer", Generator)
+
+    service.run_query(query["id"])
+
+    result = service.rag_store.get_query(query["id"])
+    assert result["status"] == "completed"
+    assert "版本A" in result["result"]["answer"]
+    assert len(result["result"]["citations"]) == 1
+    store.engine.dispose()
+
+
+def test_p_final_records_validation_errors_in_trace(tmp_path, monkeypatch) -> None:
+    from .test_rag import _versioned_original_evidence
+
+    store, content, _, _, index, service, scope, _ = _versioned_original_evidence(tmp_path)
+    hit_id = index.search_keyword("版本A", content_ids=[content.id], evidence_kind="original")[0].stable_id
+    session = service.rag_store.create_session("final-validation-error", scope)
+    query = service.rag_store.create_query(session["id"], "文章中有哪些版本相关内容", scope)
+    calls = 0
+
+    class Generator:
+        def structured_json_request_bytes(self, prompt, schema, **kwargs):
+            return mock_request_bytes(prompt, schema, kwargs.get("system_instructions"))
+
+        def complete_json(self, prompt, schema, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                return {"actions": [{"tool": "read_chunks", "args": {"chunk_ids": [hit_id], "neighbor_window": 0}}], "answer": "", "citations": []}, {}
+            assert schema is FINAL_SCHEMA
+            return {"citations": []}, {}
+
+    monkeypatch.setattr(service, "summarizer", Generator)
+
+    service.run_query(query["id"])
+
+    result = service.rag_store.get_query(query["id"])
+    assert result["status"] == "failed"
+    assert result["trace"]["error_type"] == "ValidationError"
+    assert result["trace"]["failed_stage"] == "P-FINAL"
+    assert result["trace"]["validation_errors"] == ["answer: missing"]
     store.engine.dispose()

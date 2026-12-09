@@ -88,7 +88,7 @@ def test_favorite_modal_elapsed_updates_without_repainting_the_modal():
 
 
 def test_xhs_shell_and_favorite_entry_save_actual_session_results():
-    shell_open = _section(UI, 'case "open-xhs-browser": {', 'case "account-import-select-visible":')
+    shell_open = _section(UI, 'case "open-xhs-browser":', 'case "account-import-select-visible":')
     account_import = _section(UI, "async function startAccountImport(source)", "function renderAccountImportProgress()")
     scan = _section(UI, "async function startXhsScan(state", "function startXhsAlbumScan(state")
     platform_pane = _section(UI, "function platformPane()", "function asrPane()")

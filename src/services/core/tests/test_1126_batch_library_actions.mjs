@@ -61,8 +61,10 @@ test("group rename/delete and single-item delete keep history, selection, and de
   assert.match(tagDeleteBlock, /refresh\("history"\)/);
 
   const tileDeleteBlock = source.slice(source.indexOf('case "tile-delete":'), source.indexOf('/* 图四 */'));
-  assert.match(tileDeleteBlock, /S\.selectedContents\.delete\(target\.dataset\.arg\)/);
-  assert.match(tileDeleteBlock, /S\.pickedContents\.delete\(target\.dataset\.arg\)/);
+  assert.match(tileDeleteBlock, /const deletedId = target\.dataset\.arg/);
+  assert.match(tileDeleteBlock, /del\(`\/contents\/\$\{deletedId\}`\)/);
+  assert.match(tileDeleteBlock, /S\.selectedContents\.delete\(deletedId\)/);
+  assert.match(tileDeleteBlock, /S\.pickedContents\.delete\(deletedId\)/);
 
   const docDeleteBlock = source.slice(source.indexOf('case "doc-delete":'), source.indexOf('case "doc-more":'));
   assert.match(docDeleteBlock, /S\.selectedContents\.delete\(deletedId\)/);

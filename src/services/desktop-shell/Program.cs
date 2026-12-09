@@ -1183,7 +1183,7 @@ namespace LoginShell
             _productMode = productMode;
             _productUrl = productUrl ?? "http://127.0.0.1:8765/";
             _productOrigin = new Uri(_productUrl).GetLeftPart(UriPartial.Authority);
-            Text = productMode ? "天南笔记" : "登录外壳（实验）— 在窗口内登录，凭证不出本机";
+            Text = productMode ? "不吃灰收藏" : "登录外壳（实验）— 在窗口内登录，凭证不出本机";
             Width = 1180;
             Height = 820;
             StartPosition = FormStartPosition.CenterScreen;
@@ -2097,6 +2097,8 @@ namespace LoginShell
                             TaskId = taskId,
                             RunId = runId,
                             Phase = message.TryGetProperty("phase", out JsonElement phaseValue) ? phaseValue.GetString() : "importing",
+                            IsImport = message.TryGetProperty("isImport", out JsonElement importValue)
+                                && importValue.ValueKind == JsonValueKind.True,
                             Reason = message.TryGetProperty("reason", out JsonElement reasonValue) ? reasonValue.GetString() : null,
                             Found = message.TryGetProperty("found", out JsonElement foundValue) && foundValue.TryGetInt32(out int found) ? found : 0,
                             Processed = message.TryGetProperty("processed", out JsonElement processedValue) && processedValue.TryGetInt32(out int processed) ? processed : 0,
@@ -2133,7 +2135,7 @@ namespace LoginShell
                         return;
                     }
 
-                    if (action != "open_login" && action != "check_session" && action != "disconnect_session"
+                    if (action != "open_login" && action != "check_session" && action != "check_session_current" && action != "disconnect_session"
                         && action != "scan_favorites" && action != "cancel_favorites" && action != "read_note" && action != "read_note_link")
                     {
                         return;
@@ -2160,7 +2162,8 @@ namespace LoginShell
                         return;
                     }
 
-                    XhsLoginForm login = await EnsureXhsLoginFormAsync(openHome: action != "read_note_link");
+                    XhsLoginForm login = await EnsureXhsLoginFormAsync(
+                        openHome: action != "read_note_link" && action != "check_session_current");
                     if (action == "open_login")
                     {
                         if (!string.IsNullOrEmpty(_pendingLoginRequestId))
@@ -2184,12 +2187,16 @@ namespace LoginShell
                                 "REAUTH_REQUIRED", "请先完成或关闭小红书登录窗口"));
                             return;
                         }
-                        // Checking the account navigates away from the current note.
+                        // S3 checks the existing page without navigation; other checks retain their established route.
                         bool scanCancelled = false;
                         if (action == "scan_favorites") _xhsLoginScanCancellations[requestId] = false;
                         try
                         {
-                            loginResult = await login.CheckSessionAsync(preserveCurrentPage: action == "read_note_link");
+                            loginResult = action == "check_session_current"
+                                || (action == "read_note_link" && message.TryGetProperty("verifyRecovery", out JsonElement recoveryCheck)
+                                    && recoveryCheck.ValueKind == JsonValueKind.True)
+                                ? await login.CheckSessionCurrentAsync()
+                                : await login.CheckSessionAsync(preserveCurrentPage: action == "read_note_link");
                         }
                         finally
                         {
@@ -2222,6 +2229,10 @@ namespace LoginShell
                     {
                         result = loginResult ?? await login.CheckSessionAsync();
                     }
+                    else if (action == "check_session_current")
+                    {
+                        result = loginResult ?? await login.CheckSessionCurrentAsync();
+                    }
                     else if (action == "scan_favorites")
                     {
                         ShowXhsWindow(login, "retracted");
@@ -2237,8 +2248,10 @@ namespace LoginShell
                             ? noteLinkValue.GetString() : null;
                         bool currentPage = message.TryGetProperty("currentPage", out JsonElement currentPageValue)
                             && currentPageValue.ValueKind == JsonValueKind.True;
-                        if (!currentPage) ShowXhsWindow(login, "retracted");
-                        result = await login.ReadNoteLinkAsync(noteUrl, currentPage);
+                        bool verifyRecovery = message.TryGetProperty("verifyRecovery", out JsonElement recoveryValue)
+                            && recoveryValue.ValueKind == JsonValueKind.True;
+                        if (!currentPage && !verifyRecovery) ShowXhsWindow(login, "retracted");
+                        result = await login.ReadNoteLinkAsync(noteUrl, currentPage, verifyRecovery);
                     }
                     else if (action == "read_note")
                     {
@@ -2345,12 +2358,13 @@ namespace LoginShell
                 _xhsLoginForm.FormClosed += OnXhsLoginClosed;
                 _xhsLoginForm.ShellActionRequested += OnXhsShellActionRequested;
                 _xhsLoginForm.TaskStateChanged += SendXhsTaskState;
-                _xhsLoginForm.FavoriteScanProgress += (id, items) =>
+                _xhsLoginForm.FavoriteScanProgress += (id, items, count) =>
                 {
-                    _xhsLoginForm.UpdateFavoriteScanProgress(id, items?.Count ?? 0);
+                    _xhsLoginForm.UpdateFavoriteScanProgress(id, count);
                     SendProductMessage(
                         id,
-                        new XhsSessionResult("PARTIAL", "小红书收藏读取中", null, false, items, null, true));
+                        new XhsSessionResult("PARTIAL", "小红书收藏读取中", null, false, items, null, true,
+                            candidateCount: count));
                 };
             }
 
@@ -2591,6 +2605,8 @@ namespace LoginShell
                 browser_profile = result.BrowserProfile,
                 session_invalidated = result.SessionInvalidated,
                 progress = result.Progress,
+                candidate_count = result.CandidateCount,
+                observation = result.Observation,
                 candidates = result.Candidates?.Select(item => new
                 {
                     candidate_id = item.CandidateId,
@@ -4340,6 +4356,8 @@ namespace LoginShell
         public IReadOnlyList<XhsFavoriteAlbum> Albums { get; }
         public XhsNoteDetail Note { get; }
         public bool? CollectionRestored { get; }
+        public string Observation { get; }
+        public int? CandidateCount { get; }
 
         public XhsSessionResult(
             string status,
@@ -4350,7 +4368,9 @@ namespace LoginShell
             IReadOnlyList<XhsFavoriteAlbum> albums = null,
             bool progress = false,
             XhsNoteDetail note = null,
-            bool? collectionRestored = null)
+            bool? collectionRestored = null,
+            string observation = null,
+            int? candidateCount = null)
         {
             Status = status;
             Message = message;
@@ -4361,6 +4381,8 @@ namespace LoginShell
             Progress = progress;
             Note = note;
             CollectionRestored = collectionRestored;
+            Observation = observation;
+            CandidateCount = candidateCount;
         }
     }
 
@@ -4374,6 +4396,7 @@ namespace LoginShell
         public int Processed { get; set; }
         public int Total { get; set; }
         public string CurrentTitle { get; set; }
+        public bool IsImport { get; set; }
     }
 
     internal sealed class XhsShellActionRequest
@@ -4383,6 +4406,8 @@ namespace LoginShell
         public string TaskId { get; set; }
         public string RunId { get; set; }
         public string Url { get; set; }
+        internal string XsecToken { get; set; }
+        internal string XsecSource { get; set; }
         public string Status { get; set; }
         public string Message { get; set; }
         public bool SessionInvalidated { get; set; }
@@ -4418,6 +4443,8 @@ namespace LoginShell
         public string Url { get; set; }
         public string ThumbnailUrl { get; set; }
         internal bool HasOriginalDomUrl { get; set; }
+        internal string XsecToken { get; set; }
+        internal string XsecSource { get; set; }
     }
 
     internal sealed class XhsLoginForm : Form
@@ -4459,6 +4486,9 @@ namespace LoginShell
         private readonly object _favoriteScanLock = new object();
         private readonly List<XhsFavoriteCandidate> _favoriteScanCandidates = new List<XhsFavoriteCandidate>();
         private readonly HashSet<string> _favoriteScanIds = new HashSet<string>(StringComparer.Ordinal);
+        private readonly List<XhsFavoriteCandidate> _favoriteScanPendingDelta = new List<XhsFavoriteCandidate>();
+        private string _favoriteScanObservedXsecSource;
+        private long _favoriteScanProgressLastSentAt;
         private readonly Dictionary<string, string> _favoriteAlbumUrls = new Dictionary<string, string>(StringComparer.Ordinal);
         private TaskCompletionSource<FavoriteEvidence> _favoriteScanWaiter;
         private readonly Dictionary<string, Queue<(string ScanId, int Number, long Started)>> _favoritePageRequests
@@ -4490,13 +4520,14 @@ namespace LoginShell
         private int _taskFound;
         private int _taskProcessed;
         private int _taskTotal;
+        private bool _taskIsImport;
         private string _taskCurrentTitle;
         private string _favoriteScanTaskId;
         private bool _favoriteScanPauseRequested;
         private bool _favoriteScanPaused;
 
         public event EventHandler UserRequestedClose;
-        public event Action<string, IReadOnlyList<XhsFavoriteCandidate>> FavoriteScanProgress;
+        public event Action<string, IReadOnlyList<XhsFavoriteCandidate>, int> FavoriteScanProgress;
         public event Action<XhsShellActionRequest> ShellActionRequested;
         public event Action<XhsTaskState> TaskStateChanged;
 
@@ -4738,6 +4769,7 @@ namespace LoginShell
             _taskFound = state.Found;
             _taskProcessed = state.Processed;
             _taskTotal = state.Total;
+            _taskIsImport = state.IsImport;
             _taskCurrentTitle = state.CurrentTitle;
             bool locked = IsWebViewLocked(_taskPhase);
             _view.Enabled = !locked;
@@ -4785,6 +4817,7 @@ namespace LoginShell
                 Found = _taskFound,
                 Processed = _taskProcessed,
                 Total = _taskTotal,
+                IsImport = _taskIsImport,
                 CurrentTitle = _taskCurrentTitle,
             };
         }
@@ -4870,6 +4903,43 @@ namespace LoginShell
             UpdateCurrentPageActions();
         }
 
+        public async Task<XhsSessionResult> CheckSessionCurrentAsync()
+        {
+            await _checkGate.WaitAsync();
+            try
+            {
+                if (await HasVisibleRiskChallengeAsync())
+                    return Result("RISK_CONTROLLED", "请先在小红书窗口完成当前验证");
+                if (!Uri.TryCreate(_core.Source, UriKind.Absolute, out Uri current)
+                    || !IsXiaohongshuDomain(current.Host))
+                    return Result("REAUTH_REQUIRED", "当前页面无法确认小红书登录状态");
+                _riskControlled = false;
+                _userMeWaiter = NewWaiter<UserMeEvidence>();
+                await _core.ExecuteScriptAsync("void fetch(" + JsonSerializer.Serialize(UserMePath)
+                    + ",{credentials:'include'}).catch(()=>{});");
+                UserMeEvidence user = await WaitForResponseOrLoginWallAsync(
+                    _userMeWaiter.Task, () => new UserMeEvidence { IsAnonymous = true });
+                if (await HasVisibleRiskChallengeAsync())
+                    return Result("RISK_CONTROLLED", "请先在小红书窗口完成当前验证");
+                if (_riskControlled)
+                    return Result("RISK_CONTROLLED", "小红书暂时限制读取，请稍后重试");
+                if (user?.IsAnonymous == true)
+                    return Result("NOT_CONNECTED", "小红书登录已失效", sessionInvalidated: true);
+                return user?.HasUserId == true
+                    ? Result("CONNECTED", "小红书登录状态已确认")
+                    : Result("REAUTH_REQUIRED", "当前页面暂无法确认小红书登录状态");
+            }
+            catch
+            {
+                return Result("REAUTH_REQUIRED", "当前页面暂无法确认小红书登录状态");
+            }
+            finally
+            {
+                _userMeWaiter = null;
+                _checkGate.Release();
+            }
+        }
+
         public async Task<XhsSessionResult> CheckSessionAsync(bool preserveCurrentPage = false)
         {
             await _checkGate.WaitAsync();
@@ -4951,6 +5021,9 @@ namespace LoginShell
                 _favoriteScanPaused = false;
                 _favoriteScanActive = false;
                 _favoriteScanIsAlbum = scope == "album";
+                _favoriteScanObservedXsecSource = null;
+                _favoriteScanPendingDelta.Clear();
+                _favoriteScanProgressLastSentAt = Environment.TickCount64;
                 if (scope == "directory") _favoriteAlbumUrls.Clear();
             }
             SyncTaskState(new XhsTaskState
@@ -5149,7 +5222,12 @@ namespace LoginShell
 
                 List<XhsFavoriteCandidate> firstSnapshot;
                 lock (_favoriteScanLock) firstSnapshot = _favoriteScanCandidates.ToList();
-                FavoriteScanProgress?.Invoke(requestId, firstSnapshot);
+                FavoriteScanProgress?.Invoke(requestId, firstSnapshot, firstSnapshot.Count);
+                lock (_favoriteScanLock)
+                {
+                    _favoriteScanPendingDelta.Clear();
+                    _favoriteScanProgressLastSentAt = Environment.TickCount64;
+                }
 
                 int idleLimit = 3;
                 int idleRounds = 0;
@@ -5183,14 +5261,18 @@ namespace LoginShell
                         break;
                     }
                     if (!page.IsAuthenticatedBusinessResponse) break;
-                    List<XhsFavoriteCandidate> domPage = await ReadFavoriteNotesFromDomAsync(requestId, true);
-                    if (FavoriteScanCancelled(requestId) || FavoriteScanPauseRequested(requestId)) break;
-                    if (await IsLoginWallAsync())
+                    List<XhsFavoriteCandidate> domPage = new List<XhsFavoriteCandidate>();
+                    if (nextPage == null || nextPage.IsEmptyPage)
                     {
-                        page = new FavoriteEvidence { IsAnonymous = true };
-                        break;
+                        domPage = await ReadFavoriteNotesFromDomAsync(requestId, false);
+                        if (FavoriteScanCancelled(requestId) || FavoriteScanPauseRequested(requestId)) break;
+                        if (await IsLoginWallAsync())
+                        {
+                            page = new FavoriteEvidence { IsAnonymous = true };
+                            break;
+                        }
+                        MergeFavoriteCandidates(domPage);
                     }
-                    MergeFavoriteCandidates(domPage);
                     int afterCount;
                     lock (_favoriteScanLock) afterCount = _favoriteScanCandidates.Count;
                     Trace.LogAlways("xhs-scan op=" + requestId + " event=round_end response="
@@ -5198,13 +5280,17 @@ namespace LoginShell
                     if (afterCount > beforeCount)
                     {
                         idleRounds = 0;
-                        List<XhsFavoriteCandidate> snapshot;
-                        lock (_favoriteScanLock) snapshot = _favoriteScanCandidates.ToList();
-                        FavoriteScanProgress?.Invoke(requestId, snapshot);
                     }
                     else
                     {
                         idleRounds++;
+                    }
+                    IReadOnlyList<XhsFavoriteCandidate> delta = TakeFavoriteScanProgressDelta();
+                    if (delta != null)
+                    {
+                        int total;
+                        lock (_favoriteScanLock) total = _favoriteScanCandidates.Count;
+                        FavoriteScanProgress?.Invoke(requestId, delta, total);
                     }
                     if (nextPage == null && emptyPageGrace > 0) break;
                     if (nextPage != null && !page.HasMore)
@@ -5362,10 +5448,11 @@ namespace LoginShell
     try {
       var url = new URL(anchor.href, location.href);
       if (url.hostname.toLowerCase() !== 'www.xiaohongshu.com') return null;
+      var xsecSource = url.searchParams.get('xsec_source') || '';
       var match = /^\/explore\/([A-Za-z0-9_-]{1,100})\/?$/.exec(url.pathname);
-      if (match) return {id:decodeURIComponent(match[1]), routeType:'explore'};
+      if (match) return {id:decodeURIComponent(match[1]), routeType:'explore', xsecSource:xsecSource};
       match = /^\/user\/profile\/[A-Za-z0-9_-]{1,100}\/([A-Za-z0-9_-]{1,100})\/?$/.exec(url.pathname);
-      return match ? {id:decodeURIComponent(match[1]), routeType:'profile'} : null;
+      return match ? {id:decodeURIComponent(match[1]), routeType:'profile', xsecSource:xsecSource} : null;
     } catch (e) { return null; }
   }
   function visible(anchor) {
@@ -5554,7 +5641,7 @@ namespace LoginShell
             return true;
         }
 
-        public async Task<XhsSessionResult> ReadNoteLinkAsync(string url, bool currentPage)
+        public async Task<XhsSessionResult> ReadNoteLinkAsync(string url, bool currentPage, bool verifyRecovery = false)
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out Uri target)
                 || target.Scheme != Uri.UriSchemeHttps)
@@ -5571,13 +5658,19 @@ namespace LoginShell
                 _riskControlled = false;
                 if (currentPage && !string.Equals(_core.Source, url, StringComparison.Ordinal))
                     return Result("FAILED", "当前笔记已切换，请打开要导入的笔记后重试");
+                if (verifyRecovery && await HasVisibleRiskChallengeAsync())
+                    return Result("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续");
+                bool onTargetPage = verifyRecovery && noteLink
+                    && Uri.TryCreate(_core.Source, UriKind.Absolute, out Uri current)
+                    && TryGetXhsNoteRoute(current, out _, out string currentId)
+                    && string.Equals(noteId, currentId, StringComparison.Ordinal);
                 int statusCode = 0;
-                bool navigated = currentPage || await NavigateAndWaitAsync(
+                bool navigated = currentPage || onTargetPage || await NavigateAndWaitAsync(
                     url, pollLoginWall: true, onHttpStatus: status => statusCode = status);
                 var deadline = DateTime.UtcNow.AddSeconds(4);
                 do
                 {
-                    if (await IsLoginWallAsync())
+                    if (statusCode == 401 || await IsLoginWallAsync())
                         return Result("LOGIN_REQUIRED", "请在小红书窗口登录后继续");
                     if (await HasVisibleRiskChallengeAsync())
                         return Result("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续");
@@ -5598,7 +5691,9 @@ namespace LoginShell
                     if (read.Note != null && string.Equals(_core.Source, source, StringComparison.Ordinal))
                         return new XhsSessionResult("CONNECTED", "已读取笔记正文", _browserProfile, note: read.Note);
                     if (read.Observation == "phone_qr_prompt")
-                        return Result("FAILED", "小红书要求在手机上查看这篇笔记");
+                        return new XhsSessionResult("PHONE_QR_PROMPT",
+                            "小红书要求在手机上查看这篇笔记", _browserProfile,
+                            observation: "phone_qr_prompt");
                     await Task.Delay(250);
                 } while (DateTime.UtcNow < deadline);
                 return Result("FAILED", "已打开目标笔记，但未读到正文");
@@ -5655,17 +5750,102 @@ namespace LoginShell
                     Trace.LogAlways(trace + " event=stop reason=collection_missing");
                     return new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏范围已失效，请重新读取");
                 }
-                if (!await EnsureFavoriteCollectionAsync(scope, collectionUrl))
+                bool hasDirectLink = HasFavoriteDirectAccessUrl(url);
+                if (!hasDirectLink && candidateIndex >= 40)
+                    return new XhsSessionResult("REAUTH_REQUIRED",
+                        "深处笔记缺少直达链接，请重新扫描收藏，或打开笔记后使用导入当前笔记",
+                        _browserProfile, observation: "direct_link_missing");
+                string originalListState = null;
+                if (!hasDirectLink)
                 {
-                    Trace.LogAlways(trace + " event=stop reason=collection_unavailable");
-                    return new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏列表未能打开");
+                    int collectionStatusCode = 0;
+                    if (!await EnsureFavoriteCollectionAsync(scope, collectionUrl,
+                        onHttpStatus: status => collectionStatusCode = status))
+                        return await FavoriteReadInterventionAsync(httpStatus: collectionStatusCode)
+                            ?? new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏列表未能打开");
+                    originalListState = await CaptureFavoriteListStateAsync();
                 }
-
-                string originalListState = await CaptureFavoriteListStateAsync();
-                string listState = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
-                Trace.LogAlways(trace + " event=open method=native_card clicked=" + !string.IsNullOrWhiteSpace(listState));
+                string listState = null;
+                XhsNoteDetail note = null;
+                string detailObservation = "detail_not_observed";
+                bool directLinkAttempted = false;
+                if (hasDirectLink)
+                {
+                    directLinkAttempted = true;
+                    int statusCode = 0;
+                    Trace.LogAlways(trace + " event=open method=direct_link");
+                    bool navigated = await NavigateAndWaitAsync(url, pollLoginWall: true,
+                        onHttpStatus: status => statusCode = status);
+                    if (statusCode == 401 || statusCode == 403 || await IsLoginWallAsync())
+                    {
+                        return new XhsSessionResult("LOGIN_REQUIRED", "请在小红书窗口登录后继续",
+                            _browserProfile, observation: "login_required");
+                    }
+                    if (await HasVisibleRiskChallengeAsync())
+                    {
+                        return new XhsSessionResult("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续",
+                            _browserProfile, observation: "verification_required");
+                    }
+                    if (_riskControlled || statusCode == 412 || statusCode == 429)
+                    {
+                        return new XhsSessionResult("PLATFORM_LIMIT", "小红书暂时限制读取，请稍后重试",
+                            _browserProfile, observation: "platform_limit");
+                    }
+                    if (navigated && TryGetXhsNoteRoute(new Uri(_core.Source), out _, out string openedNoteId)
+                        && string.Equals(openedNoteId, noteId, StringComparison.Ordinal))
+                    {
+                        for (int attempt = 0; attempt < 10 && note == null; attempt++)
+                        {
+                            await Task.Delay(600);
+                            (XhsNoteDetail Note, string Observation) read =
+                                await ReadNoteFromPageAsync(noteId, url, trace);
+                            note = read.Note;
+                            detailObservation = read.Observation;
+                            XhsSessionResult blocked = await FavoriteReadInterventionAsync(detailObservation);
+                            if (blocked != null) return blocked;
+                        }
+                    }
+                    if (note != null)
+                    {
+                        lock (_favoriteScanLock)
+                        {
+                            _favoriteReadScope = scope;
+                            _favoriteReadAlbumId = albumId;
+                            _favoriteReadCandidateIndex = candidateIndex;
+                        }
+                        return new XhsSessionResult("CONNECTED", "小红书笔记已读取", _browserProfile,
+                            note: note);
+                    }
+                    if (note == null)
+                    {
+                        if (candidateIndex >= 40)
+                        {
+                            lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
+                            return new XhsSessionResult("REAUTH_REQUIRED",
+                                "深处笔记未能直达，请重新扫描收藏后重试", _browserProfile,
+                                observation: "direct_link_unobserved");
+                        }
+                        int collectionStatusCode = 0;
+                        if (!await EnsureFavoriteCollectionAsync(scope, collectionUrl,
+                            onHttpStatus: status => collectionStatusCode = status))
+                            return await FavoriteReadInterventionAsync(httpStatus: collectionStatusCode)
+                                ?? new XhsSessionResult("REAUTH_REQUIRED", "笔记直达失败且收藏列表未能打开",
+                                _browserProfile, observation: "direct_link_unobserved");
+                        originalListState = await CaptureFavoriteListStateAsync();
+                        listState = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
+                    }
+                }
+                else if (candidateIndex < 40)
+                {
+                    listState = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
+                }
+                Trace.LogAlways(trace + " event=open method="
+                    + (directLinkAttempted ? "direct_link" : "native_card")
+                    + " clicked=" + !string.IsNullOrWhiteSpace(listState));
                 if (string.IsNullOrWhiteSpace(listState))
                 {
+                    XhsSessionResult blocked = await FavoriteReadInterventionAsync();
+                    if (blocked != null) return blocked;
                     lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
                     bool listRestored = await RestoreFavoriteListAsync(scope, collectionUrl, originalListState);
                     Trace.LogAlways(trace + " event=restore ok=" + listRestored);
@@ -5679,15 +5859,14 @@ namespace LoginShell
                     return new XhsSessionResult("REAUTH_REQUIRED", "当前收藏列表中未找到该笔记卡片",
                         _browserProfile, collectionRestored: listRestored);
                 }
-                XhsNoteDetail note = null;
-                string detailObservation = "detail_not_observed";
                 for (int attempt = 0; attempt < 10 && note == null; attempt++)
                 {
                     await Task.Delay(600);
                     (XhsNoteDetail Note, string Observation) read = await ReadNoteFromPageAsync(noteId, url, trace);
                     note = read.Note;
                     detailObservation = read.Observation;
-                    if (detailObservation == "phone_qr_prompt") break;
+                    XhsSessionResult blocked = await FavoriteReadInterventionAsync(detailObservation);
+                    if (blocked != null) return blocked;
                 }
                 bool restored = await RestoreFavoriteListAsync(scope, collectionUrl, listState);
                 Trace.LogAlways(trace + " event=restore ok=" + restored);
@@ -5697,15 +5876,12 @@ namespace LoginShell
                 }
                 if (note == null)
                 {
-                    bool verificationRequired = detailObservation == "phone_qr_prompt";
-                    string message = verificationRequired
-                        ? "小红书提示：请打开小红书App扫码查看"
-                        : "没有读到目标笔记正文";
+                    string message = "没有读到目标笔记正文";
                     if (!restored) message += "；收藏列表恢复失败";
                     Trace.LogAlways(trace + " event=stop reason=" + detailObservation
                         + " collection_restored=" + restored);
-                    return new XhsSessionResult(verificationRequired ? "VERIFY_REQUIRED" : "REAUTH_REQUIRED", message, _browserProfile,
-                        collectionRestored: restored);
+                    return new XhsSessionResult("REAUTH_REQUIRED", message, _browserProfile,
+                        collectionRestored: restored, observation: detailObservation);
                 }
                 if (restored)
                 {
@@ -5728,12 +5904,41 @@ namespace LoginShell
             }
         }
 
-        private async Task<bool> EnsureFavoriteCollectionAsync(string scope, string collectionUrl, bool force = false)
+        private async Task<XhsSessionResult> FavoriteReadInterventionAsync(string observation = null, int httpStatus = 0)
         {
+            if (httpStatus == 401 || httpStatus == 403)
+                return new XhsSessionResult("LOGIN_REQUIRED", "请在小红书窗口登录后继续",
+                    _browserProfile, observation: "login_required");
+            if (httpStatus == 412 || httpStatus == 429)
+                return new XhsSessionResult("PLATFORM_LIMIT", "小红书暂时限制读取，请稍后重试",
+                    _browserProfile, observation: "platform_limit");
+            if (observation == "phone_qr_prompt")
+                return new XhsSessionResult("PHONE_QR_PROMPT", "小红书提示：请打开小红书App扫码查看",
+                    _browserProfile, observation: "phone_qr_prompt");
+            if (await IsLoginWallAsync())
+                return new XhsSessionResult("LOGIN_REQUIRED", "请在小红书窗口登录后继续",
+                    _browserProfile, observation: "login_required");
+            if (await HasVisibleRiskChallengeAsync())
+                return new XhsSessionResult("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续",
+                    _browserProfile, observation: "verification_required");
+            if (_riskControlled)
+                return new XhsSessionResult("PLATFORM_LIMIT", "小红书暂时限制读取，请稍后重试",
+                    _browserProfile, observation: "platform_limit");
+            return null;
+        }
+
+        private async Task<bool> EnsureFavoriteCollectionAsync(
+            string scope, string collectionUrl, bool force = false, Action<int> onHttpStatus = null)
+        {
+            Action<int> observeHttpStatus = status =>
+            {
+                if (status == 412 || status == 429) _riskControlled = true;
+                onHttpStatus?.Invoke(status);
+            };
             if (!force && IsExpectedFavoriteCollectionPage(scope, collectionUrl)) return true;
             if (scope == "notes")
             {
-                return await NavigateAndWaitAsync(collectionUrl)
+                return await NavigateAndWaitAsync(collectionUrl, onHttpStatus: observeHttpStatus)
                     && IsExpectedFavoriteCollectionPage(scope, collectionUrl);
             }
             if (scope != "album") return false;
@@ -5748,11 +5953,11 @@ namespace LoginShell
                 return false;
             }
             if (!IsExpectedFavoriteDirectoryPage(directoryUrl)
-                && !await NavigateAndWaitAsync(directoryUrl))
+                && !await NavigateAndWaitAsync(directoryUrl, onHttpStatus: observeHttpStatus))
             {
                 return false;
             }
-            return await ClickFavoriteAlbumLinkAsync(collectionUrl, album.AbsolutePath, null)
+            return await ClickFavoriteAlbumLinkAsync(collectionUrl, album.AbsolutePath, null, observeHttpStatus)
                 && IsExpectedFavoriteCollectionPage(scope, collectionUrl);
         }
 
@@ -5792,8 +5997,9 @@ namespace LoginShell
         private async Task<string> OpenFavoriteNoteAsync(string noteId, bool resetToStart, string trace)
         {
             int idleRounds = 0;
-            for (int attempt = 0; attempt < 40; attempt++)
+            for (int attempt = 0; attempt < 8; attempt++)
             {
+                if (await FavoriteReadInterventionAsync() != null) return null;
                 string script = FavoriteNoteActionScript
                     .Replace("/*TARGET_ID*/", JsonSerializer.Serialize(noteId))
                     .Replace("/*RESET*/", resetToStart && attempt == 0 ? "true" : "false");
@@ -6038,7 +6244,7 @@ namespace LoginShell
         }
 
         private const string FavoriteNoteDomScript = @"(function(){
-  var nodes = Array.from(document.querySelectorAll('section.note-item, div.note-item'));
+            var nodes = Array.from(document.querySelectorAll('section.note-item, div.note-item'));
   var out = [];
   function visible(anchor) {
     var rect = anchor.getBoundingClientRect();
@@ -6051,9 +6257,9 @@ namespace LoginShell
       var url = new URL(anchor.href, location.href);
       if (url.hostname.toLowerCase() !== 'www.xiaohongshu.com') return null;
       var match = /^\/explore\/([A-Za-z0-9_-]{1,100})\/?$/.exec(url.pathname);
-      if (match) return {id:decodeURIComponent(match[1]), routeType:'explore'};
+      if (match) return {id:decodeURIComponent(match[1]), routeType:'explore', xsecSource:url.searchParams.get('xsec_source')};
       match = /^\/user\/profile\/[A-Za-z0-9_-]{1,100}\/([A-Za-z0-9_-]{1,100})\/?$/.exec(url.pathname);
-      return match ? {id:decodeURIComponent(match[1]), routeType:'profile'} : null;
+      return match ? {id:decodeURIComponent(match[1]), routeType:'profile', xsecSource:url.searchParams.get('xsec_source')} : null;
     } catch (e) { return null; }
   }
   nodes.forEach(function(node){
@@ -6074,6 +6280,7 @@ namespace LoginShell
     out.push({
       id: identity.id,
       routeType: identity.routeType,
+      xsecSource: identity.xsecSource,
       href: href,
       title: titleNode ? (titleNode.textContent || '').trim() : '',
       author: authorNode ? (authorNode.textContent || '').trim() : '',
@@ -6211,6 +6418,7 @@ namespace LoginShell
                                             Author = FirstString(item, "author"),
                                             Type = isVideo ? "video" : "normal",
                                             Url = url,
+                                            XsecSource = FirstString(item, "xsecSource"),
                                             ThumbnailUrl = NormalizeCoverUrl(FirstString(item, "cover")),
                                             HasOriginalDomUrl = hasOriginalDomUrl,
                                         });
@@ -6244,19 +6452,180 @@ namespace LoginShell
             foreach (XhsFavoriteCandidate candidate in items)
             {
                 if (string.IsNullOrWhiteSpace(candidate.Id)) continue;
+                if (Uri.TryCreate(candidate.Url, UriKind.Absolute, out Uri candidateUrl))
+                {
+                    if (string.IsNullOrWhiteSpace(candidate.XsecToken))
+                        candidate.XsecToken = GetQueryValue(candidateUrl, "xsec_token");
+                    if (string.IsNullOrWhiteSpace(candidate.XsecSource))
+                        candidate.XsecSource = GetQueryValue(candidateUrl, "xsec_source");
+                }
+                if (candidate.HasOriginalDomUrl && !string.IsNullOrWhiteSpace(candidate.XsecSource))
+                {
+                    ApplyObservedXsecSourceLocked(candidate.XsecSource);
+                }
                 if (_favoriteScanIds.Add(candidate.Id))
                 {
                     _favoriteScanCandidates.Add(candidate);
+                    if (string.IsNullOrWhiteSpace(candidate.XsecSource))
+                        candidate.XsecSource = _favoriteScanObservedXsecSource;
+                    if (!candidate.HasOriginalDomUrl && !string.IsNullOrWhiteSpace(candidate.XsecToken)
+                        && !string.IsNullOrWhiteSpace(candidate.XsecSource))
+                        candidate.Url = BuildFavoriteNoteUrl(candidate.Id, candidate.XsecToken, candidate.XsecSource);
+                    _favoriteScanPendingDelta.Add(candidate);
                     continue;
                 }
-                if (!candidate.HasOriginalDomUrl) continue;
                 int existingIndex = _favoriteScanCandidates.FindIndex(
                     existing => string.Equals(existing.Id, candidate.Id, StringComparison.Ordinal));
-                if (existingIndex >= 0 && !_favoriteScanCandidates[existingIndex].HasOriginalDomUrl)
+                if (existingIndex < 0) continue;
+                XhsFavoriteCandidate previous = _favoriteScanCandidates[existingIndex];
+                bool candidateHasDirectLink = HasFavoriteDirectAccessUrl(candidate.Url);
+                bool previousHasDirectLink = HasFavoriteDirectAccessUrl(previous.Url);
+                if (candidate.HasOriginalDomUrl && !previous.HasOriginalDomUrl)
                 {
-                    _favoriteScanCandidates[existingIndex] = candidate;
+                    if (Uri.TryCreate(candidate.Url, UriKind.Absolute, out Uri domUrl))
+                    {
+                        string domToken = GetQueryValue(domUrl, "xsec_token");
+                        if (!string.IsNullOrWhiteSpace(domToken)) candidate.XsecToken = domToken;
+                    }
+                    if (string.IsNullOrWhiteSpace(candidate.XsecToken))
+                        candidate.XsecToken = previous.XsecToken;
+                    if (string.IsNullOrWhiteSpace(candidate.XsecSource))
+                        candidate.XsecSource = previous.XsecSource;
+                    if (string.IsNullOrWhiteSpace(candidate.XsecSource))
+                        candidate.XsecSource = _favoriteScanObservedXsecSource;
+                    if (!candidateHasDirectLink
+                        && !string.IsNullOrWhiteSpace(candidate.XsecToken)
+                        && !string.IsNullOrWhiteSpace(candidate.XsecSource))
+                    {
+                        candidate.Url = BuildFavoriteNoteUrl(candidate.Id, candidate.XsecToken, candidate.XsecSource);
+                        candidateHasDirectLink = true;
+                    }
+                    if (candidateHasDirectLink || !previousHasDirectLink)
+                    {
+                        _favoriteScanCandidates[existingIndex] = candidate;
+                        _favoriteScanPendingDelta.Add(candidate);
+                    }
+                }
+                else if (previous.HasOriginalDomUrl)
+                {
+                    bool changed = false;
+                    if (string.IsNullOrWhiteSpace(previous.XsecToken)
+                        && !string.IsNullOrWhiteSpace(candidate.XsecToken))
+                    {
+                        previous.XsecToken = candidate.XsecToken;
+                        changed = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(previous.XsecSource)
+                        && !string.IsNullOrWhiteSpace(candidate.XsecSource))
+                    {
+                        previous.XsecSource = candidate.XsecSource;
+                        changed = true;
+                    }
+                    if (candidateHasDirectLink && (candidate.HasOriginalDomUrl || !previousHasDirectLink))
+                    {
+                        previous.Url = candidate.Url;
+                        changed = true;
+                    }
+                    if (!HasFavoriteDirectAccessUrl(previous.Url)
+                        && !string.IsNullOrWhiteSpace(previous.XsecToken)
+                        && !string.IsNullOrWhiteSpace(previous.XsecSource))
+                    {
+                        previous.Url = BuildFavoriteNoteUrl(previous.Id, previous.XsecToken, previous.XsecSource);
+                        changed = true;
+                    }
+                    if (changed) _favoriteScanPendingDelta.Add(previous);
+                }
+                else
+                {
+                    bool changed = false;
+                    if (string.IsNullOrWhiteSpace(previous.XsecToken)
+                        && !string.IsNullOrWhiteSpace(candidate.XsecToken))
+                    {
+                        previous.XsecToken = candidate.XsecToken;
+                        changed = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(previous.XsecSource)
+                        && !string.IsNullOrWhiteSpace(candidate.XsecSource))
+                    {
+                        previous.XsecSource = candidate.XsecSource;
+                        changed = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(previous.XsecSource)
+                        && !string.IsNullOrWhiteSpace(_favoriteScanObservedXsecSource))
+                    {
+                        previous.XsecSource = _favoriteScanObservedXsecSource;
+                        changed = true;
+                    }
+                    if (!string.IsNullOrWhiteSpace(previous.XsecToken)
+                        && !string.IsNullOrWhiteSpace(previous.XsecSource))
+                    {
+                        string accessUrl = BuildFavoriteNoteUrl(previous.Id, previous.XsecToken, previous.XsecSource);
+                        if (!string.Equals(previous.Url, accessUrl, StringComparison.Ordinal))
+                        {
+                            previous.Url = accessUrl;
+                            changed = true;
+                        }
+                    }
+                    if (changed) _favoriteScanPendingDelta.Add(previous);
                 }
             }
+        }
+
+        private static bool HasFavoriteDirectAccessUrl(string url)
+        {
+            return Uri.TryCreate(url, UriKind.Absolute, out Uri candidateUrl)
+                && !string.IsNullOrWhiteSpace(GetQueryValue(candidateUrl, "xsec_token"))
+                && !string.IsNullOrWhiteSpace(GetQueryValue(candidateUrl, "xsec_source"));
+        }
+
+        private void ApplyObservedXsecSourceLocked(string observedXsecSource)
+        {
+            if (string.Equals(_favoriteScanObservedXsecSource, observedXsecSource, StringComparison.Ordinal)) return;
+            _favoriteScanObservedXsecSource = observedXsecSource;
+            foreach (XhsFavoriteCandidate candidate in _favoriteScanCandidates)
+            {
+                if (candidate.HasOriginalDomUrl || string.IsNullOrWhiteSpace(candidate.XsecToken)) continue;
+                if (!string.IsNullOrWhiteSpace(candidate.XsecSource)) continue;
+                candidate.XsecSource = observedXsecSource;
+                candidate.Url = BuildFavoriteNoteUrl(candidate.Id, candidate.XsecToken, observedXsecSource);
+                _favoriteScanPendingDelta.Add(candidate);
+            }
+        }
+
+        private IReadOnlyList<XhsFavoriteCandidate> TakeFavoriteScanProgressDelta()
+        {
+            lock (_favoriteScanLock)
+            {
+                if (_favoriteScanPendingDelta.Count == 0) return null;
+                long now = Environment.TickCount64;
+                if (_favoriteScanPendingDelta.Count < 30 && now - _favoriteScanProgressLastSentAt < 800)
+                    return null;
+                List<XhsFavoriteCandidate> delta = _favoriteScanPendingDelta.ToList();
+                _favoriteScanPendingDelta.Clear();
+                _favoriteScanProgressLastSentAt = now;
+                return delta;
+            }
+        }
+
+        private static string BuildFavoriteNoteUrl(string noteId, string token, string source)
+        {
+            string url = "https://www.xiaohongshu.com/explore/" + Uri.EscapeDataString(noteId);
+            return string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(source)
+                ? url
+                : url + "?xsec_token=" + Uri.EscapeDataString(token)
+                    + "&xsec_source=" + Uri.EscapeDataString(source);
+        }
+
+        private static string GetQueryValue(Uri uri, string name)
+        {
+            foreach (string part in uri.Query.TrimStart('?').Split('&'))
+            {
+                int separator = part.IndexOf('=');
+                if (separator < 0 || !string.Equals(Uri.UnescapeDataString(part.Substring(0, separator)), name,
+                    StringComparison.Ordinal)) continue;
+                return Uri.UnescapeDataString(part.Substring(separator + 1).Replace("+", "%20"));
+            }
+            return string.Empty;
         }
 
         private async Task<string> ProbeFavoritePageAsync()
@@ -6456,6 +6825,9 @@ namespace LoginShell
             {
                 _favoriteScanCandidates.Clear();
                 _favoriteScanIds.Clear();
+                _favoriteScanPendingDelta.Clear();
+                _favoriteScanObservedXsecSource = null;
+                _favoriteScanProgressLastSentAt = Environment.TickCount64;
                 _favoriteScanActive = true;
                 _favoriteScanIsAlbum = true;
                 _favoriteScanWaiter = NewWaiter<FavoriteEvidence>();
@@ -6525,9 +6897,33 @@ namespace LoginShell
 
             TaskCompletionSource<FavoriteEvidence> waiter;
             lock (_favoriteScanLock) waiter = _favoriteScanWaiter;
-            SetTaskPhase("waiting_page", null);
-            FavoriteEvidence page = await WaitForFavoriteResponseOrLoginWallAsync(waiter.Task, requestId);
-            if (!FavoriteScanPauseRequested(requestId)) SetTaskPhase("scanning", null);
+            List<XhsFavoriteCandidate> domFirst = await ReadFavoriteNotesFromDomAsync(requestId, false);
+            if (FavoriteScanCancelled(requestId)) return await FinishFavoriteScan(requestId, null, "专辑");
+            if (FavoriteScanPauseRequested(requestId))
+            {
+                MergeFavoriteCandidates(domFirst);
+                return await FinishFavoriteScan(requestId, null, "专辑");
+            }
+            if (await IsLoginWallAsync())
+            {
+                return await FinishFavoriteScan(
+                    requestId, new FavoriteEvidence { IsAnonymous = true }, "专辑");
+            }
+            if (domFirst.Count > 0) MergeFavoriteCandidates(domFirst);
+            FavoriteEvidence page;
+            if (domFirst.Count > 0)
+            {
+                FavoriteEvidence firstPage = waiter.Task.IsCompletedSuccessfully ? waiter.Task.Result : null;
+                page = firstPage != null && !(firstPage.IsEmptyPage && !firstPage.HasMore)
+                    ? firstPage
+                    : new FavoriteEvidence { IsAuthenticatedBusinessResponse = true, HasMore = true };
+            }
+            else
+            {
+                SetTaskPhase("waiting_page", null);
+                page = await WaitForFavoriteResponseOrLoginWallAsync(waiter.Task, requestId);
+                if (!FavoriteScanPauseRequested(requestId)) SetTaskPhase("scanning", null);
+            }
             if (await IsLoginWallAsync())
             {
                 page = new FavoriteEvidence { IsAnonymous = true };
@@ -6540,7 +6936,12 @@ namespace LoginShell
 
             List<XhsFavoriteCandidate> albumFirstSnapshot;
             lock (_favoriteScanLock) albumFirstSnapshot = _favoriteScanCandidates.ToList();
-            FavoriteScanProgress?.Invoke(requestId, albumFirstSnapshot);
+            FavoriteScanProgress?.Invoke(requestId, albumFirstSnapshot, albumFirstSnapshot.Count);
+            lock (_favoriteScanLock)
+            {
+                _favoriteScanPendingDelta.Clear();
+                _favoriteScanProgressLastSentAt = Environment.TickCount64;
+            }
 
             int idleRounds = 0;
             while (page.HasMore && !FavoriteScanCancelled(requestId)
@@ -6579,51 +6980,69 @@ namespace LoginShell
                 int afterCount;
                 lock (_favoriteScanLock) afterCount = _favoriteScanCandidates.Count;
                 idleRounds = afterCount > beforeCount ? 0 : idleRounds + 1;
-                if (afterCount > beforeCount)
-                {
-                    List<XhsFavoriteCandidate> albumSnapshot;
-                    lock (_favoriteScanLock) albumSnapshot = _favoriteScanCandidates.ToList();
-                    FavoriteScanProgress?.Invoke(requestId, albumSnapshot);
-                }
+                IReadOnlyList<XhsFavoriteCandidate> delta = TakeFavoriteScanProgressDelta();
+                if (delta != null) FavoriteScanProgress?.Invoke(requestId, delta, afterCount);
                 if (idleRounds >= 3 && page.HasMore) break;
             }
 
             return await FinishFavoriteScan(requestId, page, "专辑");
         }
 
-        private async Task<bool> ClickFavoriteAlbumLinkAsync(string albumUrl, string expectedPath, string requestId)
+        private async Task<bool> ClickFavoriteAlbumLinkAsync(
+            string albumUrl, string expectedPath, string requestId, Action<int> onHttpStatus = null)
         {
             string href = JsonSerializer.Serialize(albumUrl);
             string clickScript = "(function(){var target=" + href
                 + ";var link=Array.from(document.querySelectorAll('a.board-card')).find(function(anchor){return anchor.href===target;});"
                 + "if(!link)return false;link.scrollIntoView({block:'center'});link.click();return true;})()";
             DateTime deadline = DateTime.UtcNow.AddSeconds(20);
-            while (DateTime.UtcNow < deadline && (requestId == null || !FavoriteScanCancelled(requestId)))
+            ulong? navigationId = null;
+            EventHandler<CoreWebView2NavigationStartingEventArgs> navigationStarting = (_, args) =>
             {
-                if (requestId != null && await IsLoginWallAsync()) return false;
-                string result = await _core.ExecuteScriptAsync(clickScript);
-                if (string.Equals(result, "true", StringComparison.OrdinalIgnoreCase)) break;
-                await Task.Delay(250);
-            }
-            while (DateTime.UtcNow < deadline && (requestId == null || !FavoriteScanCancelled(requestId)))
+                if (navigationId == null && Uri.TryCreate(args.Uri, UriKind.Absolute, out Uri navigationUri)
+                    && string.Equals(navigationUri.AbsolutePath, expectedPath, StringComparison.OrdinalIgnoreCase))
+                    navigationId = args.NavigationId;
+            };
+            EventHandler<CoreWebView2NavigationCompletedEventArgs> navigationCompleted = (_, args) =>
             {
-                if (requestId != null && await IsLoginWallAsync()) return false;
-                string encodedPath = await _core.ExecuteScriptAsync("location.pathname");
-                try
+                if (navigationId == args.NavigationId) onHttpStatus?.Invoke(args.HttpStatusCode);
+            };
+            _core.NavigationStarting += navigationStarting;
+            _core.NavigationCompleted += navigationCompleted;
+            try
+            {
+                while (DateTime.UtcNow < deadline && (requestId == null || !FavoriteScanCancelled(requestId)))
                 {
-                    using (JsonDocument document = JsonDocument.Parse(encodedPath))
+                    if (requestId != null && await IsLoginWallAsync()) return false;
+                    string result = await _core.ExecuteScriptAsync(clickScript);
+                    if (string.Equals(result, "true", StringComparison.OrdinalIgnoreCase)) break;
+                    await Task.Delay(250);
+                }
+                while (DateTime.UtcNow < deadline && (requestId == null || !FavoriteScanCancelled(requestId)))
+                {
+                    if (requestId != null && await IsLoginWallAsync()) return false;
+                    string encodedPath = await _core.ExecuteScriptAsync("location.pathname");
+                    try
                     {
-                        if (document.RootElement.ValueKind == JsonValueKind.String
-                            && string.Equals(document.RootElement.GetString(), expectedPath, StringComparison.OrdinalIgnoreCase))
+                        using (JsonDocument document = JsonDocument.Parse(encodedPath))
                         {
-                            return true;
+                            if (document.RootElement.ValueKind == JsonValueKind.String
+                                && string.Equals(document.RootElement.GetString(), expectedPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return true;
+                            }
                         }
                     }
+                    catch { }
+                    await Task.Delay(250);
                 }
-                catch { }
-                await Task.Delay(250);
+                return false;
             }
-            return false;
+            finally
+            {
+                _core.NavigationStarting -= navigationStarting;
+                _core.NavigationCompleted -= navigationCompleted;
+            }
         }
 
         private static bool TryResolveFavoriteAlbum(string href, out string albumId, out string albumUrl)
@@ -6930,6 +7349,18 @@ namespace LoginShell
 
         private async void RecheckSession(object sender, EventArgs args)
         {
+            if (_taskIsImport && (_taskPhase == "needs_verification" || _taskPhase == "needs_login"
+                || _taskPhase == "platform_limit" || _taskPhase == "consecutive_failures"))
+            {
+                ShellActionRequested?.Invoke(new XhsShellActionRequest
+                {
+                    Action = "show_import_intervention",
+                    RequestId = Guid.NewGuid().ToString("N"),
+                    TaskId = _activeTaskId,
+                    RunId = _activeTaskRunId,
+                });
+                return;
+            }
             _recheck.Enabled = false;
             _windowStatus.Text = "正在检查小红书登录状态…";
             try
@@ -7318,9 +7749,11 @@ namespace LoginShell
                             }
                             else
                             {
+                                string observedXsecSource;
+                                lock (_favoriteScanLock) observedXsecSource = _favoriteScanObservedXsecSource;
                                 FavoriteEvidence evidence = isBoardNotePage
-                                    ? ParseBoardFavoritePage(status, document.RootElement)
-                                    : ParseFavoritePage(status, document.RootElement);
+                                    ? ParseBoardFavoritePage(status, document.RootElement, observedXsecSource)
+                                    : ParseFavoritePage(status, document.RootElement, observedXsecSource);
                                 TaskCompletionSource<FavoriteEvidence> scanWaiter = null;
                                 lock (_favoriteScanLock)
                                 {
@@ -7391,7 +7824,8 @@ namespace LoginShell
             };
         }
 
-        private static FavoriteEvidence ParseFavoritePage(int status, JsonElement root)
+        private static FavoriteEvidence ParseFavoritePage(
+            int status, JsonElement root, string observedXsecSource = null)
         {
             JsonElement data;
             JsonElement notes = default(JsonElement);
@@ -7405,23 +7839,22 @@ namespace LoginShell
             {
                 foreach (JsonElement note in notes.EnumerateArray())
                 {
-                    string id = FirstString(note, "note_id", "id", "noteId");
-                    if (string.IsNullOrWhiteSpace(id)) continue;
                     JsonElement card;
                     JsonElement source = note.TryGetProperty("note_card", out card) && card.ValueKind == JsonValueKind.Object
                         ? card : note;
+                    string id = FirstString(note, "note_id", "id", "noteId");
+                    if (string.IsNullOrWhiteSpace(id)) id = FirstString(source, "note_id", "id", "noteId");
+                    if (string.IsNullOrWhiteSpace(id)) continue;
                     string token = FirstString(note, "xsec_token", "xsecToken");
+                    if (string.IsNullOrWhiteSpace(token))
+                        token = FirstString(source, "xsec_token", "xsecToken");
                     string sourceToken = FirstString(note, "xsec_source", "xsecSource");
                     if (string.IsNullOrWhiteSpace(sourceToken))
                     {
                         sourceToken = FirstString(source, "xsec_source", "xsecSource");
                     }
-                    string url = "https://www.xiaohongshu.com/explore/" + Uri.EscapeDataString(id);
-                    if (!string.IsNullOrWhiteSpace(token) && !string.IsNullOrWhiteSpace(sourceToken))
-                    {
-                        url += "?xsec_token=" + Uri.EscapeDataString(token)
-                            + "&xsec_source=" + Uri.EscapeDataString(sourceToken);
-                    }
+                    if (string.IsNullOrWhiteSpace(sourceToken)) sourceToken = observedXsecSource;
+                    string url = BuildFavoriteNoteUrl(id, token, sourceToken);
                     JsonElement user;
                     string author = source.TryGetProperty("user", out user) && user.ValueKind == JsonValueKind.Object
                         ? FirstString(user, "nickname", "name") : string.Empty;
@@ -7433,6 +7866,8 @@ namespace LoginShell
                         Author = author,
                         Type = FirstString(source, "type", "note_type"),
                         Url = url,
+                        XsecToken = token,
+                        XsecSource = sourceToken,
                         ThumbnailUrl = ParseCoverUrl(source),
                     });
                 }
@@ -7449,7 +7884,8 @@ namespace LoginShell
             };
         }
 
-        private static FavoriteEvidence ParseBoardFavoritePage(int status, JsonElement root)
+        private static FavoriteEvidence ParseBoardFavoritePage(
+            int status, JsonElement root, string observedXsecSource = null)
         {
             JsonElement code;
             JsonElement success;
@@ -7460,7 +7896,7 @@ namespace LoginShell
                 && codeValue == 0
                 && root.TryGetProperty("success", out success)
                 && success.ValueKind == JsonValueKind.True;
-            FavoriteEvidence evidence = ParseFavoritePage(status, root);
+            FavoriteEvidence evidence = ParseFavoritePage(status, root, observedXsecSource);
             evidence.IsAuthenticatedBusinessResponse &= validEnvelope;
             return evidence;
         }

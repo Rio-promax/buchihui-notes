@@ -22,8 +22,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import shutil
 import tempfile
+import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from uuid import uuid4
@@ -32,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 STAGING_DIRECTORY = ".purge-staging"
 MANIFEST_NAME = "manifest.json"
+
+_cleanup_queue: queue.Queue[Path] = queue.Queue()
+_cleanup_lock = threading.Lock()
+_cleanup_thread: threading.Thread | None = None
 
 
 class PurgeStagingError(Exception):
@@ -80,6 +86,34 @@ def finish(operation: Path) -> None:
     except OSError:
         # The database rows are already gone; startup recovery deletes the rest.
         logger.warning("staged archive files remain path=%s", operation, exc_info=True)
+
+
+def _cleanup_worker() -> None:
+    while True:
+        operation = _cleanup_queue.get()
+        try:
+            finish(operation)
+        finally:
+            _cleanup_queue.task_done()
+
+
+def finish_async(operation: Path) -> None:
+    """Queue a staged directory for background removal so purge APIs return immediately."""
+    global _cleanup_thread
+    with _cleanup_lock:
+        if _cleanup_thread is None or not _cleanup_thread.is_alive():
+            _cleanup_thread = threading.Thread(
+                target=_cleanup_worker,
+                name="archive-purge-cleanup",
+                daemon=True,
+            )
+            _cleanup_thread.start()
+    _cleanup_queue.put(operation)
+
+
+def drain() -> None:
+    """Wait until all queued background archive removals have finished."""
+    _cleanup_queue.join()
 
 
 def recover(root: Path, content_exists: Callable[[str], bool]) -> None:

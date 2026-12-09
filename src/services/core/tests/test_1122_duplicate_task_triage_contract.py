@@ -40,18 +40,19 @@ def test_r1_duplicate_check_endpoint_exists():
 
 def test_r1_uses_active_archived_only_and_two_layers():
     fn = _between(MAIN, "def duplicate_check(request: DuplicateCheckRequest)", "@app.post(\"/api/v1/jobs/{job_id}/switch\"")
-    # 活跃归档口径：archived_only + 未删除，回收站不计。
-    assert "archived_only=True, include_deleted=False" in fn
+    # 只查任务目标内容集合；活跃归档口径由 store 在 SQL 中限定。
+    assert "store.archived_content_ids(candidate_ids)" in fn
     # 第一层：相同 content_id 命中活跃归档集合。
     assert "if content.id in archived_ids:" in fn
-    # 第二层：跨 ID 用 find_duplicate_content，且命中内容必须仍在活跃归档集合里。
-    assert "store.find_duplicate_content(canonical_url=source_url)" in fn
+    # 第二层候选同样只在任务目标内查验。
+    assert 'candidate_by_job_id.get(f"{job_id}:duplicate")' in fn
     assert "candidate.id in archived_ids" in fn
 
 
 def test_r1_only_marks_failed_paused_not_running():
     fn = _between(MAIN, "def duplicate_check(request: DuplicateCheckRequest)", "@app.post(\"/api/v1/jobs/{job_id}/switch\"")
-    assert "if job.state not in {JobState.FAILED, JobState.CANCELLED, JobState.PAUSED}:" in fn
+    assert "eligible_states = {JobState.FAILED, JobState.CANCELLED, JobState.PAUSED}" in fn
+    assert "if job.state not in eligible_states:" in fn
 
 
 def test_r1_check_failure_does_not_block_batch():

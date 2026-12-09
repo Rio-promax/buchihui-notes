@@ -102,6 +102,7 @@ test("connection checks run concurrently and update each platform as it complete
         { platform: "bilibili", display_name: "B站", status: "NOT_CONNECTED" },
         { platform: "zhihu", display_name: "知乎", status: "NOT_CONNECTED" },
       ],
+      platformConnectionBusy: new Set(),
     },
     PLATFORM_LABELS: { bilibili: "B站", zhihu: "知乎" },
     post(path) {
@@ -341,24 +342,41 @@ test("regenerating an expired Bilibili QR continues the original favorite action
   assert.equal(elements.get("#bili-qr-dialog").hidden, true);
 });
 
-test("local file upload sends the selected strength under the API parameter name", () => {
-  const start = source.indexOf('const files = Array.from($("#intake-file").files)');
-  const end = source.indexOf("let successCount", start);
-  const params = source.indexOf("const params = new URLSearchParams", end);
-  const request = source.indexOf("const res = await fetch", params);
-  assert.ok(start >= 0 && end > start && params > end && request > params);
+test("local file upload sends the selected strength under the API parameter name", async () => {
+  const start = source.indexOf("  async function submitLocalFiles() {");
+  const end = source.indexOf("\n  const accountImportTitles", start);
+  assert.ok(start >= 0 && end > start, "submitLocalFiles must remain the upload entrypoint");
   for (const strength of ["quick", "standard", "deep"]) {
+    const file = { name: "test.txt" };
     const fields = {
-      "#intake-file": { files: ["test.txt"] },
+      "#intake-file": { files: [file], value: "test.txt" },
       "#intake-style": { value: "general" },
       "#intake-strength": { value: strength },
       "#intake-extra-instruction": { value: "Use English" },
+      "#intake-local-count": { textContent: "" },
     };
-    const query = vm.runInNewContext(
-      source.slice(start, end) + source.slice(params, request) + "\nparams.toString()",
-      { $: (selector) => fields[selector], URLSearchParams },
-    );
-    assert.equal(new URLSearchParams(query).get("strength"), strength);
-    assert.equal(new URLSearchParams(query).get("extra_instruction"), "Use English");
+    const requests = [];
+    const context = {
+      S: { localUploading: false }, API: "/api/v1", URLSearchParams, encodeURIComponent,
+      $: (selector) => fields[selector],
+      fetch: async (url, options) => {
+        requests.push({ url, options });
+        return { ok: true };
+      },
+      renderIntakeControls() {}, renderLocalFileList() {}, trackUsage() {},
+      refresh: async () => {}, toast() {},
+    };
+    vm.createContext(context);
+    vm.runInContext(`${source.slice(start, end)}\nglobalThis.submitLocalFiles = submitLocalFiles;`, context);
+    await context.submitLocalFiles();
+    assert.equal(requests.length, 1);
+    const url = new URL(requests[0].url, "https://example.test");
+    assert.equal(url.pathname, "/api/v1/imports/local-file");
+    assert.equal(url.searchParams.get("strength"), strength);
+    assert.equal(url.searchParams.get("summary_style"), "general");
+    assert.equal(url.searchParams.get("extra_instruction"), "Use English");
+    assert.equal(requests[0].options.body, file);
+    assert.equal(requests[0].options.method, "POST");
+    assert.equal(context.S.localUploading, false);
   }
 });

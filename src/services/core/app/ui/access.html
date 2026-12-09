@@ -28,19 +28,33 @@
       const form = document.getElementById("access-form");
       const input = document.getElementById("access-token");
       const error = document.getElementById("access-error");
+      const submitButton = form.querySelector("button[type='submit']");
+      let submitting = false;
       async function submit(token) {
+        if (submitting) return;
+        submitting = true;
+        input.disabled = true;
+        submitButton.disabled = true;
+        submitButton.textContent = "登录中…";
         error.hidden = true;
-        const response = await fetch("/api/v1/access/session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token }),
-        }).catch(() => null);
-        if (response && response.status === 204) {
-          window.location.replace("/");
-          return;
+        try {
+          const response = await fetch("/api/v1/access/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+          }).catch(() => null);
+          if (response && response.status === 204) {
+            window.location.replace("/");
+            return;
+          }
+          error.textContent = response && response.status === 401 ? "令牌不正确" : "无法连接到知识库";
+          error.hidden = false;
+        } finally {
+          submitting = false;
+          input.disabled = false;
+          submitButton.disabled = false;
+          submitButton.textContent = "进入";
         }
-        error.textContent = response && response.status === 401 ? "令牌不正确" : "无法连接到知识库";
-        error.hidden = false;
       }
       form.addEventListener("submit", (event) => {
         event.preventDefault();

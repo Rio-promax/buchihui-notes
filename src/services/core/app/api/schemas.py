@@ -366,7 +366,7 @@ class LinkQueryItemResponse(BaseModel):
     platform: str | None = None
     kind: Literal["single", "collection", "creator", "favorite", "watchlater", "unknown"] = "unknown"
     source_type: Literal["single", "collection", "creator", "favorite", "watchlater", "unknown"] = "unknown"
-    status: Literal["pending", "ready", "duplicate", "failed", "timed_out"]
+    status: Literal["pending", "ready", "duplicate", "submitting", "failed", "timed_out"]
     title: str | None = None
     author: str | None = None
     thumbnail_url: str | None = None
@@ -668,6 +668,7 @@ class TriagePreviewResponse(BaseModel):
     insufficient_ids: list[str] = Field(default_factory=list)
     matches: list[TriageMatchResponse] = Field(default_factory=list)
     unmatched_ids: list[str] = Field(default_factory=list)
+    already_in_ids: list[str] = Field(default_factory=list)
     needs_refine_ids: list[str] = Field(default_factory=list)
 
 
@@ -675,7 +676,7 @@ class TriageRefineMaybeRequest(BaseModel):
     batch_content_ids: list[str] = Field(min_length=1, max_length=5)
     target_kind: TriageKind
     groups: list[TriageGroupInput] = Field(default_factory=list)
-    prior_maybe: list[TriagePriorMaybe] = Field(min_length=1, max_length=5)
+    prior_maybe: list[TriagePriorMaybe] = Field(min_length=1, max_length=25)
 
 
 class TriageUpdateResponse(BaseModel):
@@ -928,6 +929,7 @@ class BackupRestoreResponse(BaseModel):
     restored_archive_files: int
     skipped_secrets: list[str] = Field(default_factory=list)
     ask_index_backfill: dict[str, int] = Field(default_factory=dict)
+    ask_index_backfill_status: Literal["scheduled", "running", "completed", "failed"] = "completed"
     ask_index_coverage: dict[str, int] = Field(default_factory=dict)
     ask_index_vector_coverage: dict[str, Any] = Field(default_factory=dict)
 

@@ -1,4 +1,5 @@
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread, enumerate as list_threads
@@ -35,6 +36,13 @@ def install_fake_summary(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def make_client(tmp_path: Path) -> TestClient:
     return TestClient(create_app("sqlite:///:memory:", tmp_path / "knowledge-root"))
+
+
+def configure_summary(client: TestClient) -> None:
+    store = client.app.state.store
+    store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    store.set_setting("summary_model", "test-model")
+    store.set_secret_setting("summary_api_key", "test-key", purpose="总结模型 API Key")
 
 
 def wait_for_link_query_workers(
@@ -354,6 +362,8 @@ def test_link_query_validates_each_item_before_confirm_and_keeps_thumbnail(
 
     monkeypatch.setattr(main, "_prepare_link_sources", fake_prepare)
     client = make_client(tmp_path)
+    configure_summary(client)
+    client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
     urls = [
         "https://example.test/one",
         "https://example.test/two",
@@ -419,6 +429,8 @@ def test_link_query_uses_one_hour_expiry_boundary(
 
     monkeypatch.setattr(main, "_prepare_link_sources", fake_prepare)
     client = make_client(tmp_path)
+    configure_summary(client)
+    client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
 
     within_boundary = client.post(
         "/api/v1/imports/query",
@@ -484,6 +496,8 @@ def test_link_query_keeps_failed_submission_for_retry_and_does_not_wrap_unclassi
 
     monkeypatch.setattr(main, "_prepare_link_sources", fake_prepare)
     client = make_client(tmp_path)
+    configure_summary(client)
+    client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
     query = client.post(
         "/api/v1/imports/query",
         json={"urls": ["https://example.test/one", "https://example.test/two"]},
@@ -528,6 +542,130 @@ def test_link_query_keeps_failed_submission_for_retry_and_does_not_wrap_unclassi
     assert retry.status_code == 201
     assert len(retry.json()["accepted"]) == 1
     assert retry.json()["failed"] == []
+
+
+def test_link_query_confirmation_claims_once_and_ttl_cleanup_skips_inflight_audio(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    install_fake_summary(monkeypatch)
+    audio_path = tmp_path / "query-audio.wav"
+    audio_path.write_bytes(b"temporary audio")
+
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+        return [PreparedSource(
+            kind=ContentKind.ARTICLE,
+            title="确认并发测试",
+            transcript=Transcript("zh-CN", "test", "test", (
+                TranscriptSegment(0, 2, "确认提交期间临时音频必须保留。"),
+            )),
+            content_hash=url,
+            source_path=None,
+            source_url=url,
+            acquisition_method="test",
+            platform=SourcePlatform.WEB,
+            audio_path=str(audio_path),
+            audio_is_temp=True,
+        )]
+
+    monkeypatch.setattr(main, "_prepare_link_sources", fake_prepare)
+    client = make_client(tmp_path)
+    configure_summary(client)
+    client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
+    query = client.post(
+        "/api/v1/imports/query", json={"urls": ["https://example.test/once"]},
+    )
+    payload = wait_for_link_query(client, query)
+    query_id = payload["query_id"]
+    item_id = payload["items"][0]["item_id"]
+    entered = Event()
+    release = Event()
+    submitted_sources = []
+    original_submit = client.app.state.workflow.submit
+
+    def slow_submit(source, settings, **kwargs):
+        submitted_sources.append(source)
+        entered.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("test did not release link submission")
+        return original_submit(source, settings, **kwargs)
+
+    monkeypatch.setattr(client.app.state.workflow, "submit", slow_submit)
+    confirm_body = {"query_id": query_id, "item_ids": [item_id]}
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(
+                client.post, "/api/v1/imports/query/confirm", json=confirm_body,
+            )
+            assert entered.wait(timeout=3)
+            client.app.state.link_queries[query_id]["created_at"] = (
+                datetime.now(UTC) - timedelta(seconds=LINK_QUERY_TTL_SECONDS + 1)
+            )
+            snapshot = client.get(f"/api/v1/imports/query/{query_id}")
+            assert snapshot.status_code == 200
+            assert snapshot.json()["items"][0]["status"] == "submitting"
+            assert audio_path.is_file()
+            duplicate = client.post(
+                "/api/v1/imports/query/confirm", json=confirm_body,
+            )
+            assert duplicate.status_code == 422
+            assert audio_path.is_file()
+            release.set()
+            assert first.result(timeout=5).status_code == 201
+    finally:
+        release.set()
+
+    assert len(submitted_sources) == 1
+    assert audio_path.is_file()
+
+
+def test_link_query_preflight_failure_restores_item_for_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    install_fake_summary(monkeypatch)
+
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+        return [PreparedSource(
+            kind=ContentKind.ARTICLE,
+            title="预检后可重试",
+            transcript=Transcript("zh-CN", "test", "test", (
+                TranscriptSegment(0, 2, "配置预检失败后仍能重试提交。"),
+            )),
+            content_hash=url,
+            source_path=None,
+            source_url=url,
+            acquisition_method="test",
+            platform=SourcePlatform.WEB,
+        )]
+
+    monkeypatch.setattr(main, "_prepare_link_sources", fake_prepare)
+    client = make_client(tmp_path)
+    configure_summary(client)
+    client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
+    query = client.post(
+        "/api/v1/imports/query", json={"urls": ["https://example.test/retry"]},
+    )
+    payload = wait_for_link_query(client, query)
+    request_body = {
+        "query_id": payload["query_id"],
+        "item_ids": [payload["items"][0]["item_id"]],
+    }
+    original_settings = main._analysis_settings_from_store
+
+    def fail_preflight(*_args, **_kwargs):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=422, detail="preflight_failed")
+
+    monkeypatch.setattr(main, "_analysis_settings_from_store", fail_preflight)
+    failed = client.post("/api/v1/imports/query/confirm", json=request_body)
+    assert failed.status_code == 422
+    after_failure = client.get(f"/api/v1/imports/query/{payload['query_id']}").json()
+    assert after_failure["items"][0]["status"] == "ready"
+    assert after_failure["items"][0]["selectable"] is True
+
+    monkeypatch.setattr(main, "_analysis_settings_from_store", original_settings)
+    retried = client.post("/api/v1/imports/query/confirm", json=request_body)
+    assert retried.status_code == 201
+    assert len(retried.json()["accepted"]) == 1
 
 
 def test_r7_restricted_source_reaches_failed_query_terminal_with_login_guidance(

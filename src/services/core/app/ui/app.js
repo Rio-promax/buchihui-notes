@@ -99,6 +99,7 @@
     settingsReturnRoute: null, contentReturn: { route: "library" },
     history: [], historyLoadFailed: false, jobs: [], queue: null, tags: [], folders: [], sessions: [],
     settings: {}, connections: [], connectionChecks: new Set(), trash: null, summaryValidation: null,
+    askArchivedSessions: [],
     accessInfo: null, accessHost: null, accessToken: null, accessTokenVersion: 0,
     activeTagIds: [], activeFolderIds: [], libQuery: "",
     libFilters: { platform: null, kind: null, duration: null, introduction: null },
@@ -108,6 +109,7 @@
     aiTriage: null,
     libView: localStorage.getItem("kb.libView") === "intro" ? "intro" : "cover",
     uiSkin: localStorage.getItem("kb.uiSkin") === "warm-blue" ? "warm-blue" : "default",
+    uiTheme: localStorage.getItem("kb.theme") === "night" ? "night" : "light",
     groupPick: null,
     libGroupMenu: null, libManageOpen: false, libManageScrollTop: 0, libGridScrollTop: 0,
     jobFilter: "all", jobEditMode: false, selectedJobs: new Set(),
@@ -123,6 +125,7 @@
     diagnosticExportClickSecond: null, diagnosticExportQueue: Promise.resolve(),
     jobsRefreshing: false, libraryRefreshing: false,
     settingsSection: "platform",
+    settingsFormSnapshot: null,
     setupGuideDismissed: false, setupGuideOrigin: false,
     intakeTab: "link", intakeQuery: null,
     intakeSeq: 0, intakePreviewSnapshot: null, intakePreviewItems: [],
@@ -135,8 +138,14 @@
     accountImport: null,
     accountImportBatches: new Map(),
     contentId: null, content: null, markdown: "", versions: [], versionIndex: 0,
+    restylePendingContentId: null, restyleJobId: null,
     contentLoading: false, contentError: false, trashLoading: false, trashLoadFailed: false,
+    trashBusyItem: null,
     settingsBusyActions: new Set(), contentRefreshing: false,
+    uiActionBusy: new Set(), localUploading: false, localUploadIndex: 0, localUploadTotal: 0,
+    groupPickCreating: false, groupPickSubmitting: false, libraryModeBusy: false, currentGroupRemoving: false,
+    exportSubmitting: false, askCreating: false, askSessionBusy: new Map(), asrRemoving: false,
+    platformConnectionBusy: new Set(),
     quickQuery: "", quickOpen: null, quickContext: null, editing: false, exportSubdir: "",
     confirmReturnFocus: null,
   };
@@ -158,6 +167,7 @@
   let usageFlushTimer = null;
   let libSearchTrackTimer = null;
   let lastDuplicatePreviewSnapshot = null;
+  let xhsImportReminder = null;
 
   function flushUsageTelemetry({ keepalive = false } = {}) {
     if (usageFlushTimer) {
@@ -234,7 +244,7 @@
     box.hidden = false;
     clearTimeout(toast._timer);
     if (options.sticky) return;
-    toast._timer = setTimeout(() => { box.hidden = true; }, 2600);
+    toast._timer = setTimeout(() => { box.hidden = true; }, options.duration ?? 2600);
   }
   function requestConfirmation(message, confirmLabel, action) {
     S.confirmPrompt = false;
@@ -242,10 +252,15 @@
     $("#confirm-dialog-input-wrap").hidden = true;
     S.confirmAction = action;
     S.confirmReturnFocus = document.activeElement;
+    $("button[data-act='confirm-cancel']", $("#confirm-dialog")).textContent = "取消";
     $("#confirm-dialog-message").textContent = message;
     $("#confirm-dialog-submit").textContent = confirmLabel;
     $("#confirm-dialog").hidden = false;
     $("button[data-act='confirm-cancel']", $("#confirm-dialog")).focus();
+  }
+  function requestSettingsDiscard(action) {
+    requestConfirmation("放弃未保存的修改？", "放弃修改", action);
+    $("button[data-act='confirm-cancel']", $("#confirm-dialog")).textContent = "留在本页";
   }
   function requestProductPrompt(title, label, value, action) {
     S.confirmPrompt = true;
@@ -595,6 +610,7 @@
         syncSetupGuide();
       }
       else S[key] = value;
+      if (key === "jobs" && S.route === "content") renderResummarizeStatus();
       return true;
     } catch (error) {
       if (key === "history") S.historyLoadFailed = true;
@@ -649,6 +665,12 @@
   /* ------------------------- 路由 ------------------------- */
   function go(route, options = {}) {
     if (!["intake", "tasks", "library", "ask", "settings", "content", "trash"].includes(route)) return;
+    if (S.route === "settings" && route !== "settings" && settingsFormIsDirty()) {
+      return requestSettingsDiscard(() => {
+        S.settingsFormSnapshot = currentSettingsFormSnapshot();
+        go(route, options);
+      });
+    }
     if (route === "settings" && S.route !== "settings") S.settingsReturnRoute = S.route;
     if (route !== "settings") S.setupGuideOrigin = false;
     if (route !== "content") S.previous = route;
@@ -735,17 +757,72 @@
     const submit = $('[data-act="intake-submit"]');
     const clear = $('[data-act="intake-clear"]');
     if (query) {
-      query.disabled = S.intakeQuerying || S.intakeSubmitting;
+      query.disabled = S.intakeTab !== "link" || S.intakeQuerying || S.intakeSubmitting;
       query.textContent = S.intakeQuerying && !S.intakeSubmitting ? "查询中…" : "查询";
     }
     if (submit) {
-      submit.disabled = S.intakeQuerying || S.intakeSubmitting;
-      submit.textContent = S.intakeSubmitting
-        ? (S.intakePhase === "query" ? "正在查询…" : "提交中…") : "提交";
+      submit.disabled = S.intakeQuerying || S.intakeSubmitting
+        || (S.intakeTab === "local" && S.localUploading);
+      submit.textContent = S.localUploading
+        ? `上传中 ${S.localUploadIndex}/${S.localUploadTotal}…`
+        : S.intakeSubmitting ? (S.intakePhase === "query" ? "正在查询…" : "提交中…") : "提交";
     }
     if (clear) clear.disabled = S.intakeQuerying || S.intakeSubmitting;
+    const localFile = $("#intake-file");
+    if (localFile) localFile.disabled = S.localUploading;
+  }
+  async function withButtonBusy(key, button, pendingLabel, operation) {
+    if (S.uiActionBusy.has(key)) return;
+    S.uiActionBusy.add(key);
+    const idleLabel = button?.textContent;
+    const wasDisabled = Boolean(button?.disabled);
+    if (button) {
+      button.disabled = true;
+      button.textContent = pendingLabel;
+    }
+    try {
+      return await operation();
+    } finally {
+      S.uiActionBusy.delete(key);
+      if (button && button.isConnected !== false) {
+        button.disabled = wasDisabled;
+        button.textContent = idleLabel;
+      }
+    }
+  }
+  async function withContentDeleteBusy(contentIds, button, pendingLabel, operation) {
+    const keys = [...new Set(contentIds)].map((id) => `content-delete:${id}`);
+    if (!keys.length || keys.some((key) => S.uiActionBusy.has(key))) return;
+    keys.forEach((key) => S.uiActionBusy.add(key));
+    const idleLabel = button?.textContent;
+    const idleAriaLabel = button?.getAttribute?.("aria-label");
+    const wasDisabled = Boolean(button?.disabled);
+    if (button) {
+      button.disabled = true;
+      if (pendingLabel === null) button.setAttribute?.("aria-label", "删除中…");
+      else button.textContent = pendingLabel;
+    }
+    try {
+      return await operation();
+    } finally {
+      keys.forEach((key) => S.uiActionBusy.delete(key));
+      if (button && button.isConnected !== false) {
+        button.disabled = wasDisabled;
+        if (pendingLabel === null) button.setAttribute?.("aria-label", idleAriaLabel || "删除");
+        else button.textContent = idleLabel;
+      }
+    }
   }
   function intakeSnapshot(urls) { return urls.join("\n"); }
+  function renderLocalFileList() {
+    const input = $("#intake-file");
+    const list = $("#intake-local-files");
+    if (!input || !list) return;
+    const files = Array.from(input.files || []);
+    list.hidden = files.length === 0;
+    list.innerHTML = files.map((file) =>
+      `<span class="intake-local-files__item" title="${esc(file.name)}">${esc(file.name)}</span>`).join("");
+  }
   function intakeIsCurrent(seq, snapshot) {
     return seq === S.intakeSeq && intakeSnapshot(intakeRows()) === snapshot;
   }
@@ -760,7 +837,8 @@
       const meta = [item.author, item.platform ? platformLabel(item.platform) : "", item.page_number ? `P${item.page_number}` : ""]
         .filter(Boolean).join(" · ");
       const statusText = options.submitting && ["ready", "duplicate"].includes(status) ? "提交中"
-        : status === "pending" ? "识别中" : status === "duplicate" ? "已存在"
+        : status === "submitting" ? "提交中"
+          : status === "pending" ? "识别中" : status === "duplicate" ? "已存在"
           : status === "failed" || status === "timed_out" ? (item.reason || "识别失败") : "可提交";
       const placeholder = placeholderThumb(title);
       const cover = item.thumbnail_url
@@ -857,9 +935,9 @@
     };
   }
   async function intakeSubmit() {
+    if (S.intakeTab === "local") return submitLocalFiles();
     let urls = intakeRows();
     if (S.intakeSubmitting) return;
-    if (S.intakeTab !== "link") return toast("请先识别本地文件");
     if (!urls.length) return toast("请先粘贴链接");
     const xhsUrls = urls.filter(isXhsIntakeLink);
     if (xhsUrls.length) {
@@ -1013,6 +1091,58 @@
       renderIntakeControls();
     }
   }
+  async function submitLocalFiles() {
+    if (S.localUploading) return;
+    const input = $("#intake-file");
+    if (!input?.files?.length) return toast("请先选择本地文件");
+    S.localUploading = true;
+    S.localUploadIndex = 0;
+    S.localUploadTotal = input.files.length;
+    renderIntakeControls();
+    try {
+      const files = Array.from(input.files);
+      const style = $("#intake-style")?.value || "general";
+      const strength = $("#intake-strength")?.value || "standard";
+      const extraInstruction = $("#intake-extra-instruction")?.value?.trim() || "";
+      let successCount = 0;
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+        S.localUploadIndex = index + 1;
+        renderIntakeControls();
+        const params = new URLSearchParams({ summary_style: style, strength });
+        if (extraInstruction) params.set("extra_instruction", extraInstruction);
+        const res = await fetch(`${API}/imports/local-file?${params.toString()}`, {
+          method: "POST",
+          headers: { "X-File-Name": encodeURIComponent(file.name) },
+          body: file,
+        });
+        if (!res.ok) {
+          let msg = "上传失败";
+          try {
+            const errJson = await res.json();
+            const detail = Array.isArray(errJson?.detail)
+              ? errJson.detail.map((item) => item?.msg || item?.message || (typeof item === "string" ? item : "")).filter(Boolean).join("；")
+              : errJson?.detail;
+            msg = detail || errJson?.error || msg;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        successCount++;
+      }
+      trackUsage({ intake_local_file_submit: 1 });
+      $("#intake-local-count").textContent = `识别 ${successCount} 个`;
+      input.value = "";
+      renderLocalFileList();
+      await refresh("jobs");
+      return toast(`成功提交 ${successCount} 个文件`);
+    } catch (error) { return toast(`识别失败：${error.message}`); }
+    finally {
+      S.localUploading = false;
+      S.localUploadIndex = 0;
+      S.localUploadTotal = 0;
+      renderIntakeControls();
+    }
+  }
 
   const accountImportTitles = { favorite: "B站收藏", watchlater: "B站稍后再看", xiaohongshu: "小红书收藏" };
   const accountImportItemLabels = {
@@ -1138,17 +1268,18 @@
     const task = state.source === "xiaohongshu" && activeBatch?.state === state
       ? activeBatch : state.xhsScanTask;
     const taskPhase = task?.phase || "";
+    const hasIntervention = Boolean(task?.items && ["needs_verification", "needs_login", "platform_limit", "consecutive_failures"].includes(taskPhase));
     const canControlTask = state.source === "xiaohongshu"
-      && ["checking_login", "checking_directory", "waiting_page", "scanning", "pausing", "paused", "importing", "partial", "platform_limit", "needs_verification", "needs_login", "session_unconfirmed", "cancelled"].includes(taskPhase)
+      && (hasIntervention || ["checking_login", "checking_directory", "waiting_page", "scanning", "pausing", "paused", "importing", "cooling", "partial", "platform_limit", "needs_verification", "needs_login", "session_unconfirmed", "cancelled"].includes(taskPhase))
       && !(task?.items && ["partial", "completed"].includes(taskPhase));
     taskControl.hidden = !canControlTask;
     taskControl.disabled = taskPhase === "pausing" || taskPhase === "cancelled" || Boolean(task?.sessionCheckPending);
-    taskControl.textContent = taskPhase === "pausing" ? "正在暂停"
+    taskControl.textContent = hasIntervention ? "处理提醒" : taskPhase === "pausing" ? "正在暂停"
       : taskPhase === "cancelled" ? "已取消"
       : taskPhase === "paused" ? "继续"
         : ["needs_verification", "needs_login", "session_unconfirmed"].includes(taskPhase) ? "检查登录"
           : ["partial", "platform_limit"].includes(taskPhase) ? "重新扫描" : "暂停";
-    taskControl.dataset.act = ["needs_verification", "needs_login", "session_unconfirmed"].includes(taskPhase)
+    taskControl.dataset.act = hasIntervention ? "account-import-intervention-show" : ["needs_verification", "needs_login", "session_unconfirmed"].includes(taskPhase)
       ? "account-import-task-check" : "account-import-task-toggle";
     taskControl.dataset.source = state.source;
     taskControl.dataset.taskId = task?.taskId || "";
@@ -1186,12 +1317,21 @@
     const retainedBatch = S.accountImportBatches.get(state.source);
     const batchOwnsCandidates = retainedBatch?.state === state && Boolean(retainedBatch.items)
       && retainedBatch.phase !== "completed";
-    submit.disabled = pickedVisible === 0 || Boolean(state.submitting) || batchOwnsCandidates;
+    submit.disabled = pickedVisible === 0 || Boolean(state.submitting) || batchOwnsCandidates || Boolean(state.rescanBatch);
     submit.textContent = state.submitting ? "导入中…" : "导入所选";
     modal.classList.toggle("is-busy", Boolean(state.submitting));
   }
-  function closeAccountImport() {
+  function closeAccountImport(force = false) {
     const state = S.accountImport;
+    const batch = state && (S.accountImportBatches.get(state.source)
+      || S.accountImportBatches.get(`${state.source}:import`));
+    const active = Boolean(state && (state.submitting || state.step === "scanning"
+      || ["scanning", "checking_login", "waiting_page", "importing", "cooling", "pausing"].includes(batch?.phase)));
+    if (active && !force) {
+      $("#account-import-close-confirm").hidden = false;
+      return $("#account-import-close-confirm [data-act='account-import-background']")?.focus();
+    }
+    $("#account-import-close-confirm").hidden = true;
     if (state?.submitting) {
       S.accountImport = null;
       renderAccountImport();
@@ -1214,12 +1354,16 @@
       });
     }
     if (state?.source === "xiaohongshu" && state.xhsScanTask
-      && S.accountImportBatches.get("xiaohongshu") === state.xhsScanTask) {
+      && isXhsTaskRegistered(state.xhsScanTask)) {
       state.xhsScanTask.cancelled = true;
       state.xhsScanTask.phase = "cancelled";
       if (state.xhsScanTask.progressTimer) clearInterval(state.xhsScanTask.progressTimer);
       state.xhsScanTask.progressTimer = null;
-      S.accountImportBatches.delete("xiaohongshu");
+      S.accountImportBatches.delete(xhsTaskKey(state.xhsScanTask));
+      if (state.rescanBatch) {
+        state.rescanBatch.rescanInProgress = false;
+        state.rescanBatch.rescanTaskId = null;
+      }
       renderAccountImportProgress();
     }
     renderAccountImportProgress();
@@ -1227,6 +1371,7 @@
   function backgroundAccountImport() {
     const state = S.accountImport;
     if (!state) return;
+    $("#account-import-close-confirm").hidden = true;
     const batch = S.accountImportBatches.get(state.source);
     if (state.source !== "xiaohongshu" && batch?.state === state && batch.phase === "scanning") {
       state.backgrounded = true;
@@ -1234,6 +1379,45 @@
     S.accountImport = null;
     renderAccountImport();
     renderAccountImportProgress();
+    if (state.submitting || state.step === "scanning" || batch?.phase === "scanning")
+      toast("已转入后台", { duration: 3000 });
+  }
+  function terminateAccountImport() {
+    const state = S.accountImport;
+    const batch = state && (S.accountImportBatches.get(state.source)
+      || S.accountImportBatches.get(`${state.source}:import`));
+    $("#account-import-close-confirm").hidden = true;
+    if (!state) return;
+    if (state.rescanBatch) {
+      cancelXhsRescan(state.rescanBatch);
+      S.accountImport = null;
+      renderAccountImport();
+      renderAccountImportProgress();
+      return;
+    }
+    if (batch?.items && state.source === "xiaohongshu") {
+      batch.stopRequested = true;
+      if (!batch.processing) {
+        batch.phase = "stopped";
+        batch.reason = "已结束，未提交条目未导入";
+        for (const item of batch.items.slice(batch.nextIndex)) {
+          if (["pending", "not_submitted"].includes(item.status)) {
+            item.status = "not_submitted";
+            item.reason = "已结束，未提交";
+            item.sourceItem.duplicate_status = item.originalDuplicateStatus;
+          }
+        }
+      }
+      S.accountImport = null;
+      renderAccountImport();
+      renderAccountImportProgress();
+      return;
+    }
+    if (state.submitting) {
+      backgroundAccountImport();
+      return toast("提交已发出，无法撤回；仍在后台处理");
+    }
+    closeAccountImport(true);
   }
   function beginBilibiliScanProgress(state) {
     const batch = {
@@ -1245,6 +1429,28 @@
     return batch;
   }
   const XHS_SESSION_STATUSES = ["CONNECTED", "NOT_CONNECTED", "EXPIRED", "REAUTH_REQUIRED", "RISK_CONTROLLED", "PARTIAL"];
+  function xhsScanTaskKey(state) {
+    return state.rescanBatch ? "xiaohongshu:rescan" : "xiaohongshu";
+  }
+  function xhsTaskKey(task) {
+    for (const [key, candidate] of S.accountImportBatches) {
+      if (candidate === task) return key;
+    }
+    return null;
+  }
+  function isXhsTaskRegistered(task) {
+    return xhsTaskKey(task) !== null;
+  }
+  function findXhsTask(taskId = null) {
+    const tasks = [...S.accountImportBatches.values()].filter(
+      (batch) => batch.source === "xiaohongshu" || batch.state?.source === "xiaohongshu",
+    );
+    return taskId ? tasks.find((batch) => batch.taskId === taskId) : tasks.find((batch) => batch.items) || tasks[0];
+  }
+  function findXhsImportBatch(taskId = null) {
+    return [...S.accountImportBatches.values()].find((batch) => batch.items
+      && batch.state?.source === "xiaohongshu" && (!taskId || batch.taskId === taskId));
+  }
   function xhsOperationId() {
     return newOperationId();
   }
@@ -1291,6 +1497,7 @@
         else {
           const error = new Error(result.message || "小红书操作失败");
           error.status = result.status;
+          error.observation = result.observation || "";
           reject(error);
         }
       };
@@ -1413,6 +1620,8 @@
   /* 一键检查：B站走 HTTP 探测，小红书走桌面壳会话检查。 */
   async function checkAllConnections() {
     const connections = S.connections.filter((item) => PLATFORM_LABELS[item.platform]);
+    if (connections.some((connection) => S.platformConnectionBusy.has(connection.platform))) return;
+    connections.forEach((connection) => S.platformConnectionBusy.add(connection.platform));
     S.connectionChecks = new Set(connections.map((connection) => connection.platform));
     if (S.route === "settings") renderSettingsPane();
     const parts = await Promise.all(connections.map(async (conn) => {
@@ -1436,6 +1645,7 @@
       } catch (error) {
         return `${label}检查失败`;
       } finally {
+        S.platformConnectionBusy.delete(conn.platform);
         S.connectionChecks.delete(conn.platform);
         if (S.route === "settings") renderSettingsPane();
       }
@@ -1452,7 +1662,7 @@
       task.phase = "scanning";
       task.found = state.candidates.length;
       task.runId = state.shellRequestId || task.runId;
-      S.accountImportBatches.set("xiaohongshu", task);
+      S.accountImportBatches.set(xhsScanTaskKey(state), task);
     }
     state.message = `正在扫描收藏 · 已找到 ${state.candidates.length} 条`;
     if (!incoming.length && !task) return;
@@ -1544,7 +1754,7 @@
     let task = resume ? state.xhsScanTask : null;
     if (!task || task.cancelled || task.scope !== scope || task.albumId !== (albumId || null)) {
       task = {
-        state, taskId: xhsOperationId(), runId: null, scope, albumId: albumId || null,
+        source: "xiaohongshu", state, taskId: xhsOperationId(), runId: null, scope, albumId: albumId || null,
         phase: "scanning", found: 0, processed: 0, total: 0, failures: [], startedAt: Date.now(),
       };
     }
@@ -1552,17 +1762,29 @@
     task.startedAt ||= Date.now();
     task.phase = scope === "directory" ? "checking_directory" : "scanning";
     task.reason = "";
+    if (state.rescanBatch) {
+      state.rescanBatch.rescanInProgress = true;
+      state.rescanBatch.rescanTaskId = task.taskId;
+    }
     if (!task.progressTimer) {
       task.progressTimer = setInterval(() => renderAccountImportProgress(), 1000);
     }
     state.xhsScanTask = task;
-    S.accountImportBatches.set("xiaohongshu", task);
+    S.accountImportBatches.set(xhsScanTaskKey(state), task);
     renderAccountImportProgress();
     return task;
   }
   function finishXhsScanTask(state, result) {
     const task = state.xhsScanTask;
-    if (!task || task.cancelled) return;
+    if (!task) return;
+    const taskKey = xhsScanTaskKey(state);
+    if (task.cancelled) {
+      if (state.rescanBatch) {
+        state.rescanBatch.rescanInProgress = false;
+        state.rescanBatch.rescanTaskId = null;
+      }
+      return;
+    }
     if (task.progressTimer) clearInterval(task.progressTimer);
     task.progressTimer = null;
     task.reason = result.message || "";
@@ -1574,11 +1796,86 @@
           : result.status === "PARTIAL" ? "partial" : "completed";
     state.xhsScanPartial = ["PAUSED", "PARTIAL", "RISK_CONTROLLED", "NOT_CONNECTED", "REAUTH_REQUIRED"].includes(result.status);
     if (task.phase === "completed") {
-      if (S.accountImportBatches.get("xiaohongshu") === task) S.accountImportBatches.delete("xiaohongshu");
+      if (state.rescanBatch && task.scope !== "directory") refreshXhsImportBatch(state.rescanBatch, state.candidates);
+      else if (state.rescanBatch) {
+        state.rescanBatch.rescanInProgress = false;
+        state.rescanBatch.rescanTaskId = null;
+      } else if (S.accountImport !== state && state.step === "candidates") {
+        task.phase = "scan_complete";
+        S.accountImportBatches.set(taskKey, task);
+      }
+      if (task.phase !== "scan_complete" && S.accountImportBatches.get(taskKey) === task)
+        S.accountImportBatches.delete(taskKey);
     } else {
-      S.accountImportBatches.set("xiaohongshu", task);
+      if (state.rescanBatch) state.rescanBatch.rescanInProgress = false;
+      S.accountImportBatches.set(taskKey, task);
     }
     renderAccountImportProgress();
+  }
+  function refreshXhsImportBatch(batch, candidates) {
+    const byId = new Map((candidates || []).map((candidate) => [
+      String(candidate.id || candidate.candidate_id || xhsNoteId(candidate.url)).replace(/^note:/, ""), candidate,
+    ]).filter(([id, candidate]) => id && candidate.url));
+    const reopened = [];
+    for (const [index, item] of batch.items.entries()) {
+      const sourceItem = item.sourceItem || item;
+      const id = String(item.id || item.candidateId || sourceItem.id || sourceItem.candidate_id || xhsNoteId(item.url)).replace(/^note:/, "");
+      const candidate = byId.get(id);
+      if (!candidate || !["pending", "not_submitted", "failed"].includes(item.status)) continue;
+      item.url = candidate.url;
+      sourceItem.url = candidate.url;
+      if (item.status !== "failed" || item.importError?.stage !== "笔记读取失败") continue;
+      item.history = [...(item.history || []), item.reason].filter(Boolean);
+      item.status = "pending";
+      item.reason = "";
+      item.importError = null;
+      sourceItem.importError = null;
+      sourceItem.duplicate_status = item.originalDuplicateStatus;
+      batch.failures = batch.failures.filter((failure) => failure.candidateId !== item.candidateId);
+      reopened.push(index);
+    }
+    if (reopened.length) {
+      batch.processed = Math.max(0, batch.processed - reopened.length);
+      const firstReopened = Math.min(...reopened);
+      batch.retryItems = batch.items.filter((item, index) => index >= firstReopened
+        && ["pending", "not_submitted"].includes(item.status));
+      batch.nextIndex = 0;
+      batch.retryRun = false;
+      batch.phase = "paused";
+      batch.pauseRequested = true;
+      batch.consecutiveReadFailures = 0;
+      batch.reason = "收藏已重新扫描，可以继续导入";
+    } else {
+      batch.reason = byId.size ? "已重新扫描收藏，原进度已保留" : "重扫未找到可更新的链接，原进度已保留";
+    }
+    batch.rescanInProgress = false;
+    batch.rescanTaskId = null;
+    renderAccountImportProgress();
+  }
+  function cancelXhsRescan(batch) {
+    const task = batch.rescanTaskId ? findXhsTask(batch.rescanTaskId) : null;
+    const state = task?.state;
+    if (state?.shellRequestId && window.chrome?.webview) {
+      window.chrome.webview.postMessage({
+        platform: "xiaohongshu", action: "cancel_favorites",
+        requestId: `account-import-cancel-${++shellRequestSeq}`,
+        scanRequestId: state.shellRequestId,
+      });
+    }
+    if (task) {
+      task.cancelled = true;
+      task.phase = "cancelled";
+      if (task.progressTimer) clearInterval(task.progressTimer);
+      task.progressTimer = null;
+      S.accountImportBatches.delete(xhsTaskKey(task));
+      if (state?.xhsScanTask === task) {
+        state.xhsScanTask.cancelled = true;
+        state.shellRequestId = null;
+      }
+      if (S.accountImport === state) S.accountImport = null;
+    }
+    batch.rescanInProgress = false;
+    batch.rescanTaskId = null;
   }
   async function finishXhsScanAuthResult(state, task, result) {
     if (task.cancelled) return true;
@@ -1614,7 +1911,7 @@
         accepted: ["CONNECTED", "PARTIAL", "PAUSED", "RISK_CONTROLLED", "NOT_CONNECTED", "REAUTH_REQUIRED"],
         onProgress: (partial) => collectXhsProgress(state, partial),
       });
-      if (task.cancelled || S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       if (await finishXhsScanAuthResult(state, task, result)) return;
       if (result.status === "PARTIAL") toast(result.message || "小红书收藏读取未完成");
       state.folders = [{ id: "__all_notes__", title: "笔记收藏" }, ...(result.albums || []).map((album) => ({
@@ -1630,7 +1927,7 @@
       renderAccountImport();
     } catch (error) {
       if (task.cancelled) return;
-      if (S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       state.step = "error";
       state.message = error.message;
       state.shellRequestId = null;
@@ -1661,14 +1958,14 @@
         accepted: ["CONNECTED", "PARTIAL", "PAUSED", "RISK_CONTROLLED", "NOT_CONNECTED", "REAUTH_REQUIRED"],
         onProgress: (partial) => collectXhsProgress(state, partial),
       });
-      if (task.cancelled || S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       if (await finishXhsScanAuthResult(state, task, result)) return;
       if (result.status === "PARTIAL") toast(result.message || "小红书专辑读取未完成");
       const candidates = mergeXhsCandidates(state.candidates, result.candidates || []);
       await refreshXhsAccessUrls(candidates);
       if (task.cancelled) return;
       const history = await api("/history?platform=xiaohongshu");
-      if (task.cancelled || S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       state.candidates = mapXhsCandidates(candidates, history);
       if (!resume) state.selected.clear();
       state.onlyNew = false;
@@ -1679,13 +1976,13 @@
       renderAccountImport();
     } catch (error) {
       if (task.cancelled) return;
-      if (S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       state.shellRequestId = null;
       if (state.candidates.length) {
         await refreshXhsAccessUrls(state.candidates);
         if (task.cancelled) return;
         const history = await api("/history?platform=xiaohongshu").catch(() => null);
-        if (task.cancelled || S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+        if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
         state.candidates = mapXhsCandidates(state.candidates, history);
         state.step = "candidates";
         finishXhsScanTask(state, { status: error.status || "PARTIAL", message: error.message });
@@ -1719,14 +2016,14 @@
         accepted: ["CONNECTED", "PARTIAL", "PAUSED", "RISK_CONTROLLED", "NOT_CONNECTED", "REAUTH_REQUIRED"],
         onProgress: (partial) => collectXhsProgress(state, partial),
       });
-      if (task.cancelled || S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       if (await finishXhsScanAuthResult(state, task, result)) return;
       if (result.status === "PARTIAL") toast(result.message || "小红书收藏读取未完成");
       const candidates = mergeXhsCandidates(state.candidates, result.candidates || []);
       await refreshXhsAccessUrls(candidates);
       if (task.cancelled) return;
       const history = await api("/history?platform=xiaohongshu");
-      if (task.cancelled || S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       state.candidates = mapXhsCandidates(candidates, history);
       if (!resume) state.selected.clear();
       state.onlyNew = false;
@@ -1737,7 +2034,7 @@
       renderAccountImport();
     } catch (error) {
       if (task.cancelled) return;
-      if (S.accountImport !== state && S.accountImportBatches.get("xiaohongshu") !== task) return;
+      if (S.accountImport !== state && !isXhsTaskRegistered(task)) return;
       state.shellRequestId = null;
       if (state.candidates.length) {
         await refreshXhsAccessUrls(state.candidates);
@@ -1766,11 +2063,11 @@
     return startXhsNotesScan(state, { resume: true });
   }
   function applyXhsTaskState(message) {
-    const batch = S.accountImportBatches.get("xiaohongshu");
+    const batch = findXhsTask(message.taskId);
     if (!batch || batch.taskId !== message.taskId || (batch.runId && message.runId && batch.runId !== message.runId)) return;
     if (batch.cancelled || batch.cancelRequested) return;
     const previousPhase = batch.phase;
-    if (["paused", "needs_verification", "needs_login", "platform_limit", "partial", "completed", "failed"].includes(batch.phase)
+    if (["cooling", "paused", "needs_verification", "needs_login", "platform_limit", "consecutive_failures", "partial", "completed", "failed", "stopped"].includes(batch.phase)
       && ["checking_login", "checking_directory", "waiting_page", "scanning", "importing", "pausing"].includes(message.phase)) return;
     Object.assign(batch, {
       phase: message.phase || batch.phase,
@@ -1799,13 +2096,14 @@
     if (!batch?.taskId || !batch?.runId) return;
     sendXhsShellCommand("sync_import_status", {
       taskId: batch.taskId, runId: batch.runId, phase,
+      isImport: Boolean(batch.items),
       found: batch.found || 0, processed: batch.processed || 0, total: batch.total || 0,
       currentTitle: batch.current || batch.currentTitle || "", reason: batch.reason || batch.pauseReason || "",
       ...fields,
     });
   }
   function toggleXhsTask(taskId = null, action = null) {
-    const batch = S.accountImportBatches.get("xiaohongshu");
+    const batch = findXhsTask(taskId);
     if (!batch || (taskId && batch.taskId !== taskId)) return;
     if (batch.items && batch.source === "xiaohongshu") {
       if (batch.phase === "paused") {
@@ -1817,7 +2115,7 @@
         stateImportResume(batch);
         return;
       }
-      if (["importing", "pausing"].includes(batch.phase)) {
+      if (["importing", "cooling", "pausing"].includes(batch.phase)) {
         batch.pauseRequested = true;
         batch.phase = "pausing";
         syncXhsTaskStatus(batch, "pausing");
@@ -1860,7 +2158,7 @@
     return elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`;
   }
   async function checkXhsTaskSession(taskId = null) {
-    const batch = S.accountImportBatches.get("xiaohongshu");
+    const batch = findXhsTask(taskId);
     if (!batch || (taskId && batch.taskId !== taskId)
       || batch.cancelled || batch.cancelRequested
       || batch.sessionCheckPending
@@ -1870,7 +2168,7 @@
     renderAccountImport();
     try {
       const result = await checkXhsConnection();
-      if (S.accountImportBatches.get("xiaohongshu") !== batch || batch.cancelled || batch.cancelRequested
+      if (!isXhsTaskRegistered(batch) || batch.cancelled || batch.cancelRequested
         || !["needs_verification", "needs_login", "platform_limit", "session_unconfirmed"].includes(batch.phase)) return;
       if (result.status === "CONNECTED") {
         if (batch.linkImport) {
@@ -1927,7 +2225,7 @@
     }
     if (message?.type !== "xhs-shell-action" || !message.requestId) return;
     if (message.action === "cancel_task") {
-      const batch = S.accountImportBatches.get("xiaohongshu");
+      const batch = findXhsTask(message.taskId);
       if (!batch || batch.taskId !== message.taskId
         || (message.runId && batch.runId && batch.runId !== message.runId)) return;
       batch.cancelRequested = true;
@@ -1956,6 +2254,10 @@
         batch.state.xhsScanTask.cancelled = true;
         batch.state.xhsScanTask.phase = "cancelled";
         if (batch.state.xhsScanTask.progressTimer) clearInterval(batch.state.xhsScanTask.progressTimer);
+        if (batch.state.rescanBatch) {
+          batch.state.rescanBatch.rescanInProgress = false;
+          batch.state.rescanBatch.rescanTaskId = null;
+        }
         batch.state.xhsScanTask.progressTimer = null;
       }
       renderAccountImport();
@@ -1981,6 +2283,7 @@
       toggleXhsTask(message.taskId, message.action);
       return;
     }
+    if (message.action === "show_import_intervention") return reopenXhsImportReminder(message.taskId);
     if (message.action !== "import_current_note") return;
     let success = false;
     let reason = "";
@@ -2097,6 +2400,8 @@
   }
   async function startAccountImport(source) {
     const batch = S.accountImportBatches.get(source);
+    const rescanBatch = source === "xiaohongshu" ? S.accountImportRescanBatch || null : null;
+    if (source === "xiaohongshu") S.accountImportRescanBatch = null;
     if (source !== "xiaohongshu" && batch?.phase === "scan_complete") {
       S.accountImport = batch.state;
       S.accountImportBatches.delete(source);
@@ -2125,7 +2430,7 @@
       renderAccountImportProgress();
       return;
     }
-    if (source === "xiaohongshu" && batch?.items) {
+    if (source === "xiaohongshu" && batch?.items && !rescanBatch) {
       S.accountImport = null;
       renderAccountImport();
       $("#account-import-progress-dialog").hidden = false;
@@ -2155,6 +2460,10 @@
       source, title: accountImportTitles[source], step: "loading", folders: [], candidates: [],
       selected: new Set(), onlyNew: false, scanId: null, scanStatus: null,
     };
+    if (rescanBatch) {
+      state.rescanBatch = rescanBatch;
+      rescanBatch.rescanInProgress = true;
+    }
     S.accountImport = state;
     renderAccountImport();
     trackUsage({ account_scan_modal_open_count: 1 });
@@ -2189,11 +2498,11 @@
     const batches = [...S.accountImportBatches.values()];
     const modalState = S.accountImport;
     const modalBatch = modalState?.source === "xiaohongshu"
-      ? S.accountImportBatches.get("xiaohongshu") : null;
+      ? batches.find((batch) => batch.state === modalState) : null;
     const modalTask = modalBatch?.state === modalState ? modalBatch : modalState?.xhsScanTask;
     const elapsedNode = $("#account-import-count [data-xhs-elapsed]");
     if (elapsedNode && modalTask?.startedAt) elapsedNode.textContent = elapsedLabel(modalTask.startedAt);
-    const isRunning = (batch) => ["checking_login", "checking_directory", "waiting_page", "scanning", "importing", "pausing"].includes(batch.phase)
+    const isRunning = (batch) => ["checking_login", "checking_directory", "waiting_page", "scanning", "importing", "cooling", "pausing"].includes(batch.phase)
       || Boolean(batch.state?.submitting);
     const running = batches.some(isRunning);
     const activeBatch = batches.find(isRunning);
@@ -2202,7 +2511,7 @@
     const hasXhsTask = batches.some((batch) => batch.state?.source === "xiaohongshu"
       && !["completed", "failed", "cancelled"].includes(batch.phase));
     const hasBilibiliScan = batches.some((batch) => batch.source !== "xiaohongshu" && batch.phase === "scanning");
-    const hasBatchStatus = batches.some((batch) => ["needs_verification", "needs_login", "session_unconfirmed", "cancelled", "platform_limit", "partial", "failed", "stopped", "scan_expired", "completed", "paused", "pausing", "scan_complete"].includes(batch.phase));
+    const hasBatchStatus = batches.some((batch) => ["needs_verification", "needs_login", "session_unconfirmed", "cancelled", "platform_limit", "consecutive_failures", "partial", "failed", "stopped", "scan_expired", "completed", "paused", "pausing", "scan_complete"].includes(batch.phase));
     const button = $("#account-import-progress");
     const details = $("#account-import-progress-dialog");
     const sphere = button.lastElementChild;
@@ -2224,19 +2533,21 @@
     }
     const activeXhsTask = activeBatch?.state?.source === "xiaohongshu" ? activeBatch : null;
     const scanning = ["checking_login", "scanning", "waiting_page", "checking_directory"].includes(activeBatch?.phase);
-    const statusBatch = batches.find((batch) => ["needs_verification", "needs_login", "session_unconfirmed", "cancelled", "platform_limit", "partial", "failed", "stopped", "scan_expired", "completed", "paused", "pausing", "scan_complete"].includes(batch.phase));
+    const statusBatch = batches.find((batch) => ["needs_verification", "needs_login", "session_unconfirmed", "cancelled", "platform_limit", "consecutive_failures", "partial", "failed", "stopped", "scan_expired", "completed", "paused", "pausing", "scan_complete"].includes(batch.phase));
     const label = activeXhsTask?.phase === "checking_login" ? `正在检查小红书登录 · ${elapsedLabel(activeXhsTask.startedAt)}`
       : activeXhsTask?.phase === "waiting_page" ? `正在等待小红书加载下一页 · 已找到 ${activeXhsTask.found || 0} 条 · ${elapsedLabel(activeXhsTask.startedAt)}`
       : activeXhsTask?.phase === "scanning" || activeXhsTask?.phase === "checking_directory"
         ? `扫描中 · 已找到 ${activeXhsTask.found || 0} 条 · ${elapsedLabel(activeXhsTask.startedAt)}`
         : scanning && activeBatch?.source !== "xiaohongshu" ? `扫描中 · 已找到 ${activeBatch?.found || 0}${activeBatch?.total ? ` / ${activeBatch.total}` : ""}`
+        : activeBatch?.phase === "cooling" && activeBatch.cooldownLabel ? `冷却中 · 剩余 ${activeBatch.cooldownRemaining || 0} 秒`
         : running ? (activeBatch?.phase === "pausing" ? "正在暂停"
           : `导入中 ${activeBatch?.processed || 0} / ${activeBatch?.total || 0}${activeBatch?.current ? ` · ${activeBatch.current}` : ""} · ${elapsedLabel(activeBatch?.startedAt)}`)
           : statusBatch?.phase === "needs_verification" ? "需要验证"
       : statusBatch?.phase === "needs_login" ? "请登录后继续"
             : statusBatch?.phase === "session_unconfirmed" ? "暂无法确认登录状态"
               : statusBatch?.phase === "cancelled" ? "已取消"
-                : statusBatch?.phase === "platform_limit" ? "平台暂时限制读取"
+                  : statusBatch?.phase === "platform_limit" ? "平台暂时限制读取"
+                    : statusBatch?.phase === "consecutive_failures" ? "连续读取失败，已暂停"
                   : statusBatch?.phase === "scan_expired" ? "扫描已过期"
                     : statusBatch?.phase === "stopped" ? "已停止"
                   : statusBatch?.phase === "completed" ? "已完成"
@@ -2247,7 +2558,7 @@
     button.classList.toggle("is-running", running);
     button.classList.toggle("is-indeterminate", scanning);
     button.classList.toggle("is-scanning", scanning);
-    button.classList.toggle("is-paused", !running && ["paused", "pausing", "needs_login", "needs_verification", "platform_limit"].includes(statusBatch?.phase));
+    button.classList.toggle("is-paused", !running && ["paused", "pausing", "needs_login", "needs_verification", "platform_limit", "consecutive_failures"].includes(statusBatch?.phase));
     const failed = !running && (["failed", "stopped", "scan_expired"].includes(statusBatch?.phase)
       || statusBatch?.phase === "partial" && Boolean(statusBatch.items));
     const completed = !running && statusBatch?.phase === "completed";
@@ -2287,14 +2598,16 @@
             : batch.phase === "needs_verification" ? "需要验证"
                 : batch.phase === "session_unconfirmed" ? "暂无法确认登录状态"
                   : batch.phase === "cancelled" ? "已取消"
-                    : batch.phase === "platform_limit" ? "平台暂时限制读取"
+            : batch.phase === "platform_limit" ? "平台暂时限制读取"
+              : batch.phase === "consecutive_failures" ? "连续读取失败，已暂停"
+                : batch.phase === "cooling" && batch.cooldownLabel ? `冷却中 · 剩余 ${batch.cooldownRemaining || 0} 秒`
                       : batch.phase === "partial" ? "部分完成"
                         : batch.phase === "scan_expired" ? "扫描已过期"
                           : batch.phase === "stopped" ? "已停止"
                             : batch.phase === "failed" ? "导入失败" : "";
-        const canCheck = batch.source === "xiaohongshu" && (["needs_verification", "needs_login", "session_unconfirmed"].includes(batch.phase)
-          || batch.phase === "platform_limit" && batch.items);
-        const canToggle = batch.source === "xiaohongshu" && ["checking_login", "scanning", "waiting_page", "checking_directory", "importing", "pausing", "paused", "partial", "platform_limit"].includes(batch.phase)
+        const canCheck = batch.source === "xiaohongshu" && !batch.items
+          && ["needs_verification", "needs_login", "session_unconfirmed"].includes(batch.phase);
+        const canToggle = batch.source === "xiaohongshu" && ["checking_login", "scanning", "waiting_page", "checking_directory", "importing", "cooling", "pausing", "paused", "partial", "platform_limit"].includes(batch.phase)
           && !(batch.items && ["partial", "completed", "needs_login", "needs_verification", "platform_limit"].includes(batch.phase));
         const itemRows = (batch.items || []).map((item) => `
           <div class="account-import-progress__item" data-status="${esc(item.status)}">
@@ -2309,18 +2622,19 @@
           || Boolean(batch.items && batch.phase === "partial");
         const actions = [
           batch.source === "xiaohongshu" && window.chrome?.webview ? `<button class="btn btn--outline" type="button" data-act="account-import-xhs-open-browser">打开小红书</button>` : "",
-          canCheck ? `<button class="btn btn--outline" type="button" data-act="account-import-task-check" data-source="${esc(batch.state.source)}" data-task-id="${esc(batch.taskId || "")}" ${batch.sessionCheckPending ? "disabled" : ""}>检查登录</button>` : "",
+          batch.source === "xiaohongshu" && batch.items && ["needs_verification", "needs_login", "platform_limit", "consecutive_failures"].includes(batch.phase) ? `<button class="btn btn--primary" type="button" data-act="account-import-intervention-show" data-task-id="${esc(batch.taskId || "")}">处理提醒</button>` : "",
+          canCheck ? `<button class="btn btn--outline" type="button" data-act="account-import-task-check" data-source="${esc(batch.state.source)}" data-task-id="${esc(batch.taskId || "")}" ${batch.sessionCheckPending ? "disabled" : ""}>${batch.sessionCheckPending ? "检查中…" : "检查登录"}</button>` : "",
           canToggle ? `<button class="btn btn--outline" type="button" data-act="account-import-task-toggle" data-source="${esc(batch.state.source)}" data-task-id="${esc(batch.taskId || "")}">${batch.phase === "paused" ? "继续" : batch.phase === "pausing" ? "正在暂停" : ["partial", "platform_limit"].includes(batch.phase) ? "重新扫描" : "暂停"}</button>` : "",
-          batch.phase === "importing" && batch.items ? `<button class="btn btn--quiet" type="button" data-act="${batch.source === "xiaohongshu" ? "account-import-xhs-stop" : "account-import-bili-stop"}" data-source="${esc(batch.source)}" ${batch.stopRequested ? "disabled" : ""}>${batch.stopRequested ? "正在停止" : "停止导入"}</button>` : "",
-          batch.source === "xiaohongshu" && batch.phase === "pausing" && batch.items ? `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-stop" data-source="xiaohongshu" ${batch.stopRequested ? "disabled" : ""}>${batch.stopRequested ? "正在停止" : "停止导入"}</button>` : "",
+          ["importing", "cooling"].includes(batch.phase) && batch.items ? `<button class="btn btn--quiet" type="button" data-act="${batch.source === "xiaohongshu" ? "account-import-xhs-stop" : "account-import-bili-stop"}" data-source="${esc(batch.source)}" data-task-id="${esc(batch.taskId || "")}" ${batch.stopRequested ? "disabled" : ""}>${batch.stopRequested ? "正在停止" : "停止导入"}</button>` : "",
+          batch.source === "xiaohongshu" && batch.phase === "pausing" && batch.items ? `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-stop" data-source="xiaohongshu" data-task-id="${esc(batch.taskId || "")}" ${batch.stopRequested ? "disabled" : ""}>${batch.stopRequested ? "正在停止" : "停止导入"}</button>` : "",
           batch.source !== "xiaohongshu" && ["paused", "needs_login", "needs_verification", "platform_limit"].includes(batch.phase) ? `<button class="btn btn--primary" type="button" data-act="account-import-bili-continue" data-source="${esc(batch.source)}">继续</button>` : "",
           batch.source !== "xiaohongshu" && ["paused", "needs_login", "needs_verification", "platform_limit"].includes(batch.phase) ? `<button class="btn btn--quiet" type="button" data-act="account-import-bili-end" data-source="${esc(batch.source)}">结束</button>` : "",
-          batch.source === "xiaohongshu" && ["paused", "needs_verification", "needs_login", "platform_limit"].includes(batch.phase) && batch.items ? `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-end" data-source="xiaohongshu">结束</button>` : "",
-          batch.items && batch.failures.length && ["failed", "partial"].includes(batch.phase) ? `<button class="btn btn--primary" type="button" data-act="${batch.source === "xiaohongshu" ? "account-import-xhs-retry" : "account-import-bili-retry"}" data-source="${esc(batch.source)}">重试失败项</button>` : "",
-          batch.phase === "scan_expired" ? `<button class="btn btn--primary" type="button" data-act="account-import-rescan" data-source="${esc(batch.source)}">重新扫描</button>` : "",
+          batch.source === "xiaohongshu" && ["paused", "needs_verification", "needs_login", "platform_limit", "consecutive_failures"].includes(batch.phase) && batch.items ? `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-end" data-source="xiaohongshu" data-task-id="${esc(batch.taskId || "")}">结束</button>` : "",
+          batch.items && batch.failures.length && ["failed", "partial"].includes(batch.phase) ? `<button class="btn btn--primary" type="button" data-act="${batch.source === "xiaohongshu" ? "account-import-xhs-retry" : "account-import-bili-retry"}" data-source="${esc(batch.source)}" data-task-id="${esc(batch.taskId || "")}">重试失败项</button>` : "",
+          batch.phase === "scan_expired" || batch.source === "xiaohongshu" && batch.phase === "consecutive_failures" ? `<button class="btn btn--primary" type="button" data-act="account-import-rescan" data-source="${esc(batch.source)}" data-task-id="${esc(batch.taskId || "")}" ${batch.rescanInProgress ? "disabled" : ""}>重新扫描</button>` : "",
           batch.created + batch.reused ? `<button class="btn btn--outline" type="button" data-act="account-import-view-tasks">查看任务</button>` : "",
-          terminal ? `<button class="btn btn--quiet" type="button" data-act="account-import-batch-confirm" data-source="${esc(batch.source)}">确定</button>` : "",
-          !batch.linkImport && !batch.state.submitting && S.accountImport !== batch.state ? `<button class="btn btn--outline" type="button" data-act="account-import-reopen" data-source="${esc(batch.state.source)}">返回导入列表</button>` : "",
+          terminal ? `<button class="btn btn--quiet" type="button" data-act="account-import-batch-confirm" data-source="${esc(batch.source)}" data-task-id="${esc(batch.taskId || "")}">确定</button>` : "",
+          !batch.linkImport && !batch.state.submitting && S.accountImport !== batch.state ? `<button class="btn btn--outline" type="button" data-act="account-import-reopen" data-source="${esc(batch.state.source)}" data-task-id="${esc(batch.taskId || "")}">返回导入列表</button>` : "",
         ].filter(Boolean).join("");
         return `<section class="account-import-progress__batch">
           <strong>${esc(batch.state.title)} · ${batchLabel}</strong>
@@ -2397,6 +2711,7 @@
   async function submitAccountImport() {
     const state = S.accountImport;
     if (!state || state.submitting || S.accountImportBatches.get(state.source)?.state.submitting) return;
+    if (state.rescanBatch) return toast("重扫结果已更新原批次，请从进度继续");
     const currentBatch = S.accountImportBatches.get(state.source);
     const canResume = state.source !== "xiaohongshu" && currentBatch?.state === state
       && (["paused", "needs_login", "needs_verification", "platform_limit"].includes(currentBatch.phase)
@@ -2579,29 +2894,22 @@
         } catch (error) {
           batch.reason ||= error.message || "进度界面更新失败";
         }
-        if (batch.phase === "completed" && !batch.completedTimer) {
-          batch.completedTimer = setTimeout(() => {
-            const details = $("#account-import-progress-dialog");
-            if (S.accountImportBatches.get(batch.source) !== batch || !details?.hidden) return;
-            $("#account-import-progress")?.classList.add("is-fading");
-            setTimeout(() => {
-              if (S.accountImportBatches.get(batch.source) !== batch) return;
-              S.accountImportBatches.delete(batch.source);
-              toast(`新建 ${batch.created} · 复用 ${batch.reused}`);
-              renderAccountImportProgress();
-            }, 350);
-          }, 3000);
-        }
         if (batch.phase === "completed" && batch.created + batch.reused === batch.total) {
-          if (!batch.completedTimer) toast(`新建 ${batch.created} · 复用 ${batch.reused}`);
+          toast(`新建 ${batch.created} · 复用 ${batch.reused}`);
         }
       }
     };
     if (canResume) return runBilibiliBatch(currentBatch);
     const picked = visibleAccountImportCandidates(state).filter((item) =>
-      item.selectable !== false && state.selected.has(accountImportCandidateKey(state, item)));
+      item.selectable !== false && state.selected.has(accountImportCandidateKey(state, item))).reverse();
     if (!picked.length) return;
     const isXhs = state.source === "xiaohongshu";
+    if (isXhs && picked.length >= 61 && state.waveConfirmedCount !== picked.length) {
+      xhsImportReminder = { kind: "wave_confirm", state, count: picked.length };
+      renderXhsImportReminder();
+      return;
+    }
+    if (isXhs) state.waveConfirmedCount = 0;
     const operationId = isXhs ? xhsOperationId() : null;
     const started = performance.now();
     const batchItems = snapshotAccountImportItems(state, picked);
@@ -2611,7 +2919,7 @@
         total: picked.length, processed: 0, created: 0, reused: 0, failures: [],
         phase: "importing", taskId: xhsOperationId(), runId: xhsOperationId(),
         operationId, scanTask: state.xhsScanTask || null, startedAt: Date.now(),
-        pauseRequested: false,
+        pauseRequested: false, rateTier: accountImportTier(picked.length).name,
       };
       state.xhsImportBatch = batch;
       S.accountImportBatches.set(state.source, batch);
@@ -2629,20 +2937,24 @@
     const prevBatch = S.accountImportBatches.get(batchKey);
     if (prevBatch?.completedTimer) clearTimeout(prevBatch.completedTimer);
     const batch = {
-      source: batchKey, state, items: batchItems,
+      source: batchKey, state, items: batchItems, scanId: state.scanId,
       total: picked.length, processed: 0, created: 0, reused: 0, failures: [],
       phase: "importing", startedAt: Date.now(),
     };
     S.accountImportBatches.set(batchKey, batch);
     state.submitting = true;
-    renderAccountImport();
-    renderAccountImportProgress();
+    let requestStarted = false;
+    let responseReceived = false;
     try {
+      renderAccountImport();
+      renderAccountImportProgress();
       const candidateIds = picked.map((item) => item.candidate_id || accountImportCandidateKey(state, item));
+      requestStarted = true;
       const response = await post("/imports/bilibili/scans/confirm", {
         scan_id: state.scanId,
         candidate_ids: candidateIds,
       });
+      responseReceived = true;
       const accepted = Array.isArray(response?.accepted) ? response.accepted : [];
       const skippedSet = new Set(Array.isArray(response?.skipped) ? response.skipped : []);
       const failedByUrl = new Map(
@@ -2650,34 +2962,59 @@
           .filter((entry) => entry?.url)
           .map((entry) => [entry.url, entry.reason || "导入失败"]),
       );
+      const acceptedByUrl = new Map();
+      accepted.forEach((entry) => {
+        const url = entry?.job?.source_url || entry?.content?.source_url || "";
+        if (!url) return;
+        if (!acceptedByUrl.has(url)) acceptedByUrl.set(url, []);
+        acceptedByUrl.get(url).push(entry);
+      });
+      let unknownCount = 0;
       for (const batchItem of batchItems) {
         const item = batchItem.sourceItem;
         const key = batchItem.key;
-        if (failedByUrl.has(item.url)) {
-          const reason = failedByUrl.get(item.url);
+        const url = batchItem.url;
+        const acceptedForUrl = acceptedByUrl.get(url) || [];
+        if (!acceptedForUrl.length && batchItems.length === 1 && accepted.length === 1) {
+          acceptedForUrl.push(accepted[0]);
+        }
+        const isSkipped = skippedSet.has(url);
+        const isFailed = failedByUrl.has(url);
+        const outcomeCount = acceptedForUrl.length + Number(isSkipped) + Number(isFailed);
+        if (outcomeCount === 1 && isFailed) {
+          const reason = failedByUrl.get(url);
           item.duplicate_status = "failed";
           item.importError = { stage: "导入失败", message: reason };
           batchItem.status = "failed";
           batchItem.reason = reason;
-          batch.failures.push({ candidateId: batchItem.candidateId, key, url: item.url, title: batchItem.title, message: reason });
-        } else if (skippedSet.has(item.url)) {
+          batch.failures.push({ candidateId: batchItem.candidateId, key, url, title: batchItem.title, message: reason });
+        } else if (outcomeCount === 1 && isSkipped) {
           item.selectable = false;
           item.duplicate_status = "existing";
           item.importError = null;
           batchItem.status = "existing";
           batch.reused += 1;
           state.selected.delete(key);
-        } else {
+        } else if (outcomeCount === 1 && acceptedForUrl.length === 1) {
           item.selectable = false;
           item.duplicate_status = "processing";
           item.importError = null;
           batchItem.status = "queued";
           batch.created += 1;
           state.selected.delete(key);
+        } else {
+          const message = "无法核对当前条目的入队结果";
+          item.duplicate_status = "unknown";
+          item.importError = { stage: "结果待核对", message };
+          batchItem.status = "unknown";
+          batchItem.reason = message;
+          const acceptedEntry = acceptedForUrl[0] || (accepted.length === 1 ? accepted[0] : null);
+          if (acceptedEntry?.job?.id) batchItem.uncertainJobId = String(acceptedEntry.job.id);
+          unknownCount += 1;
         }
         batch.processed += 1;
       }
-      batch.phase = batch.failures.length
+      batch.phase = unknownCount ? "failed" : batch.failures.length
         ? (batch.created + batch.reused > 0 ? "partial" : "failed")
         : "completed";
       trackUsage({ intake_account_scan_submit: 1 });
@@ -2685,27 +3022,54 @@
       const parts = [`已入队 ${accepted.length} 条`];
       if (skippedSet.size) parts.push(`复用 ${skippedSet.size} 条`);
       if (failedByUrl.size) parts.push(`失败 ${failedByUrl.size} 条`);
+      if (unknownCount) parts.push(`待核对 ${unknownCount} 条`);
       toast(parts.join(" · "));
     } catch (error) {
-      batch.phase = "failed";
       batch.reason = error.message || "导入失败";
+      if (!responseReceived && requestStarted && error.detail === "scan_not_found") {
+        batch.phase = "scan_expired";
+        batch.reason = "扫描已过期，请重新扫描";
+        for (const item of batch.items) {
+          item.status = "not_submitted";
+          item.reason = batch.reason;
+          item.sourceItem.duplicate_status = item.originalDuplicateStatus;
+        }
+      } else if (!responseReceived && requestStarted && error.status === 429) {
+        batch.phase = "platform_limit";
+        batch.reason = "平台暂时限制，请稍后继续";
+        for (const item of batch.items) {
+          item.status = "not_submitted";
+          item.reason = batch.reason;
+          item.sourceItem.duplicate_status = item.originalDuplicateStatus;
+        }
+      } else if (!responseReceived && requestStarted && error.status === 422) {
+        batch.phase = "failed";
+        for (const item of batch.items) {
+          item.status = "failed";
+          item.reason = batch.reason;
+          item.sourceItem.duplicate_status = "failed";
+          item.sourceItem.importError = { stage: "导入失败", message: batch.reason };
+          batch.failures.push({ candidateId: item.candidateId, key: item.key, url: item.url, title: item.title, message: batch.reason });
+        }
+        batch.processed = batch.total;
+      } else if (!responseReceived && requestStarted) {
+        batch.phase = "failed";
+        batch.reason = "无法确认导入结果，请在进度详情中核对";
+        for (const item of batch.items) {
+          item.status = "unknown";
+          item.reason = batch.reason;
+          item.sourceItem.duplicate_status = "unknown";
+          item.sourceItem.importError = { stage: "结果待核对", message: batch.reason };
+        }
+        batch.processed = batch.total;
+      } else if (!responseReceived) {
+        batch.phase = "failed";
+      }
       toast(batch.reason);
     } finally {
       state.submitting = false;
-      renderAccountImport();
-      renderAccountImportProgress();
-      if (batch.phase === "completed" && !batch.completedTimer) {
-        batch.completedTimer = setTimeout(() => {
-          const details = $("#account-import-progress-dialog");
-          if (S.accountImportBatches.get(batchKey) !== batch || !details?.hidden) return;
-          $("#account-import-progress")?.classList.add("is-fading");
-          setTimeout(() => {
-            if (S.accountImportBatches.get(batchKey) !== batch) return;
-            S.accountImportBatches.delete(batchKey);
-            renderAccountImportProgress();
-          }, 350);
-        }, 3000);
-      }
+      try { renderAccountImport(); } catch (_) { }
+      try { renderAccountImportProgress(); } catch (_) { }
     }
   }
 
@@ -2721,10 +3085,9 @@
     item.reconciling = true;
     renderAccountImportProgress();
     try {
-      const jobs = await api("/jobs?limit=5000");
-      const matchingJobs = jobs.filter((job) => job.source_url === item.url && String(job.id) === item.uncertainJobId);
+      const job = await api(`/jobs/${encodeURIComponent(item.uncertainJobId)}`);
       if (S.accountImportBatches.get(source) !== batch) return;
-      if (matchingJobs.length === 1) {
+      if (job.source_url === item.url && String(job.id) === item.uncertainJobId) {
         item.status = "queued";
         item.reason = "";
         item.sourceItem.duplicate_status = item.status;
@@ -2756,13 +3119,15 @@
       batch.retryRequested = false;
       batch.retryRun = true;
       batch.nextIndex = 0;
+      batch.rateTier = accountImportTier(batch.retryItems.length).name;
     }
     batch.processing = true;
     const state = batch.state;
+    const activeItems = batch.retryItems || batch.items;
+    batch.rateTier ||= accountImportTier(activeItems.length).name;
     let shellFailed = 0;
     let importFailed = 0;
     try {
-      const activeItems = batch.retryItems || batch.items;
       while (batch.nextIndex < activeItems.length) {
         if (batch.stopRequested) {
           batch.phase = "stopped";
@@ -2778,6 +3143,40 @@
           batch.phase = "paused";
           batch.reason = "已在当前笔完成后暂停";
           break;
+        }
+        if (batch.nextIndex > 0 || batch.recoveryPending) {
+          const tier = accountImportTier(activeItems.length, batch.rateTier);
+          let cooldown;
+          let label = "";
+          if (batch.recoveryPending) {
+            cooldown = randomDelay(batch, 3000, 5000);
+            label = "验证后缓冲";
+          } else if (tier.name === "T2" && batch.nextIndex % 15 === 0) {
+            cooldown = randomDelay(batch, 8000, 12000);
+            label = "短休";
+          } else if (tier.waveSize && batch.nextIndex % tier.waveSize === 0) {
+            cooldown = randomDelay(batch, tier.cooldown[0], tier.cooldown[1]);
+            label = `${Math.floor(batch.nextIndex / tier.waveSize)} 波`;
+          } else {
+            cooldown = randomDelay(batch, tier.interval[0], tier.interval[1]);
+          }
+          if (label && label !== "验证后缓冲") {
+            toast(`已完成第 ${Math.ceil(batch.nextIndex / (tier.waveSize || 15))} 波（${batch.nextIndex}/${activeItems.length}），冷却 ${Math.ceil(cooldown / 1000)} 秒后继续`, { duration: 3000 });
+          }
+          if (!await waitAccountImportDelay(batch, cooldown, label)) {
+            batch.phase = batch.stopRequested ? "stopped" : "paused";
+            batch.reason = batch.stopRequested ? "已按要求停止" : "已暂停";
+            break;
+          }
+          if (label === "短休"
+            && !await waitAccountImportDelay(batch, randomDelay(batch, tier.interval[0], tier.interval[1]))) {
+            batch.phase = batch.stopRequested ? "stopped" : "paused";
+            batch.reason = batch.stopRequested ? "已按要求停止" : "已暂停";
+            break;
+          }
+          if (label === "验证后缓冲") batch.recoveryPending = false;
+          batch.phase = "importing";
+          batch.cooldownUntil = 0;
         }
         const item = activeItems[batch.nextIndex];
         const sourceItem = item.sourceItem || item;
@@ -2817,6 +3216,7 @@
             item.status = "queued";
             sourceItem.duplicate_status = "queued";
           }
+          batch.consecutiveReadFailures = 0;
           item.reason = "";
           item.importError = null;
           sourceItem.importError = null;
@@ -2830,36 +3230,69 @@
             break;
           }
           const errorDetail = String(error.detail || "").toLowerCase();
-          const needsVerification = ["VERIFY_REQUIRED", "RISK_CONTROLLED"].includes(error.status)
+          const phoneQrPrompt = error.status === "PHONE_QR_PROMPT" || error.observation === "phone_qr_prompt";
+          const needsVerification = phoneQrPrompt || ["VERIFY_REQUIRED", "RISK_CONTROLLED"].includes(error.status)
             || /verify_required|risk_controlled|verification_required|captcha/.test(errorDetail);
           const needsLogin = error.status === 401 || error.status === "LOGIN_REQUIRED" || /not_connected|login_required|session_expired/.test(errorDetail);
-          const platformLimit = error.status === 429 || error.status === "PLATFORM_LIMIT" || /rate.?limit|too_many_requests/.test(errorDetail);
+          const platformLimit = [412, 429, "PLATFORM_LIMIT"].includes(error.status) || /rate.?limit|too_many_requests/.test(errorDetail);
           const needsIntervention = needsVerification || needsLogin || platformLimit;
           if (batch.linkImport && needsIntervention) item.currentPage = false;
           const uncertain = Boolean(batch.backendSubmitUncertain);
           item.status = needsIntervention ? "pending" : uncertain ? "unknown" : "failed";
           item.reason = error.message || (uncertain ? "无法确认导入结果" : "导入失败");
-          item.importError = { stage: needsVerification ? "需要验证" : needsLogin ? "需要登录" : platformLimit ? "平台限制" : uncertain ? "结果待核对" : "导入失败", message: item.reason };
+          item.importError = { stage: needsVerification ? "需要验证" : needsLogin ? "需要登录" : platformLimit ? "平台限制" : uncertain ? "结果待核对" : item.importError?.stage || "导入失败", message: item.reason };
           sourceItem.importError = item.importError;
+          const failure = { candidateId: item.candidateId, url: item.url, title, message: item.reason };
+          if (batch.stopRequested) {
+            if (uncertain) {
+              item.status = "unknown";
+              item.reason = "无法确认导入结果";
+              item.importError = { stage: "结果待核对", message: item.reason };
+              sourceItem.importError = item.importError;
+              sourceItem.duplicate_status = "unknown";
+            } else if (needsIntervention) {
+              item.status = "not_submitted";
+              sourceItem.duplicate_status = item.originalDuplicateStatus;
+              batch.consecutiveReadFailures = 0;
+            } else {
+              item.status = "failed";
+              sourceItem.duplicate_status = "failed";
+              batch.failures.push(failure);
+              if (item.importError.stage === "笔记读取失败") shellFailed += 1;
+              else importFailed += 1;
+              if (item.importError.stage === "笔记读取失败") batch.consecutiveReadFailures = (batch.consecutiveReadFailures || 0) + 1;
+            }
+            batch.nextIndex += 1;
+            if (!batch.retryRun) batch.processed += 1;
+            batch.pauseRequested = false;
+            batch.phase = "stopped";
+            batch.reason = "已按要求停止";
+            break;
+          }
           if (needsVerification) {
             sourceItem.duplicate_status = item.originalDuplicateStatus;
+            batch.consecutiveReadFailures = 0;
             batch.pauseRequested = true;
             batch.phase = "needs_verification";
             batch.reason = item.reason || "请先完成小红书验证";
             batch.pendingVerification = true;
+            batch.interventionObservation = phoneQrPrompt ? "phone_qr_prompt" : "verification_required";
             trackUsage({ account_scan_risk_paused_count: 1 });
             syncXhsTaskStatus(batch, "needs_verification", { reason: batch.reason });
+            showXhsImportReminder(batch, "needs_verification");
             break;
           }
           if (needsLogin || platformLimit) {
             sourceItem.duplicate_status = item.originalDuplicateStatus;
+            batch.consecutiveReadFailures = 0;
             batch.pauseRequested = true;
             batch.phase = needsLogin ? "needs_login" : "platform_limit";
             batch.reason = item.reason || (needsLogin ? "请登录小红书后继续" : "平台暂时限制读取");
             syncXhsTaskStatus(batch, batch.phase, { reason: batch.reason });
+            batch.interventionObservation = needsLogin ? "login_required" : "platform_limit";
+            showXhsImportReminder(batch, batch.phase);
             break;
           }
-          const failure = { candidateId: item.candidateId, url: item.url, title, message: item.reason };
           if (!uncertain) batch.failures.push(failure);
           if (uncertain) {
             sourceItem.duplicate_status = "unknown";
@@ -2879,8 +3312,18 @@
           sourceItem.duplicate_status = "failed";
           if (item.importError.stage === "笔记读取失败") shellFailed += 1;
           else importFailed += 1;
+          if (item.importError.stage === "笔记读取失败") batch.consecutiveReadFailures = (batch.consecutiveReadFailures || 0) + 1;
+          else batch.consecutiveReadFailures = 0;
           batch.nextIndex += 1;
           if (!batch.retryRun) batch.processed += 1;
+          if (batch.consecutiveReadFailures >= 3) {
+            batch.phase = "consecutive_failures";
+            batch.reason = "已连续 3 条未读到正文";
+            batch.pauseRequested = true;
+            batch.interventionObservation = "consecutive_failures";
+            showXhsImportReminder(batch, "consecutive_failures");
+            break;
+          }
         }
         batch.current = "";
         if (!item.importError && S.route === "tasks") await syncJobsAfterMutation({ quiet: true });
@@ -2912,7 +3355,7 @@
         batch.cancelled = true;
         batch.phase = "cancelled";
         batch.reason ||= "已关闭小红书窗口，当前任务已取消";
-      } else if (!["paused", "needs_verification", "needs_login", "platform_limit", "stopped"].includes(batch.phase)) {
+      } else if (!["paused", "needs_verification", "needs_login", "platform_limit", "consecutive_failures", "stopped"].includes(batch.phase)) {
         const hasUnknown = batch.items.some((item) => item.status === "unknown");
         if (batch.failures.length) {
           batch.phase = "partial";
@@ -2938,7 +3381,7 @@
       batch.processing = false;
       batch.current = "";
       state.submitting = false;
-      const pausedPhases = ["paused", "needs_verification", "needs_login", "platform_limit"];
+      const pausedPhases = ["paused", "needs_verification", "needs_login", "platform_limit", "consecutive_failures"];
       if (!pausedPhases.includes(batch.phase)) {
         batch.retryRun = false;
         batch.retryItems = null;
@@ -2952,7 +3395,7 @@
       if (!batch.cancelRequested) syncXhsTaskStatus(batch, batch.phase, { reason: batch.reason || "" });
 
       const scanTask = batch.scanTask;
-      const keepImportBatch = ["paused", "needs_verification", "needs_login"].includes(batch.phase);
+      const keepImportBatch = ["paused", "needs_verification", "needs_login", "platform_limit", "consecutive_failures"].includes(batch.phase);
       if (!batch.items && !batch.cancelRequested && !keepImportBatch && scanTask && !scanTask.cancelled
         && ["paused", "partial", "needs_verification", "needs_login", "session_unconfirmed"].includes(scanTask.phase)) {
         scanTask.state.xhsScanTask = scanTask;
@@ -2966,18 +3409,6 @@
         } else renderAccountImport();
       }
       renderAccountImportProgress();
-      if (batch.phase === "completed" && !batch.completedTimer) {
-        batch.completedTimer = setTimeout(() => {
-          const details = $("#account-import-progress-dialog");
-          if (S.accountImportBatches.get("xiaohongshu") !== batch || !details?.hidden) return;
-          $("#account-import-progress").classList.toggle("is-fading", true);
-          setTimeout(() => {
-            if (S.accountImportBatches.get("xiaohongshu") !== batch) return;
-            S.accountImportBatches.delete("xiaohongshu");
-            renderAccountImportProgress();
-          }, 350);
-        }, 3000);
-      }
       const outcome = batch.phase === "cancelled" ? " · 已取消"
         : batch.phase === "paused" ? " · 已暂停"
         : batch.phase === "needs_verification" ? " · 需要验证"
@@ -2989,6 +3420,169 @@
         batch.backendSubmitUncertain = false;
         await syncJobsAfterMutation({ quiet: true });
       }
+    }
+  }
+
+  function accountImportTier(count, forcedName = null) {
+    if (forcedName === "T3保守") return { name: "T3保守", interval: [5000, 8000], waveSize: 10, cooldown: [30000, 45000] };
+    const name = forcedName || (count >= 61 ? "T3" : count >= 26 ? "T2" : "T1");
+    if (name === "T3") return { name, interval: [3000, 5000], waveSize: 20, cooldown: [15000, 25000] };
+    if (name === "T2") return { name, interval: [2000, 3500], waveSize: 15, cooldown: [8000, 12000] };
+    return { name: "T1", interval: [400, 800], waveSize: 0, cooldown: [0, 0] };
+  }
+  function randomDelay(batch, min, max) {
+    const random = typeof batch.random === "function" ? batch.random() : Math.random();
+    return Math.round(min + random * (max - min));
+  }
+  async function waitAccountImportDelay(batch, duration, label = "") {
+    const end = Date.now() + duration;
+    batch.cooldownUntil = end;
+    batch.cooldownLabel = label;
+    batch.phase = "cooling";
+    while (Date.now() < end) {
+      if (batch.pauseRequested || batch.stopRequested || batch.cancelRequested) return false;
+      batch.cooldownRemaining = Math.ceil((end - Date.now()) / 1000);
+      renderAccountImportProgress();
+      const step = Math.min(250, end - Date.now());
+      if (typeof batch.waitForDelay === "function") await batch.waitForDelay(step);
+      else if (typeof window !== "undefined") await new Promise((resolve) => setTimeout(resolve, step));
+      else return true;
+    }
+    batch.cooldownRemaining = 0;
+    return !batch.pauseRequested && !batch.stopRequested && !batch.cancelRequested;
+  }
+  function lowerAccountImportTier(name) {
+    return name === "T1" ? "T2" : name === "T2" ? "T3" : "T3保守";
+  }
+  function closeXhsImportReminder() {
+    xhsImportReminder = null;
+    const dialog = $("#xhs-import-reminder");
+    if (dialog) dialog.hidden = true;
+    renderAccountImportProgress();
+  }
+  function renderXhsImportReminder() {
+    const dialog = $("#xhs-import-reminder");
+    if (!dialog) return;
+    if (!xhsImportReminder) { dialog.hidden = true; return; }
+    dialog.hidden = false;
+    const reminder = xhsImportReminder;
+    const batch = reminder.batch;
+    let title = "", body = "", actions = [];
+    if (reminder.kind === "wave_confirm") {
+      const minutes = Math.max(1, Math.ceil(reminder.count * 4 / 60));
+      title = "大批量导入提醒";
+      body = `本次共选 ${reminder.count} 条，将按每 20 条一波自动冷却（预计约 ${minutes} 分钟），并消耗较多总结额度，期间可能触发小红书验证。`;
+      actions = [
+        `<button class="btn btn--primary" type="button" data-act="account-import-wave-continue">继续导入</button>`,
+        `<button class="btn btn--quiet" type="button" data-act="account-import-intervention-close">返回调整勾选</button>`,
+      ];
+    } else {
+      const done = batch.processed || 0, total = batch.total || batch.items?.length || 0;
+      const repeated = (batch.interventionCount || 0) >= 2
+        ? `<p>当前账号短时间内已多次受限，建议暂停 15～30 分钟后再继续。</p>` : "";
+      if (reminder.kind === "needs_verification") {
+        const phone = batch.interventionObservation === "phone_qr_prompt";
+        title = phone ? "该笔记要求在手机扫码查看" : "小红书需要安全验证";
+        body = phone
+          ? `当前笔记「${esc(batch.current || (batch.retryItems || batch.items)[batch.nextIndex]?.title || "笔记")}」受网页查看限制，整批已暂停（${done}/${total}）。`
+          : `已暂停在 ${done}/${total} 条，请在小红书窗口完成验证后继续。`;
+        body += repeated;
+        actions = [
+          `<button class="btn btn--outline" type="button" data-act="account-import-intervention-open">打开小红书验证</button>`,
+          ...(repeated ? [`<button class="btn btn--primary" type="button" data-act="account-import-intervention-later">稍后继续（保留进度）</button>`] : []),
+          `<button class="btn ${repeated ? "btn--outline" : "btn--primary"}" type="button" data-act="account-import-intervention-resume">验证完成，继续导入</button>`,
+          ...(phone ? [`<button class="btn btn--outline" type="button" data-act="account-import-intervention-skip">跳过此条，继续下一条</button>`] : []),
+          `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-end">结束本次导入</button>`,
+        ];
+      } else if (reminder.kind === "needs_login") {
+        title = "小红书登录已失效";
+        body = `已暂停在 ${done}/${total} 条，请重新登录后继续。${repeated}`;
+        actions = [
+          `<button class="btn btn--outline" type="button" data-act="account-import-intervention-open">去登录</button>`,
+          ...(repeated ? [`<button class="btn btn--primary" type="button" data-act="account-import-intervention-later">稍后继续（保留进度）</button>`] : []),
+          `<button class="btn ${repeated ? "btn--outline" : "btn--primary"}" type="button" data-act="account-import-intervention-resume">已登录，继续导入</button>`,
+          `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-end">结束本次导入</button>`,
+        ];
+      } else if (reminder.kind === "platform_limit") {
+        title = "小红书暂时限制读取";
+        body = `已暂停在 ${done}/${total} 条，建议稍后再继续，避免连续受限。${repeated}`;
+        actions = [
+          `<button class="btn btn--primary" type="button" data-act="account-import-intervention-later">稍后继续（保留进度）</button>`,
+          `<button class="btn btn--outline" type="button" data-act="account-import-intervention-resume">立即尝试继续</button>`,
+          `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-end">结束本次导入</button>`,
+        ];
+      } else {
+        title = "连续读取失败，已暂停";
+        body = `已连续 3 条未读到正文（${done}/${total}），收藏链接令牌可能已失效。${repeated}`;
+        actions = [
+          `<button class="btn btn--primary" type="button" data-act="account-import-rescan" data-source="xiaohongshu">重新扫描收藏</button>`,
+          `<button class="btn btn--outline" type="button" data-act="account-import-intervention-next">继续尝试下一条</button>`,
+          `<button class="btn btn--quiet" type="button" data-act="account-import-intervention-close">暂不处理（保留进度）</button>`,
+          `<button class="btn btn--quiet" type="button" data-act="account-import-xhs-end">结束本次导入</button>`,
+        ];
+      }
+    }
+    $("#xhs-import-reminder-title").textContent = title;
+    $("#xhs-import-reminder-body").innerHTML = body;
+    $("#xhs-import-reminder-actions").innerHTML = actions.join("");
+  }
+  function showXhsImportReminder(batch, kind) {
+    if (kind === "needs_verification" || kind === "platform_limit") {
+      batch.interventionCount = (batch.interventionCount || 0) + 1;
+    }
+    xhsImportReminder = { batch, kind };
+    renderXhsImportReminder();
+    $("#xhs-import-reminder-close")?.focus();
+  }
+  function reopenXhsImportReminder(taskId = null) {
+    const batch = findXhsImportBatch(taskId);
+    if (!batch?.items || (taskId && batch.taskId !== taskId)
+      || !["needs_verification", "needs_login", "platform_limit", "consecutive_failures"].includes(batch.phase)) return;
+    xhsImportReminder = { batch, kind: batch.phase };
+    renderXhsImportReminder();
+    $("#xhs-import-reminder-close")?.focus();
+  }
+  async function resumeXhsImportIntervention() {
+    const batch = xhsImportReminder?.batch || findXhsImportBatch();
+    if (!batch?.items || batch.sessionCheckPending) return;
+    const kind = batch.phase;
+    if (xhsImportReminder?.batch !== batch || !["needs_verification", "needs_login", "platform_limit"].includes(kind)) return;
+    const stillBlocked = () => isXhsTaskRegistered(batch)
+      && batch.phase === kind && !batch.stopRequested && !batch.cancelRequested;
+    batch.sessionCheckPending = true;
+    renderXhsImportReminder();
+    try {
+      if (kind === "needs_verification") {
+        await requestDesktopShell("xiaohongshu", "check_session_current", null, {}, { accepted: ["CONNECTED"] });
+        if (!stillBlocked()) return;
+        const item = (batch.retryItems || batch.items)[batch.nextIndex];
+        if (!item) throw new Error("当前批次已无待导入条目");
+        await requestDesktopShell("xiaohongshu", "read_note_link", null,
+          { url: item.url, verifyRecovery: true }, { accepted: ["CONNECTED"], timeoutMs: 45000 });
+      } else if (kind === "needs_login") {
+        const checked = await checkXhsConnection();
+        if (checked.status !== "CONNECTED") throw new Error(checked.message || "小红书登录状态暂无法确认");
+      }
+      if (!stillBlocked()) return;
+      if (kind !== "needs_login") {
+        batch.rateTier = lowerAccountImportTier(batch.rateTier || accountImportTier((batch.retryItems || batch.items).length).name);
+        batch.recoveryPending = true;
+      }
+      batch.pauseRequested = false;
+      batch.pendingVerification = false;
+      batch.phase = "paused";
+      batch.reason = "";
+      batch.runId = xhsOperationId();
+      closeXhsImportReminder();
+      sendXhsShellCommand("set_window_mode", { mode: "retracted" });
+      stateImportResume(batch);
+    } catch (error) {
+      if (!stillBlocked()) return;
+      batch.reason = error.message || "暂未确认恢复条件";
+      renderAccountImportProgress();
+      renderXhsImportReminder();
+    } finally {
+      batch.sessionCheckPending = false;
     }
   }
 
@@ -3132,7 +3726,9 @@
   /* 11-21 R1（v2）：批量操作锁。锁的范围覆盖「请求 → 刷新 → 重绘」整段，
      期间批量按钮、行内按钮、合集按钮都不接新操作，避免同一批任务被重复触发。 */
   let jobsBatchBusy = false;
+  let jobGroupBusyAction = null;
   const jobActionsInFlight = new Map();
+  let queueMoveBusy = false;
   const JOB_MUTATING_ACTS = new Set([
     "jobs-pause", "jobs-resume", "jobs-retry", "jobs-delete",
     "job-pause", "job-resume", "job-retry", "job-start", "job-delete",
@@ -3421,8 +4017,9 @@
       ? ` role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${overallProof.value}" aria-valuetext="${esc(overallProof.text)}"`
       : "";
     const embeddingFailed = resultOf("embedding") === "failed";
+    const retryingEmbedding = jobActionsInFlight.get(job.id) === "提交中…";
     const embeddingRetryBtn = embeddingFailed
-      ? ` <button class="link-btn link-btn--primary" type="button" data-act="job-embedding-retry" data-id="${esc(job.id)}">重试嵌入</button>`
+      ? ` <button class="link-btn link-btn--primary" type="button" data-act="job-embedding-retry" data-id="${esc(job.id)}"${retryingEmbedding || jobsBatchBusy ? " disabled" : ""}>${retryingEmbedding ? "提交中…" : "重试嵌入"}</button>`
       : "";
     const hintHtml = (note || state.key === "failed" || embeddingFailed)
       ? `<p class="job-stages__hint">${esc(note || (embeddingFailed ? "嵌入失败，已归档内容仍可浏览" : ""))}${state.key === "failed" ? ` <a href="${API}/jobs/${encodeURIComponent(job.id)}/diagnostics/export" download>导出诊断</a>` : ""}${embeddingRetryBtn}</p>`
@@ -3453,7 +4050,7 @@
     /* 11-17 R2：失败态收起时也能看到阶段与中文原因，不用先展开阶段轴。 */
     const failure = state.key === "failed" ? humanizeFailure(job) : null;
     /* 只有等待中的任务能被拖拽换位；进行中、已结束的位置由状态决定。 */
-    const draggable = !options.child && options.zone === 1 && state.key === "waiting";
+    const draggable = !queueMoveBusy && !options.child && options.zone === 0 && state.key === "waiting";
     /* 11-18 R2：排队只在按下阶段、展开之后出现，接在状态行右侧而非进度轴中央。 */
     const queueBadge = expanded && state.key === "waiting" ? jobQueueBadge(job) : "";
     const stageLabel = expanded ? "收起阶段" : "展开阶段";
@@ -3471,9 +4068,9 @@
         ${failure ? `<div class="job-card__failure" title="${esc(failure.text)}">${esc(failure.text)}</div>` : ""}
         ${failure && job.recovery_action === "settings" ? `<button class="link-btn link-btn--primary" type="button" data-act="job-settings" data-section="${failure.stageKey === "archive" || job.failure_type === "archive_write_failed" ? "storage" : failure.stageKey === "transcription" || String(job.failure_type).startsWith("asr_") ? "asr" : "model"}">前往设置</button>` : ""}
       </div></div>
-      <button class="link-btn job-stage-toggle" type="button" data-act="job-stage" data-job-id="${esc(job.id)}" aria-expanded="${expanded}" aria-label="${stageLabel}" title="${stageLabel}"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <button class="link-btn job-stage-toggle" type="button" data-act="job-stage" data-job-id="${esc(job.id)}" aria-expanded="${expanded}" aria-label="${stageLabel}" title="${stageLabel}"><svg class="ico"><use href="#i-${expanded ? "down" : "chev-right"}"/></svg></button>
       <button class="btn btn--quiet" type="button" data-act="${state.act}" data-job-id="${esc(job.id)}"${actionDisabled ? " disabled" : ""}>${esc(pendingAction || state.action)}</button>
-      ${S.jobEditMode ? "" : `<button class="link-btn" type="button" data-act="job-delete" data-job-id="${esc(job.id)}"${actionDisabled ? " disabled" : ""}>删除</button>`}
+      ${S.jobEditMode ? "" : `<button class="link-btn" type="button" data-act="job-delete" data-job-id="${esc(job.id)}"${actionDisabled ? " disabled" : ""}>${pendingAction || "删除"}</button>`}
       ${expanded ? jobStagesHtml(job) : ""}
     </div>`;
   }
@@ -3493,8 +4090,8 @@
         <div class="job-card__note">第 ${group.current} 项 · 已完成 ${group.completed} / ${group.total}</div>
       </div></div>
       ${expandBtn}
-      <button class="btn btn--quiet" type="button" data-act="job-group-pause" data-group-key="${esc(group.key)}">暂停整集</button>
-      <button class="btn btn--quiet" type="button" data-act="job-group-delete" data-group-key="${esc(group.key)}">删除整集</button>
+      <button class="btn btn--quiet" type="button" data-act="job-group-pause" data-group-key="${esc(group.key)}"${jobsBatchBusy || jobGroupBusyAction ? " disabled" : ""}>${jobGroupBusyAction?.key === group.key && jobGroupBusyAction.action === "pause" ? "暂停中…" : "暂停整集"}</button>
+      <button class="btn btn--quiet" type="button" data-act="job-group-delete" data-group-key="${esc(group.key)}"${jobsBatchBusy || jobGroupBusyAction ? " disabled" : ""}>${jobGroupBusyAction?.key === group.key && jobGroupBusyAction.action === "delete" ? "删除中…" : "删除整集"}</button>
       <span class="job-card__count">${group.jobs.length} 项</span>
     </div>`;
     if (!expanded) return head;
@@ -3696,7 +4293,10 @@
     const query = action === "resume" ? "?front=false" : "";
     const batchButtons = $$('#jobs-batch-inline [data-act]');
     jobsBatchBusy = true;
+    const pendingLabel = { pause: "暂停中…", resume: "恢复中…", retry: "重试中…", delete: "删除中…" }[action];
+    ids.forEach((id) => jobActionsInFlight.set(id, pendingLabel));
     batchButtons.forEach((button) => { button.disabled = true; });
+    renderJobs();
     /* R5：锁的三条释放路径都收敛到 finish——① 动作执行完 ② Esc/遮罩 ③ 执行中失败。
        finish 幂等，弹窗期间锁保持，勾选集在 dismiss 时保留。 */
     const retryProgress = $("#jobs-batch-progress");
@@ -3710,11 +4310,12 @@
       finished = true;
       if (action === "retry") retryProgress.hidden = true;
       jobsBatchBusy = false;
+      ids.forEach((id) => jobActionsInFlight.delete(id));
       batchButtons.forEach((button) => { button.disabled = false; });
       $$("#jobs-list [data-act]").forEach((button) => {
         if (JOB_MUTATING_ACTS.has(button.dataset.act)) button.disabled = false;
       });
-      renderJobsToolbar();
+      renderJobs();
     };
 
     /* plan = null 或 { mode: "import"|"discard", dupById, handledContents? }。
@@ -4138,11 +4739,25 @@
     const selectedCount = state.folderIds.size + state.tagIds.size;
     $("#group-pick-count").textContent = appendMode ? `已选 ${selectedCount} 项` : "";
     const submit = $("[data-act='group-pick-submit']", modal);
-    submit.textContent = appendMode ? `复制到所选 (${selectedCount})` : "确定";
-    submit.disabled = appendMode && selectedCount === 0;
+    submit.textContent = S.groupPickSubmitting ? "提交中…" : appendMode ? `复制到所选 (${selectedCount})` : "确定";
+    submit.disabled = S.groupPickSubmitting || (appendMode && selectedCount === 0);
+    const nameInput = $("#group-pick-name", modal);
+    const create = $("[data-act='group-pick-create']", modal);
+    if (nameInput) nameInput.disabled = S.groupPickCreating || S.groupPickSubmitting;
+    if (create) {
+      create.disabled = S.groupPickCreating || S.groupPickSubmitting;
+      create.textContent = S.groupPickCreating ? "创建中…" : "新建";
+    }
+    $$('[data-act="group-pick-kind"]', modal).forEach((button) => {
+      button.disabled = S.groupPickCreating || S.groupPickSubmitting;
+    });
+    $$('[data-group-pick-id]', modal).forEach((input) => {
+      input.disabled = S.groupPickCreating || S.groupPickSubmitting;
+    });
   }
   async function createGroupPickGroup() {
     const state = S.groupPick;
+    if (S.groupPickCreating || S.groupPickSubmitting) return;
     const name = $("#group-pick-name").value.trim();
     if (!state || !name) return;
     const kind = state.kind;
@@ -4150,30 +4765,39 @@
     const findGroup = () => (kind === "tag" ? S.tags : S.folders).find(
       (group) => group.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase()
     );
+    S.groupPickCreating = true;
+    renderGroupPickModal();
     try {
       await post(path, { name });
       await refresh(kind === "tag" ? "tags" : "folders");
       const created = findGroup();
+      if (S.groupPick !== state || state.kind !== kind) return;
       if (created) (kind === "tag" ? state.tagIds : state.folderIds).add(created.id);
       $("#group-pick-name").value = "";
       renderGroupPickModal();
       toast("已创建并选择");
     } catch (error) {
       try { await refresh(kind === "tag" ? "tags" : "folders"); } catch (_) {}
+      if (S.groupPick !== state || state.kind !== kind) return;
       const existing = findGroup();
       if (!existing) return toast(error.message);
       (kind === "tag" ? state.tagIds : state.folderIds).add(existing.id);
       $("#group-pick-name").value = "";
       renderGroupPickModal();
       toast("已选择同名分组");
+    } finally {
+      S.groupPickCreating = false;
+      if (S.groupPick) renderGroupPickModal();
     }
   }
   async function submitGroupPick() {
     const state = S.groupPick;
-    if (!state) return;
+    if (!state || S.groupPickSubmitting || S.groupPickCreating) return;
     const folderIds = Array.from(state.folderIds);
     const tagIds = Array.from(state.tagIds);
     if (state.mode === "append" && !folderIds.length && !tagIds.length) return;
+    S.groupPickSubmitting = true;
+    renderGroupPickModal();
     try {
       await post("/contents/batch-groups", {
         content_ids: state.contentIds,
@@ -4182,16 +4806,22 @@
         tag_ids: tagIds,
       });
       await Promise.all([refresh("history"), refresh("tags"), refresh("folders")]);
+      if (S.groupPick !== state) return;
       closeGroupPickModal();
       renderLibrary();
       toast(state.mode === "append" ? "已复制到所选分组" : "分组已更新");
     } catch (error) {
       toast(error.message);
+    } finally {
+      S.groupPickSubmitting = false;
+      if (S.groupPick) renderGroupPickModal();
     }
   }
   async function removeFromCurrentGroup(contentIds) {
     const group = currentSingleGroup();
-    if (!group || !contentIds.length) return;
+    if (!group || !contentIds.length || S.currentGroupRemoving) return;
+    S.currentGroupRemoving = true;
+    renderLibraryToolbar();
     try {
       await post("/contents/batch-groups", {
         content_ids: contentIds,
@@ -4205,6 +4835,9 @@
       toast(`已从当前组移出 ${contentIds.length} 条`);
     } catch (error) {
       toast(error.message);
+    } finally {
+      S.currentGroupRemoving = false;
+      if (S.route === "library") renderLibraryToolbar();
     }
   }
   function libraryCoverOrientation(platform) {
@@ -4275,13 +4908,15 @@
     }
     // C1/C6/C7：共用封面模板、平台标志内置、右下时长胶囊、title 保留完整原始标题。
     const orientation = libraryCoverOrientation(content.platform);
+    const categoryLabel = categoryOf(content);
+    const categoryKind = (content?.tag_names || []).filter(Boolean).length ? "标签" : "分类";
     return `<article class="tile tile--${orientation} ${pickSet.has(content.id) ? "is-selected" : ""}" role="listitem" data-content-id="${esc(content.id)}">
         <input class="tile__pick" type="checkbox" data-content-pick="${esc(content.id)}" data-mode-pick="${esc(content.id)}" ${pickSet.has(content.id) ? "checked" : ""} aria-label="选择内容" />
         ${coverHtml(content, true)}
         <button class="tile__more" type="button" data-act="tile-more" data-content-id="${esc(content.id)}" aria-label="更多操作"><svg class="ico"><use href="#i-dots"/></svg></button>
         <div class="tile__body">
           <span class="tile__title" title="${esc(content.title || "")}">${esc(content.title || "未命名内容")}</span>
-          ${categoryOf(content) ? `<div class="tile__meta"><span class="tile__tag">${esc(categoryOf(content))}</span></div>` : ""}
+          ${categoryLabel ? `<div class="tile__meta"><span class="tile__tag tile__tag--category" title="${categoryKind}：${esc(categoryLabel)}">${esc(categoryLabel)}</span></div>` : ""}
         </div>
       </article>`;
   }
@@ -4589,7 +5224,7 @@
         const entry = S.aiTriage.contentById.get(id) || S.history.find((item) => idOf(item) === id);
         return entry ? aiTriageEntryTitle(entry) : "";
       }).filter(Boolean);
-      return `<article class="ai-triage-candidate" data-ai-triage-candidate-card="${esc(candidate.id)}">
+      return `<article class="ai-triage-candidate${candidate.selected ? " is-selected" : ""}${editing ? " is-editing" : ""}" data-ai-triage-candidate-card="${esc(candidate.id)}">
         <div class="ai-triage-candidate__head">
           <input type="checkbox" data-act="ai-triage-cand-toggle" data-ai-triage-candidate-id="${esc(candidate.id)}" ${candidate.selected ? "checked" : ""} aria-label="选择 ${esc(candidate.name)}" />
           ${editing
@@ -4707,11 +5342,22 @@
     const targetGroups = aiTriageTargetGroups().map((group) => ({
       id: group.existing_id || group.id, name: group.name, criterion: group.criterion || "",
     }));
+    const baseScopeLabel = ({
+      all: "全部", "without-tag": "不含已有标签", "without-folder": "不含已有收藏夹", folder: "按收藏夹", tag: "按标签",
+    })[triage.scopeMode];
+    const scopeGroupNames = (triage.scopeMode === "folder" || triage.scopeMode === "tag")
+      ? aiTriageExistingGroups(triage.scopeMode)
+        .filter((group) => triage.scopeGroupIds.has(group.id))
+        .map((group) => group.name)
+      : [];
+    const scopeLabel = scopeGroupNames.length
+      ? `${triage.scopeMode === "folder" ? "收藏夹" : "标签"}：${scopeGroupNames.join("、")}`
+      : baseScopeLabel;
     try {
       const result = await aiTriageRequest("/triage/suggest", {
         content_ids: contentIds,
         target_kind: triage.activeKind,
-        scope_label: ({ all: "全部", "without-tag": "不含已有标签", "without-folder": "不含已有收藏夹", folder: "按收藏夹", tag: "按标签" })[triage.scopeMode],
+        scope_label: scopeLabel,
         goal: draft.goal.trim() || undefined,
         selected_groups: targetGroups,
       }, controller.signal);
@@ -4786,7 +5432,7 @@
       matchesByGroup, assignments, rowByPair: new Map(), maybeRowByPair: new Map(),
       assignmentOverrides: new Set(),
       nonMatchRows: new Map(), failedRows: new Map(), failedIds: new Map(), failedBatches: [],
-      unmatchedIds: new Set(), insufficientIds: new Set(), needsRefineIds: new Set(),
+      unmatchedIds: new Set(), alreadyInIds: new Set(), insufficientIds: new Set(), needsRefineIds: new Set(),
       processedIds: new Set(), activeBucket: targetGroups.length ? `group:${targetGroups[0].id}` : "maybe",
       analyzing: false, applying: false, refining: false, retrying: false, refineDone: 0, refineTotal: 0,
       retryIds: new Set(), retryDone: new Set(), currentPhase: "preview",
@@ -4861,6 +5507,29 @@
         append(review.rowByPair.get(`${groupId}\u0000${contentId}`));
       });
     } else if (bucket === "maybe") {
+      const resolvedIds = new Set();
+      review.matchesByGroup?.forEach((matches) => matches.forEach((match, id) => {
+        if (match.tier === "high") resolvedIds.add(id);
+      }));
+      review.assignments?.forEach((ids) => ids.forEach((id) => resolvedIds.add(id)));
+      Array.from(review.maybeRowByPair.entries()).forEach(([pairKey, rowNode]) => {
+        const contentId = pairKey.slice(pairKey.indexOf("\u0000") + 1);
+        if (resolvedIds.has(contentId)) {
+          rowNode?.remove();
+          review.maybeRowByPair.delete(pairKey);
+        }
+      });
+      review.matchesByGroup?.forEach((matches, groupId) => matches.forEach((match, contentId) => {
+        if (match.tier !== "maybe" || resolvedIds.has(contentId)) return;
+        const pairKey = `${groupId}\u0000${contentId}`;
+        if (!review.maybeRowByPair.has(pairKey)) {
+          const group = review.targetGroups?.find((item) => item.id === groupId);
+          const maybeRow = aiTriageReviewRow(contentId, {
+            groupId, evidence: match.evidence, quickAssign: true, groupName: group?.name || "",
+          });
+          if (maybeRow) review.maybeRowByPair.set(pairKey, maybeRow);
+        }
+      }));
       review.maybeRowByPair.forEach(append);
     } else if (bucket === "failed") {
       review.failedRows.forEach(append);
@@ -4949,7 +5618,12 @@
       const evidence = row.querySelector("[data-ai-triage-evidence]");
       if (evidence) evidence.textContent = match.evidence ? `依据：${match.evidence}` : "";
     }
-    if (match.tier === "maybe") {
+    const contentHasResolved = match.tier === "high"
+      || Array.from(review.matchesByGroup?.values() || [])
+        .some((groupMatches) => groupMatches.get(match.content_id)?.tier === "high")
+      || Array.from(review.assignments?.values() || [])
+        .some((ids) => ids.has(match.content_id));
+    if (match.tier === "maybe" && !contentHasResolved) {
       if (!review.maybeRowByPair.has(key)) {
         const group = review.targetGroups.find((item) => item.id === match.group_id);
         const maybeRow = aiTriageReviewRow(match.content_id, {
@@ -4965,6 +5639,14 @@
       const maybeRow = review.maybeRowByPair.get(key);
       maybeRow?.remove();
       review.maybeRowByPair.delete(key);
+      if (contentHasResolved) {
+        Array.from(review.maybeRowByPair.entries()).forEach(([pairKey, rowNode]) => {
+          if (pairKey.endsWith(`\u0000${match.content_id}`)) {
+            rowNode?.remove();
+            review.maybeRowByPair.delete(pairKey);
+          }
+        });
+      }
     }
   }
   function aiTriageAppendNonMatch(bucket, contentId) {
@@ -4982,8 +5664,15 @@
       review.insufficientIds.add(id);
       aiTriageAppendNonMatch("insufficient", id);
     });
+    (result.already_in_ids || []).forEach((id) => {
+      review.alreadyInIds?.add(id);
+      review.unmatchedIds.delete(id);
+      const unmatchedKey = `unmatched\u0000${id}`;
+      review.nonMatchRows.get(unmatchedKey)?.remove();
+      review.nonMatchRows.delete(unmatchedKey);
+    });
     (result.unmatched_ids || []).forEach((id) => {
-      if (review.insufficientIds.has(id)) return;
+      if (review.insufficientIds.has(id) || review.alreadyInIds?.has(id)) return;
       review.unmatchedIds.add(id);
       aiTriageAppendNonMatch("unmatched", id);
     });
@@ -5054,7 +5743,7 @@
     review.assignments.forEach((ids) => ids.forEach((id) => assigned.add(id)));
     const skipped = new Set((review.receipt?.skipped || []).map((item) => item.content_id));
     return review.contentIds.filter((id) =>
-      !review.insufficientIds.has(id) && !skipped.has(id) && !assigned.has(id)
+      !review.insufficientIds.has(id) && !review.alreadyInIds?.has(id) && !skipped.has(id) && !assigned.has(id)
     );
   }
   function renderAiTriageReviewStats() {
@@ -5066,9 +5755,14 @@
       if (!count) return;
       count.textContent = `已选 ${review.assignments.get(group.id)?.size || 0} / ${review.matchesByGroup.get(group.id)?.size || 0}`;
     });
+    const resolvedIds = new Set();
+    review.matchesByGroup.forEach((matches) => matches.forEach((match, id) => {
+      if (match.tier === "high") resolvedIds.add(id);
+    }));
+    review.assignments.forEach((ids) => ids.forEach((id) => resolvedIds.add(id)));
     const maybeIds = new Set();
     review.matchesByGroup.forEach((matches) => matches.forEach((match, id) => {
-      if (match.tier === "maybe") maybeIds.add(id);
+      if (match.tier === "maybe" && !resolvedIds.has(id)) maybeIds.add(id);
     }));
     $("#ai-triage-count-maybe").textContent = String(maybeIds.size);
     $("#ai-triage-count-unmatched").textContent = String(review.unmatchedIds.size);
@@ -5175,7 +5869,7 @@
         prior.push({ group_id: groupId, content_id: contentId, evidence: match.evidence || "" });
       }
     }));
-    return prior.slice(0, 5);
+    return prior.slice(0, 25);
   }
   function aiTriageApplyRefine(updates) {
     const review = S.aiTriage.review;
@@ -5196,7 +5890,7 @@
         review.maybeRowByPair.delete(key);
         const remainsMatched = Array.from(review.matchesByGroup.values())
           .some((groupMatches) => groupMatches.has(update.content_id));
-        if (!review.insufficientIds.has(update.content_id) && !remainsMatched) {
+        if (!review.insufficientIds.has(update.content_id) && !review.alreadyInIds?.has(update.content_id) && !remainsMatched) {
           review.unmatchedIds.add(update.content_id);
           aiTriageAppendNonMatch("unmatched", update.content_id);
         } else {
@@ -5222,7 +5916,7 @@
     const review = triage.review;
     let batches = requestedBatches;
     if (!batches) {
-      const ids = Array.from(review.needsRefineIds).filter((id) => aiTriagePriorMaybe([id]).length).slice(0, 20);
+      const ids = Array.from(review.needsRefineIds).filter((id) => aiTriagePriorMaybe([id]).length).slice(0, 60);
       batches = [];
       for (let index = 0; index < ids.length; index += 5) batches.push(ids.slice(index, index + 5));
     }
@@ -5342,13 +6036,21 @@
   function aiTriageBackToSetup() {
     const triage = S.aiTriage;
     if (!triage || triage.review?.applying || triage.review?.applyPending) return;
-    triage.runSeq = ++aiTriageRunSeq;
-    triage.controller?.abort();
-    triage.activeRun = null;
-    triage.controller = null;
-    triage.review = null;
-    triage.stage = "setup";
-    renderAiTriage();
+    const returnToSetup = () => {
+      triage.runSeq = ++aiTriageRunSeq;
+      triage.controller?.abort();
+      triage.activeRun = null;
+      triage.controller = null;
+      triage.review = null;
+      triage.stage = "setup";
+      renderAiTriage();
+    };
+    const review = triage.review;
+    const hasResults = Boolean(review && (review.analyzing || review.activeRun
+      || review.processedIds?.size || review.failedIds?.size
+      || [...(review.assignments?.values?.() || [])].some((ids) => ids.size)));
+    if (hasResults) return requestConfirmation("返回上一步将清除本轮分拣结果。", "返回上一步", returnToSetup);
+    return returnToSetup();
   }
   function aiTriageClearFailures(ids) {
     const review = S.aiTriage.review;
@@ -5383,7 +6085,7 @@
     const retryRefineIds = Array.from(new Set([
       ...refineBatches.flat(),
       ...Array.from(review.needsRefineIds).filter((id) => !needsRefineBeforeRetry.has(id)),
-    ])).filter((id) => aiTriagePriorMaybe([id]).length).slice(0, 20);
+    ])).filter((id) => aiTriagePriorMaybe([id]).length).slice(0, 60);
     const retryRefineBatches = [];
     for (let index = 0; index < retryRefineIds.length; index += 5) {
       retryRefineBatches.push(retryRefineIds.slice(index, index + 5));
@@ -5730,7 +6432,10 @@
     $('[data-act="ai-triage-open"]').hidden = editing;
     $("#lib-batch-copy").hidden = !editing;
     $("#lib-batch-copy").disabled = S.selectedContents.size === 0;
-    $("#lib-batch-remove-current").hidden = !editing || !currentSingleGroup();
+    const removeCurrent = $("#lib-batch-remove-current");
+    removeCurrent.hidden = !editing || !currentSingleGroup();
+    removeCurrent.disabled = S.currentGroupRemoving;
+    removeCurrent.textContent = S.currentGroupRemoving ? "移出中…" : "移出当前组";
     $("#lib-delete-btn").hidden = !(editing && S.selectedContents.size > 0);
     $("#lib-filter-btn").classList.toggle("is-active", Object.values(S.libFilters).some(Boolean));
     $("#lib-group-toolbar").hidden = Boolean(S.libMode);
@@ -5789,8 +6494,8 @@
     const group = (isTag ? S.tags : S.folders).find((item) => item.id === S.libModeTargetId);
     const groupName = group?.name || (isTag ? "标签" : "收藏夹");
     const action = S.libMode === "add"
-      ? `<button class="btn btn--primary" type="button" data-act="lib-mode-add">添加到「${esc(groupName)}」</button>`
-      : `<button class="link-btn link-btn--danger" type="button" data-act="lib-mode-remove">从「${esc(groupName)}」移除</button>`;
+      ? `<button class="btn btn--primary" type="button" data-act="lib-mode-add"${S.libraryModeBusy ? " disabled" : ""}>${S.libraryModeBusy ? "添加中…" : `添加到「${esc(groupName)}」`}</button>`
+      : `<button class="link-btn link-btn--danger" type="button" data-act="lib-mode-remove"${S.libraryModeBusy ? " disabled" : ""}>${S.libraryModeBusy ? "移除中…" : `从「${esc(groupName)}」移除`}</button>`;
     const operation = S.libMode === "add" ? `添加到${isTag ? "标签" : "收藏夹"}「${esc(groupName)}」` : `从${isTag ? "标签" : "收藏夹"}「${esc(groupName)}」移除`;
     bar.innerHTML = `<button class="link-btn" type="button" data-act="lib-mode-cancel">取消</button><span class="lib-mode-bar__count">${operation} · 已选 ${S.pickedContents.size} 项</span>${action}`;
   }
@@ -5798,16 +6503,17 @@
     const items = S.trash || [];
     const list = $("#trash-list");
     const hasItems = !S.trashLoading && !S.trashLoadFailed && items.length > 0;
+    const trashBusy = Boolean(S.trashBusyAction || S.trashBusyItem);
     const restoreAllBtn = $("[data-act='trash-restore-all']");
     const purgeAllBtn = $("[data-act='trash-purge-all']");
     if (restoreAllBtn) {
       restoreAllBtn.hidden = !hasItems;
-      restoreAllBtn.disabled = !hasItems || Boolean(S.trashBusyAction);
+      restoreAllBtn.disabled = !hasItems || trashBusy;
       restoreAllBtn.textContent = S.trashBusyAction === "restore" ? "恢复中…" : "全部恢复";
     }
     if (purgeAllBtn) {
       purgeAllBtn.hidden = !hasItems;
-      purgeAllBtn.disabled = !hasItems || Boolean(S.trashBusyAction);
+      purgeAllBtn.disabled = !hasItems || trashBusy;
       purgeAllBtn.textContent = S.trashBusyAction === "purge" ? "删除中…" : "全部删除";
     }
     if (S.trashLoading) {
@@ -5820,29 +6526,49 @@
     }
     list.innerHTML = items.length ? items.map((entry) => {
       const content = contentOf(entry);
-      return `<div class="trash-row" role="listitem">${coverHtml(content, true)}<span class="trash-row__title">${esc(content.title || "未命名内容")}</span><div class="trash-row__tools"><button class="link-btn" type="button" data-act="trash-restore" data-id="${esc(content.id)}">恢复</button><button class="link-btn link-btn--danger" type="button" data-act="trash-purge" data-id="${esc(content.id)}">彻底删除</button></div></div>`;
+      const itemBusy = S.trashBusyItem?.id === content.id ? S.trashBusyItem.action : null;
+      return `<div class="trash-row" role="listitem">${coverHtml(content, true)}<span class="trash-row__title">${esc(content.title || "未命名内容")}</span><div class="trash-row__tools"><button class="link-btn" type="button" data-act="trash-restore" data-id="${esc(content.id)}" ${trashBusy ? "disabled" : ""}>${itemBusy === "restore" ? "恢复中…" : "恢复"}</button><button class="link-btn link-btn--danger" type="button" data-act="trash-purge" data-id="${esc(content.id)}" ${trashBusy ? "disabled" : ""}>${itemBusy === "purge" ? "删除中…" : "彻底删除"}</button></div></div>`;
     }).join("") : `<p style="color:var(--ink-3)">回收站为空</p>`;
+  }
+  async function withTrashItemBusy(id, action, operation) {
+    if (S.trashBusyAction || S.trashBusyItem) return;
+    const busyItem = { id, action };
+    S.trashBusyItem = busyItem;
+    renderTrash();
+    try {
+      return await operation();
+    } finally {
+      if (S.trashBusyItem === busyItem) S.trashBusyItem = null;
+      renderTrash();
+    }
   }
 
   /* ------------------------- 图四：AI 问答 ------------------------- */
+  function renderAskSessionList() {
+    $("#ask-sessions").innerHTML = S.sessions.length ? S.sessions.map((session) => {
+      const current = S.sessionId === session.id;
+      const busyAction = S.askSessionBusy.get(session.id);
+      const title = esc(session.title || "新会话");
+      return `<div class="session-row"><button class="session ${current ? "is-current" : ""}" type="button" data-session="${esc(session.id)}" title="${title}">${title}</button>
+        <button class="session__del" type="button" data-act="ask-session-archive" data-session-id="${esc(session.id)}" data-tip="${busyAction ? "归档中…" : "归档会话"}" aria-label="${busyAction ? "归档中…" : "归档会话"}"${busyAction ? " disabled" : ""}><svg class="ico"><use href="#i-archive"/></svg></button></div>`;
+    }).join("") : `<p style="color:var(--ink-3)">暂无会话</p>`;
+  }
   function renderAsk() {
+    const newButton = $('[data-act="ask-new"]');
+    if (newButton) {
+      if (newButton.dataset.askIdleLabel === undefined) newButton.dataset.askIdleLabel = newButton.textContent.trim();
+      newButton.disabled = S.askCreating;
+      updateSettingsActionLabel(newButton, S.askCreating ? "创建中…" : newButton.dataset.askIdleLabel);
+    }
     if (S.settings?.ai_ask_cloud_configured && !S.askIndexStatusLoading) {
       S.askIndexStatusLoading = true;
       api("/ask/index/status").then((status) => {
         S.askIndexStatus = status;
-        const note = $("#ask-scope-note");
-        if (note && status?.status === "running" && status.total > 0) {
-          note.textContent = `${note.textContent} · 补建索引 ${status.processed}/${status.total}`;
-        }
+        updateScopeSummary();
       }).catch(() => {}).finally(() => { S.askIndexStatusLoading = false; });
     }
     // C10/图三：只显示会话标题，去掉日期前缀与重复信息；删除键仅当前选中会话显示。
-    $("#ask-sessions").innerHTML = S.sessions.length ? S.sessions.map((session) => {
-      const current = S.sessionId === session.id;
-      const title = esc(session.title || "新会话");
-      return `<div class="session-row"><button class="session ${current ? "is-current" : ""}" type="button" data-session="${esc(session.id)}" title="${title}">${title}</button>
-        <button class="session__del" type="button" data-act="ask-session-archive" data-session-id="${esc(session.id)}" data-tip="归档会话" aria-label="归档会话"><svg class="ico"><use href="#i-archive"/></svg></button></div>`;
-    }).join("") : `<p style="color:var(--ink-3)">暂无会话</p>`;
+    renderAskSessionList();
     renderScopeList();
     updateScopeSummary();
     renderAskStream();
@@ -5902,8 +6628,47 @@
     };
   }
   function updateScopeSummary() {
-    // 图四：底部只保留「已选 N 条 · 共 M 条」，不新增说明副标题。
     $("#ask-scope-summary").textContent = `已选 ${S.scopeContents.size} 条 · 共 ${S.history.length} 条`;
+    const stable = (scope) => JSON.stringify([
+      scope.kind,
+      [...(scope.tags || [])].sort(),
+      [...(scope.folders || [])].sort(),
+      [...(scope.contents || [])].sort(),
+    ]);
+    const pending = stable({ kind: S.scopeKind, tags: S.scopeTags, folders: S.scopeFolders, contents: S.scopeContents })
+      !== stable(S.applied);
+    const applyButton = $('[data-act="ask-apply"]');
+    applyButton?.classList.toggle("is-pending", pending);
+    applyButton?.setAttribute("data-pending", String(pending));
+
+    const applied = S.applied;
+    const selectedIds = applied.contents || new Set();
+    let count = selectedIds.size;
+    let label = "已选内容";
+    if (!count) {
+      if (applied.kind === "tag") {
+        const tags = applied.tags || new Set();
+        const names = [...tags].map((id) => id === "other" ? "其他" : S.tags.find((item) => item.id === id)?.name).filter(Boolean);
+        label = names.length ? names.join("、") : "标签";
+        count = S.history.filter((entry) => {
+          const ids = contentOf(entry).tag_ids || [];
+          return (tags.has("other") && !ids.length) || ids.some((id) => tags.has(id));
+        }).length;
+      } else if (applied.kind === "folder") {
+        const folders = applied.folders || new Set();
+        label = folders.size ? [...folders].map((id) => S.folders.find((item) => item.id === id)?.name).filter(Boolean).join("、") || "收藏夹" : "收藏夹";
+        count = S.history.filter((entry) => {
+          const ids = contentOf(entry).favorite_folder_ids || [];
+          return folders.size ? ids.some((id) => folders.has(id)) : Boolean(contentOf(entry).favorite);
+        }).length;
+      } else {
+        label = "全库";
+        count = S.history.length;
+      }
+    }
+    const index = S.askIndexStatus?.status === "running" && S.askIndexStatus.total > 0
+      ? ` · 补建索引 ${S.askIndexStatus.processed}/${S.askIndexStatus.total}` : "";
+    $("#ask-scope-note").textContent = `当前生效 · ${label} · ${count} 条${index}`;
   }
   /* C8：真实回答时间取自消息自身持久化的时间字段，重开同一会话值不变。 */
   function answerTime(query, detail) {
@@ -5997,10 +6762,18 @@
         const citations = Array.isArray(result.citations) ? result.citations : [];
         const citedIds = [...new Set(citations.map((item) =>
           typeof item === "string" ? item : (item?.content_id || item?.id)).filter(Boolean))];
-        const answerHtml = mdToHtml(answer).replace(/\[\[source:([1-9]\d*)\]\]/g, (_, number) => {
-          const id = citedIds[Number(number) - 1];
-          return id ? `<sup><button class="answer__sources" type="button" data-act="source-open" data-arg="${esc(id)}" aria-label="打开来源 ${number}">${number}</button></sup>` : "";
-        });
+        const answerHtml = mdToHtml(answer).replace(
+          /\[\[source:[1-9]\d*\]\](?:[ \t]*\[\[source:[1-9]\d*\]\])*/g,
+          (cluster) => {
+            const seen = new Set();
+            return [...cluster.matchAll(/\[\[source:([1-9]\d*)\]\]/g)].map(([, number]) => {
+              if (seen.has(number)) return "";
+              seen.add(number);
+              const id = citedIds[Number(number) - 1];
+              return id ? `<sup><button class="answer__sources" type="button" data-act="source-open" data-arg="${esc(id)}" aria-label="打开来源 ${number}">${number}</button></sup>` : "";
+            }).join("");
+          },
+        );
         const scopeIds = Array.isArray(query.scope?.content_ids) ? query.scope.content_ids : [];
         const ids = citedIds.length ? citedIds : (scopeIds.length ? scopeIds : S.history.map(idOf));
         const key = `q${index}`;
@@ -6212,9 +6985,14 @@
 
   /* ------------------------- 图五：设置（左侧分区，右侧面板；ASR 按引擎分支） ------------------------- */
   const PLATFORM_LABELS = { bilibili: "B站", xiaohongshu: "小红书" };
-  const SECTION_TITLES = { platform: "平台", asr: "ASR 云端模型", model: "大语言模型", storage: "存储", appearance: "外观", access: "访问" };
+  const SECTION_TITLES = { platform: "平台", asr: "ASR 云端模型", model: "大语言模型", storage: "存储", appearance: "外观", access: "访问", about: "关于" };
   function applyUiSkin(skin) {
     document.documentElement.dataset.uiSkin = skin === "warm-blue" ? "warm-blue" : "default";
+  }
+  function applyUiTheme(theme) {
+    S.uiTheme = theme === "night" ? "night" : "light";
+    localStorage.setItem("kb.theme", S.uiTheme);
+    document.documentElement.dataset.theme = S.uiTheme;
   }
   const SUMMARY_PROVIDER_PRESETS = [
     { label: "DeepSeek", url: "https://api.deepseek.com/v1" },
@@ -6599,7 +7377,7 @@
         </div></div>
       <div class="set-branch" data-branch="local"${engine === "local" ? "" : " hidden"}>
         ${setField("模型", modelBody + (models.length ? `
-          <div class="set-field__actions"><button class="link-btn link-btn--danger" type="button" data-act="asr-remove" ${installing ? "disabled" : ""}>移除模型</button></div>` : ""))}
+          <div class="set-field__actions"><button class="link-btn link-btn--danger" type="button" data-act="asr-remove" ${installing || S.asrRemoving ? "disabled" : ""}>${S.asrRemoving ? "移除中…" : "移除模型"}</button></div>` : ""))}
         ${setField("状态", `<div class="set-value">${S.settings.asr_local_configured ? "已就绪" : "未就绪"}</div>`)}
         ${download}
       </div>
@@ -6633,31 +7411,63 @@
   }
   function storagePane() {
     return setField("归档目录", settingInput("archive_root", S.settings.archive_root))
-      + setField("已归档会话", '<div class="set-field__actions"><button class="btn btn--mini" type="button" data-act="ask-archive-open">管理</button></div>');
+      + setField("已归档会话", '<div class="set-field__actions"><button class="btn btn--outline btn--mini" type="button" data-act="ask-archive-open">管理</button></div>');
   }
   function appearancePane() {
     const current = S.uiSkin === "warm-blue" ? "warm-blue" : "default";
-    return setField("界面外观", `<div class="set-field__actions">
+    const theme = S.uiTheme === "night" ? "night" : "light";
+    return setField("色彩模式", `<div class="set-field__actions">
+      <button class="btn btn--mini${theme === "light" ? " is-current" : ""}" type="button" data-act="ui-theme-set" data-theme="light" aria-pressed="${theme === "light"}">浅色</button>
+      <button class="btn btn--mini${theme === "night" ? " is-current" : ""}" type="button" data-act="ui-theme-set" data-theme="night" aria-pressed="${theme === "night"}">深色</button>
+    </div>`)
+      + setField("配色", `<div class="set-field__actions">
       <button class="btn btn--mini${current === "default" ? " is-current" : ""}" type="button" data-act="ui-skin-set" data-skin="default">默认</button>
       <button class="btn btn--mini${current === "warm-blue" ? " is-current" : ""}" type="button" data-act="ui-skin-set" data-skin="warm-blue">晴空米白</button>
     </div>`);
   }
 
+  function renderArchivedSessionsList(sessions) {
+    const list = $("#ask-archive-list");
+    const deleteAllBtn = $("#ask-archive-delete-all");
+    if (deleteAllBtn) {
+      deleteAllBtn.hidden = !sessions.length;
+      deleteAllBtn.disabled = Boolean(S.askArchiveDeletingAll);
+      deleteAllBtn.textContent = S.askArchiveDeletingAll ? "删除中…" : "全部删除";
+    }
+    list.innerHTML = sessions.length ? sessions.map((session) => {
+      const busyAction = S.askSessionBusy.get(session.id);
+      const disabled = Boolean(busyAction || S.askArchiveDeletingAll);
+      return `<div class="ask-archive-row">
+        <div><strong>${esc(session.title)}</strong><div>${esc(fmtDateTime(session.archived_at))}</div></div>
+        <div class="ask-archive-row__actions">
+          <button class="btn btn--mini" type="button" data-act="ask-archive-restore" data-session-id="${esc(session.id)}"${disabled ? " disabled" : ""}>${busyAction === "restore" ? "恢复中…" : "取消归档"}</button>
+          <button class="link-btn link-btn--danger" type="button" data-act="ask-archive-delete" data-session-id="${esc(session.id)}"${disabled ? " disabled" : ""}>${busyAction === "delete" ? "删除中…" : "删除"}</button>
+        </div>
+      </div>`;
+    }).join("") : "暂无归档会话";
+  }
   async function renderArchivedSessions() {
     const list = $("#ask-archive-list");
     list.textContent = "正在加载…";
     try {
       const sessions = await api("/ask/sessions?archived=true");
-      list.innerHTML = sessions.length ? sessions.map((session) =>
-        `<div class="ask-archive-row">
-          <div><strong>${esc(session.title)}</strong><div>${esc(fmtDateTime(session.archived_at))}</div></div>
-          <div class="ask-archive-row__actions">
-            <button class="btn btn--mini" type="button" data-act="ask-archive-restore" data-session-id="${esc(session.id)}">取消归档</button>
-            <button class="link-btn link-btn--danger" type="button" data-act="ask-archive-delete" data-session-id="${esc(session.id)}">删除</button>
-          </div>
-        </div>`).join("") : "暂无归档会话";
+      S.askArchivedSessions = sessions;
+      renderArchivedSessionsList(sessions);
     } catch (error) {
       list.textContent = error.message;
+    }
+  }
+  async function withAskSessionBusy(sessionId, action, operation) {
+    if (S.askSessionBusy.has(sessionId)) return;
+    S.askSessionBusy.set(sessionId, action);
+    if (S.route === "ask") renderAskSessionList();
+    if (!$("#ask-archive-dialog").hidden) renderArchivedSessionsList(S.askArchivedSessions);
+    try {
+      return await operation();
+    } finally {
+      S.askSessionBusy.delete(sessionId);
+      if (S.route === "ask") renderAskSessionList();
+      if (!$("#ask-archive-dialog").hidden) renderArchivedSessionsList(S.askArchivedSessions);
     }
   }
   function environmentCheckPane() {
@@ -6701,9 +7511,55 @@
     const nav = $(".set-nav__item[data-section='access']");
     if (nav) nav.hidden = !S.accessInfo;
   }
+  function aboutPane() {
+    const version = S.appMeta?.version ? `v${S.appMeta.version}` : "—";
+    const platform = /Windows/i.test(navigator.userAgent || "") ? "Windows" : "";
+    const metaText = platform ? `${version} · ${platform}` : version;
+    return `<div class="about-pane">
+      <div class="about-brand">
+        <div class="about-brand__head">
+          <img class="about-brand__icon" src="/ui/product-icon.png" alt="不吃灰收藏" width="38" height="38" />
+          <h3 class="about-brand__title">不吃灰收藏</h3>
+        </div>
+        <p class="about-brand__slogan">你的跨平台收藏补完计划</p>
+      </div>
+      <div class="about-footer">
+        <div class="about-footer__info">
+          <div class="about-footer__label">版本与更新</div>
+          <div class="about-footer__meta">${esc(metaText)}</div>
+        </div>
+        <div class="about-footer__actions">
+          <button class="btn btn--mini" type="button" data-act="export-diagnostics">导出诊断包</button>
+        </div>
+      </div>
+    </div>`;
+  }
   const SETTINGS_PANES = {
-    platform: platformPane, asr: asrPane, model: modelPane, storage: storagePane, appearance: appearancePane, access: accessPane,
+    platform: platformPane, asr: asrPane, model: modelPane, storage: storagePane, appearance: appearancePane, access: accessPane, about: aboutPane,
   };
+  function currentSettingsFormSnapshot() {
+    const pane = $("#set-pane");
+    const values = {};
+    if (!pane) return values;
+    $$('[data-setting-key]', pane).forEach((input) => {
+      const key = `setting:${input.dataset.settingKey}`;
+      values[key] = input.type === "checkbox" ? input.checked : input.value;
+    });
+    if (S.settingsSection === "asr") {
+      values["asr:engine"] = $("input[name='asr-engine']:checked", pane)?.value || S.settings.asr_engine || "cloud";
+      values["asr:model"] = $("#asr-local-model", pane)?.value || S.settings.asr_local_model || "";
+      values["asr:download-root"] = $("#asr-download-root", pane)?.value || S.asrLocalModels?.asr_root || "";
+    }
+    return Object.fromEntries(Object.entries(values).sort(([left], [right]) => left.localeCompare(right)));
+  }
+  function settingsFormIsDirty() {
+    if (!["model", "asr", "storage"].includes(S.settingsSection) || !S.settingsFormSnapshot) return false;
+    return JSON.stringify(currentSettingsFormSnapshot()) !== JSON.stringify(S.settingsFormSnapshot);
+  }
+  function acceptSettingsSnapshotValue(key, value) {
+    if (!S.settingsFormSnapshot) return;
+    S.settingsFormSnapshot[key] = value;
+  }
   function renderSettingsPane() {
     const pane = $("#set-pane");
     if (!pane) return;
@@ -6715,14 +7571,16 @@
          <button class="btn btn--mini" type="button" data-act="conn-check-all">检查连接</button>
          <button class="btn btn--mini" type="button" data-act="conn-check"${S.environmentChecking ? " disabled" : ""}>${S.environmentChecking ? "检查中…" : "环境自检"}</button>` : "";
     const saveLabel = S.settingsSection === "model" ? "保存大语言模型" : "保存更改";
-    const save = ["platform", "access", "appearance"].includes(S.settingsSection)
+    const save = ["platform", "access", "appearance", "about"].includes(S.settingsSection)
       ? "" : `<button class="btn btn--primary" type="button" data-act="settings-save">${saveLabel}</button>`;
     const guideBack = S.setupGuideOrigin && isSummaryModelReady() && ["model", "asr", "platform"].includes(S.settingsSection)
       ? `<button class="btn btn--outline" type="button" data-act="settings-back">返回内容接入</button>` : "";
+    const toolsHtml = (selfCheck || save || guideBack)
+      ? `<div class="set-pane__tools">${selfCheck}${save}${guideBack}</div>` : "";
     pane.innerHTML = `<h2 class="set-pane__title">${esc(SECTION_TITLES[S.settingsSection] || "")}</h2>
-      <div class="set-pane__divider"></div>${build ? build() : ""}
-      <div class="set-pane__tools">${selfCheck}${save}${guideBack}</div>
+      <div class="set-pane__divider"></div>${build ? build() : ""}${toolsHtml}
       ${S.settingsSection === "platform" ? environmentCheckPane() : ""}`;
+    S.settingsFormSnapshot = currentSettingsFormSnapshot();
     syncSettingsActionState(pane);
     syncSetupGuide();
     enhanceProductSelect($("#asr-local-model", pane));
@@ -6795,6 +7653,8 @@
           updated.hidden = local.hidden;
           local.replaceWith(updated);
           enhanceProductSelect($("#asr-local-model", updated));
+          acceptSettingsSnapshotValue("asr:model", $("#asr-local-model", updated)?.value || S.settings.asr_local_model || "");
+          acceptSettingsSnapshotValue("asr:download-root", $("#asr-download-root", updated)?.value || "");
           syncSettingsActionState(pane);
         } else renderSettingsPane();
       }
@@ -6901,15 +7761,56 @@
     $("#doc-outline").innerHTML = items.map((title, index) =>
       `<button class="outline-item ${index === 0 ? "is-current" : ""}" type="button" data-outline="${index}">${index + 1} ${esc(title)}</button>`).join("");
   }
+  function watchResummarizeJob(jobId) {
+    if (S.restylePollTimer) clearTimeout(S.restylePollTimer);
+    S.restylePollTimer = null;
+    if (!jobId) return;
+    const contentId = S.restylePendingContentId;
+    const poll = async () => {
+      if (S.restyleJobId !== jobId || S.restylePendingContentId !== contentId) return;
+      try { await refresh("jobs"); } catch (_) {}
+      if (S.restyleJobId !== jobId || S.restylePendingContentId !== contentId) return;
+      renderResummarizeStatus();
+      const job = S.jobs.find((item) => item.id === jobId);
+      const state = job ? jobState(job)?.key : null;
+      if (["completed", "failed", "cancelled"].includes(state)) return;
+      S.restylePollTimer = setTimeout(poll, 2000);
+    };
+    void poll();
+  }
+  function renderResummarizeStatus() {
+    const status = $("#doc-resummarize-status");
+    if (!status) return;
+    if (!S.restylePendingContentId || S.restylePendingContentId !== S.contentId) {
+      status.hidden = true;
+      return;
+    }
+    const job = S.restyleJobId ? S.jobs.find((item) => item.id === S.restyleJobId) : null;
+    const state = job ? jobState(job) : null;
+    if (state?.key === "completed" || state?.key === "cancelled") {
+      status.hidden = true;
+      return;
+    }
+    status.hidden = false;
+    status.textContent = state?.key === "running" || state?.key === "switching" ? "正在重新总结"
+      : state?.key === "paused" ? "重新总结已暂停"
+        : state?.key === "failed" ? "重新总结失败"
+          : "重新总结已提交";
+  }
   function renderContentBody() {
     const content = S.content || {};
     $("#doc-title").textContent = content.title || (S.contentLoading ? "正在读取…" : "未命名内容");
     $("#doc-time").textContent = fmtDate(S.versions[S.versionIndex]?.created_at || content.created_at);
     $("#doc-intro").textContent = content.introduction || "暂无简介";
+    renderResummarizeStatus();
     const editBtn = $("#doc-edit-btn");
-    if (editBtn) editBtn.textContent = S.editing ? "取消" : "编辑";
+    if (editBtn) editBtn.textContent = S.editing ? "取消" : "编辑简介";
     const regenBtn = $("#doc-intro-regen-btn");
-    if (regenBtn) regenBtn.disabled = Boolean(S.introRegenerating || S.contentLoading || !String(S.markdown || "").trim());
+    if (regenBtn) {
+      regenBtn.disabled = Boolean(S.introRegenerating || S.contentLoading || !String(S.markdown || "").trim());
+      regenBtn.dataset.tip = S.introRegenerating ? "生成中…" : "重新生成简介";
+      regenBtn.setAttribute("aria-label", regenBtn.dataset.tip);
+    }
     const names = (content.tag_names || []).filter(Boolean);
     // 6-05：无 tag_names 时按内容真实 category 回退显示蓝色标签（真实数据，不写死「教程」）。
     const fallback = String(content.category || "").trim();
@@ -7092,16 +7993,20 @@
     button.textContent = "提交中…";
     errorLine.hidden = true;
     try {
-      await post(`/contents/${S.contentId}/resummarize`, {
+      const result = await post(`/contents/${S.contentId}/resummarize`, {
         summary_style: $("#restyle-style").value,
         strength: $("#restyle-strength").value,
         extra_instruction: $("#restyle-extra-instruction").value,
         reuse_content: true,
       });
+      S.restylePendingContentId = S.contentId;
+      S.restyleJobId = result?.job?.id || null;
       $("#restyle-sheet").hidden = true;
       trackUsage({ resummarize_submit_count: 1 });
       toast("已提交重新总结");
       await refresh("jobs");
+      renderResummarizeStatus();
+      watchResummarizeJob(S.restyleJobId);
     } catch (error) {
       errorLine.textContent = `提交失败：${error.message}`;
       errorLine.hidden = false;
@@ -7201,13 +8106,22 @@
     return post(`/contents/${S.contentId}/export/write`,
       { filename, content, subdir: subdir || "" });
   }
+  function renderExportSubmitButton() {
+    const button = $('[data-act="export-submit"]');
+    if (!button) return;
+    button.disabled = S.exportSubmitting;
+    button.textContent = S.exportSubmitting ? "导出中…" : "导出";
+  }
   async function submitExport() {
+    if (S.exportSubmitting) return;
     if (!S.contentId) return toast("请先选择内容");
     const format = $("input[name='export-format']:checked").value;
     const where = $("input[name='export-where']:checked").value;
     const title = S.content?.title || "内容导出";
     const bodyHtml = mdToHtml(S.markdown);
     const subdir = where === "custom" ? S.exportSubdir : "";
+    S.exportSubmitting = true;
+    renderExportSubmitButton();
     try {
       if (format === "markdown" || format === "text") {
         const ext = format === "markdown" ? "md" : "txt";
@@ -7236,11 +8150,15 @@
       trackUsage({ reuse_export_file: 1 }, { reused_content_id: S.contentId });
       closeSheet();
     } catch (error) { toast(`导出失败：${error.message}`); }
+    finally {
+      S.exportSubmitting = false;
+      renderExportSubmitButton();
+    }
   }
   function openPopmenu(anchor, items) {
     const menu = $("#popmenu");
     menu.classList.remove("is-sources", "is-library-actions");
-    menu.innerHTML = items.map((item) => `<button type="button" data-act="${item.act}" ${item.arg ? `data-arg="${esc(item.arg)}"` : ""}>${esc(item.label)}</button>`).join("");
+    menu.innerHTML = items.map((item) => `<button type="button" data-act="${item.act}" ${item.disabled ? "disabled" : ""} ${item.arg ? `data-arg="${esc(item.arg)}"` : ""}>${esc(item.label)}</button>`).join("");
     menu.hidden = false;
     const rect = anchor.getBoundingClientRect();
     menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 180))}px`;
@@ -7261,6 +8179,7 @@
     "summary-test": "测试中…",
     "asr-models": "识别中…",
     "asr-test": "测试中…",
+    "export-diagnostics": "导出中…",
   };
   function updateSettingsActionLabel(button, label) {
     const textNode = Array.from(button.childNodes || [])
@@ -7287,9 +8206,11 @@
       button.dataset.settingsIdleDisabled = String(button.disabled);
     }
     const key = action === "conn-toggle" ? `${action}:${button.dataset.platform}` : action;
-    const busy = S.settingsBusyActions.has(key);
-    button.disabled = busy || button.dataset.settingsIdleDisabled === "true";
-    updateSettingsActionLabel(button, busy ? busyLabel : button.dataset.settingsIdleLabel);
+    const backfillBusy = action === "settings-save" && S.settingsBusyActions.has("ask-index-backfill");
+    const busy = S.settingsBusyActions.has(key) || backfillBusy;
+    const platformBlocked = action === "conn-check-all" && S.platformConnectionBusy.size > 0 && !busy;
+    button.disabled = busy || platformBlocked || button.dataset.settingsIdleDisabled === "true";
+    updateSettingsActionLabel(button, backfillBusy ? "补建中…" : busy ? busyLabel : platformBlocked ? "连接中…" : button.dataset.settingsIdleLabel);
   }
   function syncSettingsActionState(pane) {
     $$('button[data-act]', pane).forEach(syncSettingsActionButton);
@@ -7313,7 +8234,11 @@
   async function onAction(act, target) {
     switch (act) {
       /* 图一 */
-      case "account-import-start": return startAccountImport(target.dataset.source);
+      case "account-import-start": {
+        const source = target.dataset.source;
+        return withButtonBusy(`account-import-start:${source}`, target, "扫描中…",
+          () => startAccountImport(source));
+      }
       case "account-import-folder": {
         const state = S.accountImport;
         if (state?.source === "xiaohongshu") return startXhsAlbumScan(state, target.dataset.folderId);
@@ -7330,6 +8255,10 @@
         return renderAccountImport();
       }
       case "account-import-close": return closeAccountImport();
+      case "account-import-close-cancel":
+        $("#account-import-close-confirm").hidden = true;
+        return;
+      case "account-import-terminate": return terminateAccountImport();
       case "account-import-background": return backgroundAccountImport();
       case "account-import-task-toggle": return toggleXhsTask(target.dataset.taskId || null);
       case "account-import-task-check": return checkXhsTaskSession(target.dataset.taskId || null);
@@ -7342,30 +8271,83 @@
         return;
       }
       case "account-import-xhs-stop": {
-        const batch = S.accountImportBatches.get("xiaohongshu");
-        if (!batch?.items || !["importing", "pausing"].includes(batch.phase)) return;
+        const batch = findXhsImportBatch(target.dataset.taskId);
+        if (!batch?.items || !["importing", "cooling", "pausing"].includes(batch.phase)) return;
         batch.stopRequested = true;
         renderAccountImportProgress();
         return;
       }
       case "account-import-xhs-end": {
-        const batch = S.accountImportBatches.get("xiaohongshu");
-        if (!batch?.items || !["paused", "needs_verification", "needs_login", "platform_limit"].includes(batch.phase)) return;
+        const batch = xhsImportReminder?.batch || findXhsImportBatch(target.dataset.taskId);
+        if (!batch?.items || !["paused", "needs_verification", "needs_login", "platform_limit", "consecutive_failures"].includes(batch.phase)) return;
+        closeXhsImportReminder();
+        cancelXhsRescan(batch);
         batch.stopRequested = true;
         batch.phase = "stopped";
         batch.reason = "已结束，未提交条目未导入";
-        for (const item of batch.items.slice(batch.nextIndex)) {
+        for (const item of (batch.retryItems || batch.items).slice(batch.nextIndex)) {
           if (["pending", "not_submitted"].includes(item.status)) {
             item.status = "not_submitted";
             item.reason = "已结束，未提交";
             item.sourceItem.duplicate_status = item.originalDuplicateStatus;
           }
         }
+        syncXhsTaskStatus(batch, "stopped", { reason: batch.reason });
+        if (S.accountImport === batch.state || S.accountImport?.rescanBatch === batch) S.accountImport = null;
+        renderAccountImport();
         renderAccountImportProgress();
         return;
       }
+      case "account-import-wave-continue": {
+        const state = xhsImportReminder?.state;
+        const count = xhsImportReminder?.count;
+        if (!state || !count) return;
+        state.waveConfirmedCount = count;
+        closeXhsImportReminder();
+        return submitAccountImport();
+      }
+      case "account-import-intervention-close": return closeXhsImportReminder();
+      case "account-import-intervention-show": return reopenXhsImportReminder(target.dataset.taskId || null);
+      case "account-import-intervention-open":
+        closeXhsImportReminder();
+        return sendXhsShellCommand("set_window_mode", { mode: "full" });
+      case "account-import-intervention-resume": return resumeXhsImportIntervention();
+      case "account-import-intervention-later": {
+        closeXhsImportReminder();
+        return toast("已保留导入进度");
+      }
+      case "account-import-intervention-skip": {
+        const batch = xhsImportReminder?.batch || findXhsImportBatch(target.dataset.taskId);
+        const item = (batch?.retryItems || batch?.items)?.[batch.nextIndex];
+        if (batch?.phase !== "needs_verification" || !item || batch.interventionObservation !== "phone_qr_prompt") return;
+        item.status = "failed";
+        item.reason = "该笔记仅支持在小红书 App 查看";
+        item.importError = { stage: "笔记读取失败", message: item.reason };
+        item.sourceItem.importError = item.importError;
+        item.sourceItem.duplicate_status = "failed";
+        batch.failures.push({ candidateId: item.candidateId, key: item.key, url: item.url, title: item.title, message: item.reason });
+        batch.nextIndex += 1;
+        if (!batch.retryRun) batch.processed += 1;
+        batch.pauseRequested = false;
+        batch.pendingVerification = false;
+        batch.phase = "paused";
+        closeXhsImportReminder();
+        sendXhsShellCommand("set_window_mode", { mode: "retracted" });
+        stateImportResume(batch);
+        return;
+      }
+      case "account-import-intervention-next": {
+        const batch = xhsImportReminder?.batch || findXhsImportBatch(target.dataset.taskId);
+        if (!batch || batch.phase !== "consecutive_failures") return;
+        batch.pauseRequested = false;
+        batch.consecutiveReadFailures = 0;
+        batch.phase = "paused";
+        closeXhsImportReminder();
+        stateImportResume(batch);
+        return;
+      }
       case "account-import-xhs-retry": {
-        const batch = S.accountImportBatches.get("xiaohongshu");
+        const batch = findXhsImportBatch(target.dataset.taskId);
         if (!batch?.items || !["failed", "partial"].includes(batch.phase) || !batch.failures.length) return;
         batch.retryRequested = true;
         S.accountImport = batch.state;
@@ -7402,14 +8384,35 @@
         return reconcileBilibiliUnknown(target.dataset.source, target.dataset.candidateId);
       case "account-import-rescan": {
         const source = target.dataset.source;
-        S.accountImportBatches.delete(source);
+        if (source === "xiaohongshu") {
+          const batch = findXhsImportBatch(target.dataset.taskId || xhsImportReminder?.batch?.taskId);
+          if (batch) {
+            if (batch.rescanInProgress) return;
+            if (xhsImportReminder?.batch === batch) closeXhsImportReminder();
+            S.accountImportRescanBatch = batch;
+          } else {
+            const task = findXhsTask(target.dataset.taskId);
+            if (task) {
+              S.accountImportBatches.delete(xhsTaskKey(task));
+              const batch = findXhsImportBatch();
+              if (batch) {
+                if (batch.rescanInProgress) return;
+                S.accountImportRescanBatch = batch;
+              }
+            }
+          }
+        } else {
+          S.accountImportBatches.delete(source);
+        }
         S.accountImport = null;
         return startAccountImport(source);
       }
       case "account-import-batch-confirm": {
-        const batch = S.accountImportBatches.get(target.dataset.source);
+        const batch = target.dataset.taskId && target.dataset.source === "xiaohongshu"
+          ? findXhsTask(target.dataset.taskId) : S.accountImportBatches.get(target.dataset.source);
         if (batch?.completedTimer) clearTimeout(batch.completedTimer);
-        S.accountImportBatches.delete(target.dataset.source);
+        if (batch?.source === "xiaohongshu") S.accountImportBatches.delete(xhsTaskKey(batch));
+        else S.accountImportBatches.delete(target.dataset.source);
         return renderAccountImportProgress();
       }
       case "account-import-view-tasks":
@@ -7417,15 +8420,15 @@
         return go("tasks");
       case "account-import-xhs-open-browser":
         return sendXhsShellCommand("set_window_mode", { mode: "full" });
-      case "open-xhs-browser": {
-        try {
-          const result = await requestDesktopShell("xiaohongshu", "open_browser", null, {}, { accepted: XHS_SESSION_STATUSES });
-          await saveXhsScanSession(result, { phase: "checking_login" });
-        } catch (error) {
-          toast(error.message);
-        }
-        return;
-      }
+      case "open-xhs-browser":
+        return withButtonBusy("open-xhs-browser", target, "正在打开…", async () => {
+          try {
+            const result = await requestDesktopShell("xiaohongshu", "open_browser", null, {}, { accepted: XHS_SESSION_STATUSES });
+            await saveXhsScanSession(result, { phase: "checking_login" });
+          } catch (error) {
+            toast(error.message);
+          }
+        });
       case "account-import-select-visible": {
         const state = S.accountImport;
         const canSelect = state && (state.step === "candidates"
@@ -7451,9 +8454,11 @@
         $("#account-import-progress-dialog").hidden = true;
         return $("#account-import-progress").focus();
       case "account-import-reopen": {
-        const batch = S.accountImportBatches.get(target.dataset.source);
+        const batch = target.dataset.source === "xiaohongshu"
+          ? findXhsTask(target.dataset.taskId) : S.accountImportBatches.get(target.dataset.source);
+        if (!batch) return;
         S.accountImport = batch.state;
-        if (batch.phase === "scan_complete") S.accountImportBatches.delete(target.dataset.source);
+        if (batch.phase === "scan_complete") S.accountImportBatches.delete(xhsTaskKey(batch));
         $("#account-import-progress-dialog").hidden = true;
         renderAccountImportProgress();
         return renderAccountImport();
@@ -7514,41 +8519,6 @@
         return;
       }
       case "triage-dismiss": dismissTriage(); return;
-      case "intake-local":
-        if (!$("#intake-file").files.length) return toast("请先选择本地文件");
-        try {
-          const files = Array.from($("#intake-file").files);
-          const style = $("#intake-style")?.value || "general";
-          const strength = $("#intake-strength")?.value || "standard";
-          const extraInstruction = $("#intake-extra-instruction")?.value?.trim() || "";
-          let successCount = 0;
-          for (const file of files) {
-            const params = new URLSearchParams({ summary_style: style, strength });
-            if (extraInstruction) params.set("extra_instruction", extraInstruction);
-            const res = await fetch(`${API}/imports/local-file?${params.toString()}`, {
-              method: "POST",
-              headers: { "X-File-Name": encodeURIComponent(file.name) },
-              body: file,
-            });
-            if (!res.ok) {
-              let msg = "上传失败";
-              try {
-                const errJson = await res.json();
-                const detail = Array.isArray(errJson?.detail)
-                  ? errJson.detail.map((item) => item?.msg || item?.message || (typeof item === "string" ? item : "")).filter(Boolean).join("；")
-                  : errJson?.detail;
-                msg = detail || errJson?.error || msg;
-              } catch(_) {}
-              throw new Error(msg);
-            }
-            successCount++;
-          }
-          trackUsage({ intake_local_file_submit: 1 });
-          $("#intake-local-count").textContent = `识别 ${successCount} 个`;
-          $("#intake-file").value = "";
-          await refresh("jobs");
-          return toast(`成功提交 ${successCount} 个文件`);
-        } catch (error) { return toast(`识别失败：${error.message}`); }
       /* 图二 */
       case "jobs-refresh": {
         const refreshed = await syncJobsAfterMutation({ quiet: true });
@@ -7588,12 +8558,20 @@
       }
       case "job-group-pause": {
         const key = target.dataset.groupKey;
-        if (!jobCollections().some((item) => item.key === key)) return;
+        if (jobsBatchBusy || !jobCollections().some((item) => item.key === key)) return;
+        jobsBatchBusy = true;
+        jobGroupBusyAction = { key, action: "pause" };
+        renderJobs();
         try {
           const result = await post(`/job-collections/${encodeURIComponent(key)}/pause`);
           await syncJobsAfterMutation();
           toast(`已暂停 ${result.paused} 项${result.skipped ? `，跳过 ${result.skipped} 项` : ""}`);
         } catch (error) { toast(error.message); }
+        finally {
+          jobsBatchBusy = false;
+          jobGroupBusyAction = null;
+          renderJobs();
+        }
         return;
       }
       case "job-group-delete": {
@@ -7604,11 +8582,20 @@
           `确认删除整个合集（${group.jobs.length} 项任务）？已生成的知识库内容与归档会保留`,
           "删除",
           async () => {
+            if (jobsBatchBusy) return;
+            jobsBatchBusy = true;
+            jobGroupBusyAction = { key, action: "delete" };
+            renderJobs();
             try {
               const result = await post(`/job-collections/${encodeURIComponent(key)}/delete`);
               await syncJobsAfterMutation();
               toast(`已删除 ${result.deleted} 项${result.cancelled ? `，其中 ${result.cancelled} 项先取消` : ""}`);
             } catch (error) { toast(error.message); }
+            finally {
+              jobsBatchBusy = false;
+              jobGroupBusyAction = null;
+              renderJobs();
+            }
           });
       }
       case "job-stage": {
@@ -7617,6 +8604,7 @@
         if (expandedJobs.has(id)) { expandedJobs.delete(id); return renderJobs(); }
         expandedJobs.add(id);
         if (jobEvents.has(id)) return renderJobs();
+        renderJobs();
         return loadJobStages(id);
       }
       case "job-open": {
@@ -7788,14 +8776,16 @@
         const ids = Array.from(S.selectedContents);
         if (!ids.length) return toast("请先勾选内容");
         return requestConfirmation(`确认将 ${ids.length} 条内容移入回收站？`, "移入回收站", async () => {
-          toast(`正在将 ${ids.length} 条内容移入回收站…`, { sticky: true });
-          const report = await runLibraryBatches(ids, (batchIds) =>
-            post("/contents/batch-delete", { ids: batchIds }));
-          S.selectedContents.clear();
-          report.failed.forEach((item) => S.selectedContents.add(item.id));
-          await Promise.all([refresh("history"), refresh("trash")]);
-          renderLibrary();
-          toast(`已移入回收站 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+          await withContentDeleteBusy(ids, $("#lib-delete-btn"), "删除中…", async () => {
+            toast(`正在将 ${ids.length} 条内容移入回收站…`, { sticky: true });
+            const report = await runLibraryBatches(ids, (batchIds) =>
+              post("/contents/batch-delete", { ids: batchIds }));
+            S.selectedContents.clear();
+            report.failed.forEach((item) => S.selectedContents.add(item.id));
+            await Promise.all([refresh("history"), refresh("trash")]);
+            renderLibrary();
+            toast(`已移入回收站 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+          });
         });
       }
       case "lib-group-create": {
@@ -7900,37 +8890,16 @@
         S.libMode = null; S.libModeKind = null; S.libModeTargetId = null; S.pickedContents.clear();
         return renderLibrary();
       case "lib-mode-add": {
+        if (S.libraryModeBusy) return;
         const ids = Array.from(S.pickedContents);
         if (!ids.length) return toast("请先选择内容");
         const isTag = S.libModeKind === "tag";
         const scopeId = S.libModeTargetId;
         const scopeName = (isTag ? S.tags : S.folders).find((item) => item.id === scopeId)?.name || "分组";
         const operation = isTag ? "add_tag" : "add_folder";
-        const report = await runLibraryBatches(ids, (batchIds) => post("/contents/batch-organize", {
-          ids: batchIds,
-          operation,
-          tag_id: isTag ? scopeId : undefined,
-          folder_ids: isTag ? [] : [scopeId],
-        }));
-        if (report.succeeded.length) {
-          trackUsage({ lib_batch_organize_submit: 1 });
-          await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
-        }
-        S.libMode = null; S.libModeKind = null; S.libModeTargetId = null;
-        S.pickedContents.clear();
-        report.failed.forEach((item) => S.pickedContents.add(item.id));
-        renderLibrary();
-        return toast(`已添加 ${report.succeeded.length} 条到「${scopeName}」，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
-      }
-      case "lib-mode-remove": {
-        const ids = Array.from(S.pickedContents);
-        if (!ids.length) return toast("请先选择内容");
-        const isTag = S.libModeKind === "tag";
-        const scopeId = S.libModeTargetId;
-        const scopeName = (isTag ? S.tags : S.folders).find((item) => item.id === scopeId)?.name || "分组";
-        const scopeKind = isTag ? "标签" : "收藏夹";
-        return requestConfirmation(`确认将 ${ids.length} 条内容从${scopeKind}「${scopeName}」移除？内容仍保留在总库。`, "移出分组", async () => {
-          const operation = isTag ? "remove_tag" : "remove_folder";
+        S.libraryModeBusy = true;
+        renderLibraryModeBar();
+        try {
           const report = await runLibraryBatches(ids, (batchIds) => post("/contents/batch-organize", {
             ids: batchIds,
             operation,
@@ -7941,11 +8910,49 @@
             trackUsage({ lib_batch_organize_submit: 1 });
             await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
           }
+          S.libMode = null; S.libModeKind = null; S.libModeTargetId = null;
           S.pickedContents.clear();
           report.failed.forEach((item) => S.pickedContents.add(item.id));
-          S.libMode = null; S.libModeKind = null; S.libModeTargetId = null;
           renderLibrary();
-          toast(`已从「${scopeName}」移出 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+          return toast(`已添加 ${report.succeeded.length} 条到「${scopeName}」，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+        } finally {
+          S.libraryModeBusy = false;
+          if (S.libMode) renderLibraryModeBar();
+        }
+      }
+      case "lib-mode-remove": {
+        if (S.libraryModeBusy) return;
+        const ids = Array.from(S.pickedContents);
+        if (!ids.length) return toast("请先选择内容");
+        const isTag = S.libModeKind === "tag";
+        const scopeId = S.libModeTargetId;
+        const scopeName = (isTag ? S.tags : S.folders).find((item) => item.id === scopeId)?.name || "分组";
+        const scopeKind = isTag ? "标签" : "收藏夹";
+        return requestConfirmation(`确认将 ${ids.length} 条内容从${scopeKind}「${scopeName}」移除？内容仍保留在总库。`, "移出分组", async () => {
+          if (S.libraryModeBusy) return;
+          S.libraryModeBusy = true;
+          renderLibraryModeBar();
+          try {
+            const operation = isTag ? "remove_tag" : "remove_folder";
+            const report = await runLibraryBatches(ids, (batchIds) => post("/contents/batch-organize", {
+              ids: batchIds,
+              operation,
+              tag_id: isTag ? scopeId : undefined,
+              folder_ids: isTag ? [] : [scopeId],
+            }));
+            if (report.succeeded.length) {
+              trackUsage({ lib_batch_organize_submit: 1 });
+              await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
+            }
+            S.pickedContents.clear();
+            report.failed.forEach((item) => S.pickedContents.add(item.id));
+            S.libMode = null; S.libModeKind = null; S.libModeTargetId = null;
+            renderLibrary();
+            toast(`已从「${scopeName}」移出 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+          } finally {
+            S.libraryModeBusy = false;
+            if (S.libMode) renderLibraryModeBar();
+          }
         });
       }
       case "ai-triage-open":
@@ -8103,17 +9110,24 @@
         return renderLibrary();
       case "trash-back": return go("library");
       case "job-embedding-retry": {
+        const id = target.dataset.id;
+        if (jobsBatchBusy || jobActionsInFlight.has(id)) return;
+        jobActionsInFlight.set(id, "提交中…");
+        renderJobs();
         try {
-          await post(`/jobs/${target.dataset.id}/embedding/retry`, {});
+          await post(`/jobs/${id}/embedding/retry`, {});
           await refresh("jobs");
           toast("已重新提交嵌入");
         } catch (error) {
           toast(error.message);
+        } finally {
+          jobActionsInFlight.delete(id);
+          renderJobs();
         }
         return;
       }
       case "trash-restore-all": {
-        if (S.trashBusyAction || !(S.trash || []).length) return;
+        if (S.trashBusyAction || S.trashBusyItem || !(S.trash || []).length) return;
         S.trashBusyAction = "restore";
         renderTrash();
         try {
@@ -8131,9 +9145,9 @@
         return;
       }
       case "trash-purge-all": {
-        if (S.trashBusyAction || !(S.trash || []).length) return;
+        if (S.trashBusyAction || S.trashBusyItem || !(S.trash || []).length) return;
         return requestConfirmation("确认彻底删除回收站全部内容？对应归档文件也会一并删除，且无法恢复", "全部删除", async () => {
-          if (S.trashBusyAction) return;
+          if (S.trashBusyAction || S.trashBusyItem) return;
           S.trashBusyAction = "purge";
           renderTrash();
           try {
@@ -8151,22 +9165,28 @@
         });
       }
       case "trash-restore": {
-        try {
-          await post(`/contents/${target.dataset.id}/restore`, {});
-          await Promise.all([refresh("history"), refresh("trash")]);
-          renderTrash(); toast("已恢复");
-        } catch (error) { toast(error.message); }
+        const id = target.dataset.id;
+        await withTrashItemBusy(id, "restore", async () => {
+          try {
+            await post(`/contents/${id}/restore`, {});
+            await Promise.all([refresh("history"), refresh("trash")]);
+            toast("已恢复");
+          } catch (error) { toast(error.message); }
+        });
         return;
       }
       case "trash-purge": {
+        if (S.trashBusyAction || S.trashBusyItem) return;
         const id = target.dataset.id;
         const title = contentOf((S.trash || []).find((item) => idOf(item) === id))?.title || "这条内容";
         return requestConfirmation(`确认彻底删除「${title}」？归档文件也会一并删除，且无法恢复`, "彻底删除", async () => {
-          try {
-            await del(`/contents/${id}/purge`);
-            await Promise.all([refresh("history"), refresh("trash")]);
-            renderTrash(); toast("已彻底删除");
-          } catch (error) { toast(error.message); }
+          await withTrashItemBusy(id, "purge", async () => {
+            try {
+              await del(`/contents/${id}/purge`);
+              await Promise.all([refresh("history"), refresh("trash")]);
+              toast("已彻底删除");
+            } catch (error) { toast(error.message); }
+          });
         });
       }
       case "tag-delete": case "folder-delete": {
@@ -8186,7 +9206,7 @@
         return openPopmenu(target, [
           { label: "打开内容", act: "tile-open", arg: target.dataset.contentId },
           { label: "选择分组", act: "tile-edit-groups", arg: target.dataset.contentId },
-          ...(currentSingleGroup() ? [{ label: "移出当前分组", act: "tile-remove-current", arg: target.dataset.contentId }] : []),
+          ...(currentSingleGroup() ? [{ label: S.currentGroupRemoving ? "移出中…" : "移出当前分组", act: "tile-remove-current", arg: target.dataset.contentId, disabled: S.currentGroupRemoving }] : []),
           { label: "复制来源链接", act: "tile-copy", arg: target.dataset.contentId },
           { label: "删除", act: "tile-delete", arg: target.dataset.contentId },
         ]);
@@ -8210,17 +9230,21 @@
         }
         return;
       }
-      case "tile-delete":
+      case "tile-delete": {
+        const deletedId = target.dataset.arg;
         return requestConfirmation("确认移入回收站？", "移入回收站", async () => {
-          try {
-            await del(`/contents/${target.dataset.arg}`);
-            S.selectedContents.delete(target.dataset.arg);
-            S.pickedContents.delete(target.dataset.arg);
-            await refresh("history");
-            renderLibrary();
-            toast("已移入回收站");
-          } catch (error) { toast(error.message); }
+          await withContentDeleteBusy([deletedId], target, "删除中…", async () => {
+            try {
+              await del(`/contents/${deletedId}`);
+              S.selectedContents.delete(deletedId);
+              S.pickedContents.delete(deletedId);
+              await refresh("history");
+              renderLibrary();
+              toast("已移入回收站");
+            } catch (error) { toast(error.message); }
+          });
         });
+      }
       /* 图四 */
       case "answer-sources": {
         const ids = sourceRefs.get(target.dataset.sourceKey) || [];
@@ -8258,12 +9282,19 @@
       case "ask-collapse": return setAskState("collapsed");
       case "ask-open-settings": return go("settings");
       case "ask-new":
+        if (S.askCreating) return;
+        S.askCreating = true;
+        renderAsk();
         try {
           const session = await post("/ask/sessions", { title: "新会话", scope: scopePayload() });
           S.sessionId = session.id; S.sessionDetail = null; S.lastQueryId = null;
           $("#ask-talk-head").textContent = "今天 · 新会话";
           renderAskStream(); await refresh("sessions"); renderAsk(); toast("已创建新会话");
         } catch (error) { toast(error.message); }
+        finally {
+          S.askCreating = false;
+          if (S.route === "ask") renderAsk();
+        }
         return;
       case "ask-send": return askSend();
       case "ask-clear": $("#ask-input").value = ""; return;
@@ -8282,33 +9313,25 @@
       case "ask-apply": {
         S.applied = { kind: S.scopeKind, tags: new Set(S.scopeTags),
           folders: new Set(S.scopeFolders), contents: new Set(S.scopeContents) };
-        const label = ({ all: "全库", tag: "标签", folder: "收藏夹" })[S.scopeKind];
         const n = S.applied.contents.size;
-        let total = S.history.length;
-        if (!n && S.applied.kind === "tag" && S.applied.tags.size) {
-          total = scopeEntries({ kind: "tag", id: Array.from(S.applied.tags)[0] }).length;
-        } else if (!n && S.applied.kind === "folder") {
-          total = S.applied.folders.size
-            ? scopeEntries({ kind: "folder", id: Array.from(S.applied.folders)[0] }).length
-            : S.history.filter((entry) => Boolean(contentOf(entry).favorite)).length;
-        }
-        $("#ask-scope-note").textContent = n
-          ? `范围已设为「${label}」· 已选 ${n} 条内容`
-          : `范围已设为「${label}」· ${total} 条内容`;
+        updateScopeSummary();
         return toast(n ? `已应用 ${n} 条内容` : "范围已应用");
       }
       case "ask-session-archive": {
         const id = target.dataset.sessionId;
-        try {
-          await api(`/ask/sessions/${encodeURIComponent(id)}/archive?archived=true`, { method: "PUT" });
-          if (S.sessionId === id) {
-            S.sessionId = null;
-            S.sessionDetail = null;
-            renderAskStream();
-          }
-          await refresh("sessions");
-          renderAsk();
-        } catch (error) { toast(error.message); }
+        await withAskSessionBusy(id, "archive", async () => {
+          try {
+            await api(`/ask/sessions/${encodeURIComponent(id)}/archive?archived=true`, { method: "PUT" });
+            if (S.sessionId === id) {
+              S.sessionId = null;
+              S.sessionDetail = null;
+              renderAskStream();
+            }
+            await refresh("sessions");
+            renderAsk();
+            toast("已归档");
+          } catch (error) { toast(error.message); }
+        });
         return;
       }
       case "ask-archive-open":
@@ -8318,18 +9341,37 @@
         $("#ask-archive-dialog").hidden = true;
         return;
       case "ask-archive-restore":
-        try {
-          await api(`/ask/sessions/${encodeURIComponent(target.dataset.sessionId)}/archive?archived=false`, { method: "PUT" });
-          await refresh("sessions");
-          await renderArchivedSessions();
-        } catch (error) { toast(error.message); }
+        await withAskSessionBusy(target.dataset.sessionId, "restore", async () => {
+          try {
+            await api(`/ask/sessions/${encodeURIComponent(target.dataset.sessionId)}/archive?archived=false`, { method: "PUT" });
+            await refresh("sessions");
+            await renderArchivedSessions();
+          } catch (error) { toast(error.message); }
+        });
         return;
       case "ask-archive-delete":
         return requestConfirmation("确认删除这个会话？删除后无法恢复。", "删除", async () => {
+          await withAskSessionBusy(target.dataset.sessionId, "delete", async () => {
+            try {
+              await del(`/ask/sessions/${encodeURIComponent(target.dataset.sessionId)}`);
+              await renderArchivedSessions();
+            } catch (error) { toast(error.message); }
+          });
+        });
+      case "ask-archive-delete-all":
+        if (S.askArchiveDeletingAll || !(S.askArchivedSessions || []).length) return;
+        return requestConfirmation("确认删除全部已归档会话？删除后无法恢复。", "全部删除", async () => {
+          S.askArchiveDeletingAll = true;
+          renderArchivedSessionsList(S.askArchivedSessions || []);
           try {
-            await del(`/ask/sessions/${encodeURIComponent(target.dataset.sessionId)}`);
+            await del("/ask/sessions/archived");
             await renderArchivedSessions();
-          } catch (error) { toast(error.message); }
+          } catch (error) {
+            toast(error.message);
+          } finally {
+            S.askArchiveDeletingAll = false;
+            if (!$("#ask-archive-dialog").hidden) renderArchivedSessionsList(S.askArchivedSessions || []);
+          }
         });
       case "scope-back":
         S.scopeLevel = null;
@@ -8452,6 +9494,9 @@
                 "检索与重排配置已就绪，是否立即启用 AI 问答并为已有归档补建嵌入索引？",
                 "启用并补建",
                 async () => {
+                  if (S.settingsBusyActions.has("ask-index-backfill")) return;
+                  S.settingsBusyActions.add("ask-index-backfill");
+                  if (S.route === "settings") syncSettingsActionState($("#set-pane"));
                   try {
                     await post("/ask/index/backfill", {});
                     S.askIndexStatus = await api("/ask/index/status").catch(() => null);
@@ -8459,6 +9504,10 @@
                     await renderSettingsPane();
                     toast("已启用 AI 问答并在后台补建索引");
                   } catch (error) { toast(error.message); }
+                  finally {
+                    S.settingsBusyActions.delete("ask-index-backfill");
+                    if (S.route === "settings") syncSettingsActionState($("#set-pane"));
+                  }
                 },
               );
             }
@@ -8558,11 +9607,18 @@
         const id = select.value;
         const label = select.selectedOptions[0]?.textContent || id;
         return requestConfirmation(`移除「${label}」？再次使用时需要重新下载。`, "移除", async () => {
+          if (S.asrRemoving) return;
+          S.asrRemoving = true;
+          if (S.route === "settings") renderSettingsPane();
           try {
             await del(`/asr/local-models/${encodeURIComponent(id)}`);
             await refresh("settings");
             await loadAsrLocalModels();
           } catch (error) { toast(error.message); }
+          finally {
+            S.asrRemoving = false;
+            if (S.route === "settings") renderSettingsPane();
+          }
         });
       }
       case "asr-retry":
@@ -8603,24 +9659,30 @@
         return;
       }
       case "settings-back":
-        S.setupGuideOrigin = false;
         return go(S.settingsReturnRoute || "intake");
       case "conn-toggle": {
         const platform = target.dataset.platform;
+        if (S.platformConnectionBusy.has(platform)) return;
+        S.platformConnectionBusy.add(platform);
         try {
-          if (target.dataset.on === "true") await del(`/platform-connections/${platform}`);
-          else if (platform === "xiaohongshu") {
-            await connectXiaohongshu();
-            renderSettingsPane();
-            return;
-          } else if (platform === "bilibili") {
-            trackUsage({ platform_connect_bilibili_count: 1 });
-            return openBilibiliQrDialog();
-          } else {
-            await post(`/platform-connections/${platform}/connect`, {});
-          }
-          await refresh("connections"); renderSettingsPane(); toast("连接状态已更新");
-        } catch (error) { toast(error.message); }
+          try {
+            if (target.dataset.on === "true") await del(`/platform-connections/${platform}`);
+            else if (platform === "xiaohongshu") {
+              await connectXiaohongshu();
+              renderSettingsPane();
+              return;
+            } else if (platform === "bilibili") {
+              trackUsage({ platform_connect_bilibili_count: 1 });
+              return await openBilibiliQrDialog();
+            } else {
+              await post(`/platform-connections/${platform}/connect`, {});
+            }
+            await refresh("connections"); renderSettingsPane(); toast("连接状态已更新");
+          } catch (error) { toast(error.message); }
+        } finally {
+          S.platformConnectionBusy.delete(platform);
+          if (S.route === "settings") renderSettingsPane();
+        }
         return;
       }
       case "bili-qr-close":
@@ -8698,24 +9760,35 @@
         }
         catch (error) { toast(`复制正文失败：${error.message}`); }
         return;
-      case "doc-export": return $("#export-sheet").hidden ? openSheet(target) : closeSheet();
-      case "doc-delete":
+      case "doc-export": {
+        if (!$("#export-sheet").hidden) return closeSheet();
+        openSheet(target);
+        renderExportSubmitButton();
+        return;
+      }
+      case "doc-delete": {
+        const deletedId = S.contentId;
+        if (!deletedId) return;
         return requestConfirmation("确认删除这条内容？", "删除", async () => {
-          const deletedId = S.contentId;
-          try {
-            await del(`/contents/${deletedId}`);
-            S.selectedContents.delete(deletedId);
-            S.pickedContents.delete(deletedId);
-            S.contentId = null;
-            S.content = null;
-            const url = new URL(window.location.href);
-            url.searchParams.delete("content_id");
-            window.history.replaceState({}, "", url);
-            await refresh("history");
-            toast("已删除");
-            go("library");
-          } catch (error) { toast(error.message); }
+          await withContentDeleteBusy([deletedId], target, null, async () => {
+            try {
+              await del(`/contents/${deletedId}`);
+              S.selectedContents.delete(deletedId);
+              S.pickedContents.delete(deletedId);
+              await refresh("history");
+              toast("已删除");
+              if (S.contentId === deletedId) {
+                S.contentId = null;
+                S.content = null;
+                const url = new URL(window.location.href);
+                url.searchParams.delete("content_id");
+                window.history.replaceState({}, "", url);
+                go("library");
+              }
+            } catch (error) { toast(error.message); }
+          });
         });
+      }
       case "doc-more": return openPopmenu(target, [
         { label: "复制来源链接", act: "doc-copy-link" },
         { label: "查看版本", act: "doc-versions" },
@@ -8745,8 +9818,14 @@
         ? S.versions.map((version, index) => ({ label: `v${version.version_number}`, act: "doc-version-pick", arg: String(index) }))
         : [{ label: "仅有一个版本", act: "noop" }]);
       case "doc-theme": {
-        const next = document.documentElement.dataset.theme === "night" ? "light" : "night";
-        document.documentElement.dataset.theme = next;
+        const next = S.uiTheme === "night" ? "light" : "night";
+        applyUiTheme(next);
+        return toast(`已切换为${next === "night" ? "深色" : "浅色"}`);
+      }
+      case "ui-theme-set": {
+        const next = target.dataset.theme === "night" ? "night" : "light";
+        applyUiTheme(next);
+        renderSettingsPane();
         return toast(`已切换为${next === "night" ? "深色" : "浅色"}`);
       }
       case "ui-skin-set": {
@@ -8767,6 +9846,9 @@
         return;
       }
       case "doc-save-tags": {
+        const targetContentId = S.contentId;
+        if (!targetContentId) return;
+        return withButtonBusy(`doc-save-tags:${targetContentId}`, target, "保存中…", async () => {
         const rawNames = ($("#doc-tag-input")?.value || "").split(/[,，]/).map((v) => v.trim()).filter((v) => v && v !== "未分类");
         const seenNames = new Set();
         const names = [];
@@ -8798,29 +9880,34 @@
             }
             if (tag?.id && !tagIds.includes(tag.id)) tagIds.push(tag.id);
           }
-          const updated = await patch(`/contents/${S.contentId}`, {
+          const updated = await patch(`/contents/${targetContentId}`, {
             tag_ids: tagIds,
             category: names[0] || "未分类",
           });
-          if (S.content) {
-            S.content.category = updated?.category ?? (names[0] || "未分类");
-            S.content.tag_ids = updated?.tag_ids ?? tagIds;
-            S.content.tag_names = updated?.tag_names ?? names;
-          }
-          const historyEntry = S.history.find((item) => idOf(item) === S.contentId);
+          const nextContent = updated || {
+            category: names[0] || "未分类", tag_ids: tagIds, tag_names: names,
+          };
+          const historyEntry = S.history.find((item) => idOf(item) === targetContentId);
           if (historyEntry) {
             const c = contentOf(historyEntry);
-            c.category = S.content.category;
-            c.tag_ids = [...S.content.tag_ids];
-            c.tag_names = [...S.content.tag_names];
+            c.category = nextContent.category;
+            c.tag_ids = [...(nextContent.tag_ids || tagIds)];
+            c.tag_names = [...(nextContent.tag_names || names)];
           }
           try { S.tags = await api("/tags"); } catch (_) { S.tags = allTags; }
-          $("#doc-tag-editor").hidden = true;
-          renderContentBody();
+          if (S.contentId === targetContentId) {
+            if (S.content) {
+              S.content.category = nextContent.category;
+              S.content.tag_ids = [...(nextContent.tag_ids || tagIds)];
+              S.content.tag_names = [...(nextContent.tag_names || names)];
+            }
+            $("#doc-tag-editor").hidden = true;
+            renderContentBody();
+          }
           renderLibrary();
           toast("已保存");
         } catch (error) { toast(humanizeApiError(error.message)); }
-        return;
+        });
       }
       case "doc-edit": {
         S.editing = !S.editing;
@@ -8857,23 +9944,35 @@
         return;
       }
       case "doc-save": {
+        const targetContentId = S.contentId;
+        if (!targetContentId) return;
+        return withButtonBusy(`doc-save:${targetContentId}`, target, "保存中…", async () => {
         const value = String($("#doc-intro-input")?.value || "").trim().slice(0, MAX_INTRODUCTION_CHARS);
         try {
-          const updated = await patch(`/contents/${S.contentId}`, { introduction: value });
+          const updated = await patch(`/contents/${targetContentId}`, { introduction: value });
           const nextIntro = updated?.introduction ?? value;
-          if (S.content) S.content.introduction = nextIntro;
-          const historyEntry = S.history.find((item) => idOf(item) === S.contentId);
+          const historyEntry = S.history.find((item) => idOf(item) === targetContentId);
           if (historyEntry) contentOf(historyEntry).introduction = nextIntro;
-          S.editing = false; renderContentBody(); toast("已保存");
+          if (S.contentId === targetContentId) {
+            if (S.content) S.content.introduction = nextIntro;
+            S.editing = false;
+            renderContentBody();
+          }
+          renderLibrary();
+          toast("已保存");
         } catch (error) { toast(humanizeApiError(error.message)); }
-        return;
+        });
       }
       case "doc-intro-regen": {
         if (S.introRegenerating || !S.contentId) return;
         const contentId = S.contentId;
         const regenBtn = $("#doc-intro-regen-btn");
         S.introRegenerating = true;
-        if (regenBtn) regenBtn.disabled = true;
+        if (regenBtn) {
+          regenBtn.disabled = true;
+          regenBtn.dataset.tip = "生成中…";
+          regenBtn.setAttribute("aria-label", "生成中…");
+        }
         try {
           const versionId = S.versions[S.versionIndex]?.id || null;
           const updated = await post(`/contents/${contentId}/introduction/regenerate`, { version_id: versionId });
@@ -9006,6 +10105,7 @@
     });
     /* 等待中的任务可拖拽换位：只改队列顺序，不改任务状态。 */
     document.addEventListener("dragstart", (event) => {
+      if (queueMoveBusy) { event.preventDefault(); return; }
       const card = event.target.closest?.("[data-drag-job]");
       if (!card) return;
       dragJobId = card.dataset.dragJob;
@@ -9017,8 +10117,15 @@
       dragJobId = null;
       $$("#jobs-list .is-dragging, #jobs-list .is-drop-target").forEach((el) =>
         el.classList.remove("is-dragging", "is-drop-target"));
+      $("#intake-drop")?.classList.remove("is-drag-over");
     });
     document.addEventListener("dragover", (event) => {
+      const dropzone = event.target.closest?.("#intake-drop");
+      if (dropzone && Array.from(event.dataTransfer?.types || []).includes("Files")) {
+        event.preventDefault();
+        dropzone.classList.add("is-drag-over");
+        return;
+      }
       const card = event.target.closest?.("[data-drag-job]");
       if (!dragJobId || !card || card.dataset.dragJob === dragJobId) return;
       event.preventDefault();
@@ -9026,24 +10133,51 @@
       card.classList.add("is-drop-target");
     });
     document.addEventListener("drop", async (event) => {
+      const dropzone = event.target.closest?.("#intake-drop");
+      if (dropzone) {
+        event.preventDefault();
+        dropzone.classList.remove("is-drag-over");
+        if (S.localUploading || !event.dataTransfer?.files?.length) return;
+        const transfer = new DataTransfer();
+        Array.from(event.dataTransfer.files).forEach((file) => transfer.items.add(file));
+        $("#intake-file").files = transfer.files;
+        renderLocalFileList();
+        return renderIntakeControls();
+      }
+      if (queueMoveBusy) return;
       const card = event.target.closest?.("[data-drag-job]");
       if (!dragJobId || !card || card.dataset.dragJob === dragJobId) return;
       event.preventDefault();
       const moving = dragJobId;
       dragJobId = null;
-      const ids = $$("#jobs-list [data-drag-job]").map((el) => el.dataset.dragJob);
-      const target = ids.indexOf(card.dataset.dragJob);
+      const visibleIds = $$("#jobs-list [data-drag-job]").map((el) => el.dataset.dragJob);
+      const target = Array.isArray(S.queue?.items)
+        ? S.queue.items.findIndex((item) => String(item.job_id || item.id) === String(card.dataset.dragJob))
+        : visibleIds.indexOf(card.dataset.dragJob);
       if (target < 0) return;
+      queueMoveBusy = true;
+      renderJobs();
       try {
         await post("/queue/move", { job_id: moving, target_index: target });
         await syncJobsAfterMutation();
       } catch (error) { toast(`调整顺序失败：${error.message}`); }
+      finally {
+        queueMoveBusy = false;
+        renderJobs();
+      }
     });
     document.addEventListener("click", async (event) => {
       const target = event.target;
       const action = target.closest?.("[data-act]");
       if (["ai-triage-scope-item", "ai-triage-cand-toggle", "ai-triage-item-pick", "ai-triage-scope-filter"]
         .includes(action?.dataset?.act)) return;
+      const candidateCard = !action && !target.closest?.("input, textarea, select, button, a, label")
+        ? target.closest?.("[data-ai-triage-candidate-card]") : null;
+      if (candidateCard && !candidateCard.classList.contains("is-editing")) {
+        const candidateId = candidateCard.dataset.aiTriageCandidateCard;
+        const candidate = aiTriageCurrentDraft()?.candidates.find((item) => item.id === candidateId);
+        if (candidate) return setAiTriageCandidateSelected(candidateId, !candidate.selected);
+      }
       if (S.libGroupMenu && !target.closest?.(".lib-group-filter")) closeLibraryGroupMenu();
       if (S.libFilterOpen && !target.closest?.(".lib-filter-anchor")) closeLibraryFilterPanel();
       if (!target.closest?.(".model-picker")) closeAllModelCandidates();
@@ -9081,7 +10215,17 @@
         return renderJobs();
       }
       const section = target.closest?.(".set-nav__item[data-section]");
-      if (section) { S.settingsSection = section.dataset.section; return renderSettingsPane(); }
+      if (section) {
+        if (section.dataset.section === S.settingsSection) return;
+        const changeSection = () => { S.settingsSection = section.dataset.section; return renderSettingsPane(); };
+        if (settingsFormIsDirty()) {
+          return requestSettingsDiscard(() => {
+            S.settingsFormSnapshot = currentSettingsFormSnapshot();
+            changeSection();
+          });
+        }
+        return changeSection();
+      }
       const kind = target.closest?.("[data-scope-kind]");
       if (kind) {
         S.scopeKind = kind.dataset.scopeKind;
@@ -9190,6 +10334,10 @@
     });
     document.addEventListener("change", (event) => {
       const target = event.target;
+      if (target.id === "intake-file") {
+        renderLocalFileList();
+        return renderIntakeControls();
+      }
       const groupPickId = target.dataset?.groupPickId;
       if (groupPickId && S.groupPick) {
         const selected = S.groupPick.kind === "tag" ? S.groupPick.tagIds : S.groupPick.folderIds;
@@ -9272,6 +10420,7 @@
       }
       if (target.id === "intake-file") {
         $("#intake-local-count").textContent = `识别 ${target.files.length} 个`;
+        renderIntakeControls();
       }
       if (target.name === "export-where") {
         const row = $("#export-path-row");
@@ -9340,6 +10489,31 @@
       if (event.target.closest?.('[data-act="model-candidate"]')) event.preventDefault();
     });
     document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !$("#xhs-import-reminder").hidden) {
+        event.preventDefault();
+        closeXhsImportReminder();
+        return;
+      }
+      if (event.key === "Escape" && !$("#account-import-close-confirm").hidden) {
+        event.preventDefault();
+        $("#account-import-close-confirm").hidden = true;
+        return;
+      }
+      if (event.key === "Escape" && !$("#account-import-progress-dialog").hidden) {
+        event.preventDefault();
+        $("#account-import-progress-close").click();
+        return;
+      }
+      if (event.key === "Escape" && !$("#account-import-modal").hidden) {
+        event.preventDefault();
+        const state = S.accountImport;
+        const batch = state && (S.accountImportBatches.get(state.source)
+          || S.accountImportBatches.get(`${state.source}:import`));
+        if (state && (state.submitting || state.step === "scanning" || batch?.phase === "scanning"))
+          backgroundAccountImport();
+        else closeAccountImport();
+        return;
+      }
       if (event.target.id === "ai-triage-create-name" && event.key === "Enter") {
         event.preventDefault();
         return aiTriageCreateGroup();
@@ -9437,10 +10611,6 @@
         closeModelCandidates(modelPicker);
         return;
       }
-      if (event.key === "Escape" && !$("#account-import-progress-dialog").hidden) {
-        $("#account-import-progress-close").click();
-        return;
-      }
       if (event.key === "Escape") { closeAccountImport(); closeSheet(); closePopmenu(); closeRestyle(); closeConfirmation(); dismissTriage(); hideTip(); }
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && S.route === "ask") askSend();
     });
@@ -9469,6 +10639,7 @@
   /* ------------------------- 启动 ------------------------- */
   async function boot() {
     applyUiSkin(S.uiSkin);
+    applyUiTheme(S.uiTheme);
     initTooltip();
     bindEvents();
     ["intake-style", "intake-strength", "restyle-style", "restyle-strength"]
@@ -9479,6 +10650,7 @@
     $("#export-path-row").hidden = false;
     try {
       const [health, meta] = await Promise.all([api("/health", { absolute: true }), api("/api/v1/meta", { absolute: true })]);
+      S.appMeta = meta;
       // 11-25 R18：占位符未被替换说明脚本没有经过服务端注入，按版本不一致处理。
       if (health.api_contract_version === CONTRACT) {
         console.info("[boot] 本地服务已连接", meta.version);

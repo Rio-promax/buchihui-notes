@@ -19,6 +19,13 @@ def make_client(tmp_path: Path) -> tuple[TestClient, Path]:
 
 
 def create_job(client: TestClient, title: str = "含有用户内容的标题") -> tuple[str, str]:
+    store = client.app.state.store
+    if not store.get_setting("summary_api_url"):
+        store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    if not store.get_setting("summary_model"):
+        store.set_setting("summary_model", "test-model")
+    if not store.get_secret_setting("summary_api_key", purpose="summary API Key"):
+        store.set_secret_setting("summary_api_key", "test-key", purpose="summary API Key")
     content = client.post(
         "/api/v1/contents",
         json={
@@ -81,12 +88,14 @@ def test_backup_redacts_secrets_and_restores_library(
         lambda value, *, purpose: "do-not-export-this",
     )
     client, archive_root = make_client(tmp_path)
-    content_id, _job_id = create_job(client, "可备份内容")
-    client.app.state.store.set_setting("archive_root", str(archive_root))
-    client.app.state.store.set_setting("summary_template", "general")
+    client.app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    client.app.state.store.set_setting("summary_model", "test-model")
     client.app.state.store.set_secret_setting(
         "summary_api_key", "do-not-export-this", purpose="summary API Key"
     )
+    content_id, _job_id = create_job(client, "可备份内容")
+    client.app.state.store.set_setting("archive_root", str(archive_root))
+    client.app.state.store.set_setting("summary_template", "general")
 
     store = client.app.state.store
     content = store.get_content(content_id)
@@ -147,8 +156,12 @@ def test_backup_redacts_secrets_and_restores_library(
     assert restored.status_code == 200
     restored_payload = restored.json()
     assert restored_payload["restored_content_count"] >= 1
-    assert restored_payload["ask_index_backfill"]["indexed"] == 1
-    assert restored_payload["ask_index_coverage"] == {
+    assert restored_payload["ask_index_backfill"] == {
+        "indexed": 0, "partial": 0, "failed": 0, "deleted": 0,
+    }
+    assert restored_payload["ask_index_backfill_status"] in {"scheduled", "running"}
+    restore_client.app.state.ask_index_backfill_future.result(timeout=10)
+    assert restore_client.app.state.ask_index.coverage_snapshot() == {
         "total_completed": 1,
         "indexed": 1,
         "partial": 0,

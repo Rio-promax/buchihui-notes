@@ -8,10 +8,11 @@ import logging
 import math
 import re
 import struct
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from time import monotonic
 from typing import Any, Callable, Literal
 
@@ -43,6 +44,7 @@ MAX_BOUNDARY_SECONDS_PER_CONTENT = 20
 MAX_BOUNDARY_OUTPUT_TOKENS = 128
 MAX_BOUNDARY_INPUT_BYTES_PER_CALL = 10000
 EMBEDDING_CONTEXT_LIMIT_TOKENS = 32768
+_INTERNAL_TRACE_KEY = "_ask_index_internal"
 
 _PROFILE_CONFIG = {
     "engine": "sqlite-fts5-trigram",
@@ -55,6 +57,40 @@ _PROFILE_CONFIG = {
 def _chunked(values: list[str] | tuple[str, ...], size: int = _SQLITE_ID_CHUNK_SIZE) -> list[tuple[str, ...]]:
     unique = list(dict.fromkeys(values))
     return [tuple(unique[i : i + size]) for i in range(0, len(unique), size)]
+
+
+def _trace_metadata(
+    trace: list[dict[str, Any]] | None, name: str,
+) -> dict[str, Any] | None:
+    if not trace:
+        return None
+    return next(
+        (
+            item
+            for item in trace
+            if isinstance(item, dict) and item.get(_INTERNAL_TRACE_KEY) == name
+        ),
+        None,
+    )
+
+
+def _set_trace_metadata(
+    trace: list[dict[str, Any]] | None, name: str, values: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    result = [
+        item for item in trace or []
+        if not isinstance(item, dict) or item.get(_INTERNAL_TRACE_KEY) != name
+    ]
+    if values is not None:
+        result.append({_INTERNAL_TRACE_KEY: name, **values})
+    return result
+
+
+def _public_chunking_trace(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        item for item in trace
+        if not isinstance(item, dict) or _INTERNAL_TRACE_KEY not in item
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +106,7 @@ class AskIndexResult:
     chunking_calls: int = 0
     chunking_input_bytes: int = 0
     chunking_output_tokens: int | None = None
+    needs_backfill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +135,12 @@ class AskIndex:
     ) -> None:
         self.store = store
         self.archive_root = Path(archive_root).expanduser().resolve()
-        self._lock = RLock()
+        self._content_locks = tuple(RLock() for _ in range(64))
+        self._generation_lock = RLock()
+        self._content_generations: dict[str, int] = {}
+        self._write_condition = Condition(RLock())
+        self._restore_in_progress = False
+        self._active_write_transactions = 0
         self._embedding_backend = embedding_backend
         self._chunk_boundary_proposer = chunk_boundary_proposer
         self.chunking_model = chunking_model.strip() if chunking_model else None
@@ -170,6 +212,60 @@ class AskIndex:
                 self._install_vector_store()
             except AskEmbeddingUnavailableError as error:
                 self._vector_setup_error = error
+
+    def _content_lock(self, content_id: str) -> RLock:
+        return self._content_locks[hash(content_id) % len(self._content_locks)]
+
+    def _next_generation(self, content_id: str) -> int | None:
+        with self._write_condition:
+            if self._restore_in_progress:
+                return None
+            with self._generation_lock:
+                generation = self._content_generations.get(content_id, 0) + 1
+                self._content_generations[content_id] = generation
+                return generation
+
+    @contextmanager
+    def _write_transaction(self):
+        with self._write_condition:
+            while self._restore_in_progress:
+                self._write_condition.wait()
+            self._active_write_transactions += 1
+        try:
+            with self.store.session_factory.begin() as session:
+                yield session
+        finally:
+            with self._write_condition:
+                self._active_write_transactions -= 1
+                if self._active_write_transactions == 0:
+                    self._write_condition.notify_all()
+
+    def begin_restore(self) -> None:
+        """Invalidate old index work and wait for admitted writes before snapshot replacement."""
+        with self._write_condition:
+            if self._restore_in_progress:
+                raise RuntimeError("backup_restore_already_in_progress")
+            self._restore_in_progress = True
+            with self._generation_lock:
+                for content_id, generation in list(self._content_generations.items()):
+                    self._content_generations[content_id] = generation + 1
+            while self._active_write_transactions:
+                self._write_condition.wait()
+
+    def end_restore(self) -> None:
+        with self._write_condition:
+            self._restore_in_progress = False
+            self._write_condition.notify_all()
+
+    def _generation_is_current(self, content_id: str, generation: int) -> bool:
+        with self._generation_lock:
+            return self._content_generations.get(content_id) == generation
+
+    def _is_live_generation(self, session, content_id: str, generation: int) -> bool:
+        if not self._generation_is_current(content_id, generation):
+            return False
+        content = session.get(ContentRow, content_id)
+        return content is not None and content.deleted_at is None
 
     @property
     def vector_configured(self) -> bool:
@@ -282,102 +378,103 @@ class AskIndex:
         force_rechunk: bool = False,
     ) -> AskIndexResult:
         """Index one completed archive; never alter its source files."""
-
-        with self._lock:
-            with self.store.session_factory() as session:
-                content = session.get(ContentRow, content_id)
-                if content is None:
-                    return AskIndexResult(content_id, "failed", 0, "", "content_missing")
-                if content.deleted_at is not None:
-                    return self._mark_deleted(content_id)
-
-            try:
-                requested_path = archive_path
-                while True:
-                    had_completed_job, latest_path = self._latest_completed_archive(content_id)
-                    if had_completed_job:
-                        if latest_path is None:
-                            return self._mark_failed(content_id, "completed_archive_missing")
-                        requested_path = latest_path
-                    path = self._resolve_archive(requested_path)
-                    source_units = self._read_spans(path, content_id, summary_text)
-
-                    has_completed_job_after_read, latest_path_after_read = (
-                        self._latest_completed_archive(content_id)
-                    )
-                    if has_completed_job_after_read:
-                        if latest_path_after_read is None:
-                            return self._mark_failed(content_id, "completed_archive_missing")
-                        latest_path_after_read = self._resolve_archive(latest_path_after_read)
-                        if latest_path_after_read != path:
-                            requested_path = latest_path_after_read
-                            continue
-                    elif had_completed_job:
-                        return self._mark_failed(content_id, "completed_archive_missing")
-                    break
-            except _ArchiveIndexError as error:
-                return self._mark_failed(content_id, error.code)
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-                logger.warning("Q&A index archive could not be read for %s: %s", content_id, error)
-                return self._mark_failed(content_id, "archive_invalid")
-
-            input_hash = _stable_hash(source_units)
-            cached = None if force_rechunk else self._cached_chunking(content_id, input_hash)
-            if cached is None:
-                spans, chunking = self._build_chunks(source_units, content_id)
-            else:
-                spans, chunking = cached
-            source_hash = _stable_hash(spans)
-            status = (
-                "indexed"
-                if any(span["source_kind"] != "summary" for span in spans)
-                else "partial"
+        generation = self._next_generation(content_id)
+        if generation is None:
+            return AskIndexResult(
+                content_id, "pending", 0, "", "index_restore_in_progress",
             )
-            if not spans:
-                return self._mark_failed(content_id, "no_searchable_source")
+        with self.store.session_factory() as session:
+            content = session.get(ContentRow, content_id)
+            if content is None:
+                return AskIndexResult(content_id, "failed", 0, "", "content_missing")
+            if content.deleted_at is not None:
+                return AskIndexResult(content_id, "deleted", 0, "")
 
-            with self.store.session_factory() as session:
+        archive_version_signature = None
+        try:
+            requested_path = archive_path
+            while True:
+                had_completed_job, latest_path = self._latest_completed_archive(content_id)
+                if had_completed_job:
+                    if latest_path is None:
+                        return self._mark_failed(
+                            content_id, "completed_archive_missing", generation=generation,
+                        )
+                    requested_path = latest_path
+                path = self._resolve_archive(requested_path)
+                version_before = self._archive_version_signature(path)
+                source_units = self._read_spans(path, content_id, summary_text)
+                version_after = self._archive_version_signature(path)
+                if version_before != version_after:
+                    requested_path = path
+                    continue
+
+                has_completed_job_after_read, latest_path_after_read = (
+                    self._latest_completed_archive(content_id)
+                )
+                if has_completed_job_after_read:
+                    if latest_path_after_read is None:
+                        return self._mark_failed(
+                            content_id, "completed_archive_missing", generation=generation,
+                        )
+                    latest_path_after_read = self._resolve_archive(latest_path_after_read)
+                    if latest_path_after_read != path:
+                        requested_path = latest_path_after_read
+                        continue
+                elif had_completed_job:
+                    return self._mark_failed(
+                        content_id, "completed_archive_missing", generation=generation,
+                    )
+                archive_version_signature = version_after
+                break
+        except _ArchiveIndexError as error:
+            return self._mark_failed(content_id, error.code, generation=generation)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            logger.warning("Q&A index archive could not be read for %s: %s", content_id, error)
+            return self._mark_failed(content_id, "archive_invalid", generation=generation)
+
+        input_hash = _stable_hash(source_units)
+        cached = None if force_rechunk else self._cached_chunking(content_id, input_hash)
+        if cached is None:
+            spans, chunking = self._build_chunks(source_units, content_id)
+        else:
+            spans, chunking = cached
+        source_hash = _stable_hash(spans)
+        status = "indexed" if any(span["source_kind"] != "summary" for span in spans) else "partial"
+        if not spans:
+            return self._mark_failed(content_id, "no_searchable_source", generation=generation)
+
+        with self._content_lock(content_id):
+            with self._write_transaction() as session:
+                if not self._is_live_generation(session, content_id, generation):
+                    return AskIndexResult(content_id, "pending", 0, "", "index_superseded")
                 current = session.get(AskIndexContentRow, (self.profile_id, content_id))
                 unchanged_fts = (
                     current is not None
                     and current.source_hash == source_hash
                     and current.status == status
                 )
-
-            with self.store.session_factory.begin() as session:
                 if not unchanged_fts:
                     session.query(AskIndexChunkRow).filter_by(
                         profile_id=self.profile_id,
                         content_id=content_id,
                     ).delete(synchronize_session=False)
                     for span in spans:
-                        session.add(
-                            AskIndexChunkRow(
-                                stable_id=span["stable_id"],
-                                profile_id=self.profile_id,
-                                content_id=content_id,
-                                source_kind=span["source_kind"],
-                                location_kind=span["location_kind"],
-                                source_ref=span["source_ref"],
-                                source_refs=list(span["source_refs"]),
-                                chunk_ordinal=span["chunk_ordinal"],
-                                start_seconds=span["start_seconds"],
-                                end_seconds=span["end_seconds"],
-                                text_hash=span["text_hash"],
-                                content_text=span["text"],
-                            )
-                        )
-                state = session.get(AskIndexContentRow, (self.profile_id, content_id))
-                if state is None:
-                    state = AskIndexContentRow(
-                        profile_id=self.profile_id,
-                        content_id=content_id,
-                        source_hash=source_hash,
-                        status=status,
-                        chunk_count=len(spans),
-                        error_code=None,
-                        updated_at=datetime.now(UTC),
-                    )
+                        session.add(AskIndexChunkRow(
+                            stable_id=span["stable_id"], profile_id=self.profile_id,
+                            content_id=content_id, source_kind=span["source_kind"],
+                            location_kind=span["location_kind"], source_ref=span["source_ref"],
+                            source_refs=list(span["source_refs"]),
+                            chunk_ordinal=span["chunk_ordinal"],
+                            start_seconds=span["start_seconds"], end_seconds=span["end_seconds"],
+                            text_hash=span["text_hash"], content_text=span["text"],
+                        ))
+                state = current or AskIndexContentRow(
+                    profile_id=self.profile_id, content_id=content_id,
+                    source_hash=source_hash, status=status, chunk_count=len(spans),
+                    error_code=None, updated_at=datetime.now(UTC),
+                )
+                if current is None:
                     session.add(state)
                 state.source_hash = source_hash
                 state.status = status
@@ -390,42 +487,51 @@ class AskIndex:
                 state.chunking_input_bytes = chunking["input_bytes"]
                 state.chunking_output_tokens = chunking["output_tokens"]
                 state.chunking_error_code = chunking["error_code"]
-                state.chunking_trace = chunking["trace"]
+                state.chunking_trace = _set_trace_metadata(
+                    chunking["trace"], "archive_version", {
+                        "signature": archive_version_signature,
+                        "profile_id": self.profile_id,
+                        "vector_profile_id": self.vector_profile_id,
+                    },
+                )
+                state.chunking_trace = _set_trace_metadata(
+                    state.chunking_trace, "deleted_state", None,
+                )
                 state.updated_at = datetime.now(UTC)
 
-            vector_status = None
-            vector_error_code = None
-            if self._vector_requested:
-                try:
-                    vector_status, vector_error_code = self._sync_vector_content(
-                        content_id, spans, source_hash, status
-                    )
-                except AskEmbeddingUnavailableError as error:
-                    vector_status = "failed"
-                    vector_error_code = "embedding_unavailable"
-                    logger.warning(
-                        "Q&A vector index unavailable for %s: %s", content_id, error
-                    )
+        vector_status = None
+        vector_error_code = None
+        if self._vector_requested:
+            try:
+                vector_status, vector_error_code = self._sync_vector_content(
+                    content_id, spans, source_hash, status, generation,
+                )
+            except AskEmbeddingUnavailableError as error:
+                vector_status = "failed"
+                vector_error_code = "embedding_unavailable"
+                logger.warning("Q&A vector index unavailable for %s: %s", content_id, error)
 
-            return AskIndexResult(
-                content_id,
-                status,
-                len(spans),
-                source_hash,
-                vector_status=vector_status,
-                vector_error_code=vector_error_code,
-                chunking_status=chunking["status"],
-                chunking_calls=chunking["calls"],
-                chunking_input_bytes=chunking["input_bytes"],
-                chunking_output_tokens=chunking["output_tokens"],
-            )
+        return AskIndexResult(
+            content_id, status, len(spans), source_hash,
+            vector_status=vector_status, vector_error_code=vector_error_code,
+            chunking_status=chunking["status"], chunking_calls=chunking["calls"],
+            chunking_input_bytes=chunking["input_bytes"],
+            chunking_output_tokens=chunking["output_tokens"],
+        )
 
     def sync_latest(self, content_id: str, *, force_rechunk: bool = False) -> AskIndexResult:
         """Rebuild a restored item from its most recent completed archive."""
 
         has_completed_job, archive_path = self._latest_completed_archive(content_id)
         if not has_completed_job or archive_path is None:
-            return self._mark_failed(content_id, "completed_archive_missing")
+            generation = self._next_generation(content_id)
+            if generation is None:
+                return AskIndexResult(
+                    content_id, "pending", 0, "", "index_restore_in_progress",
+                )
+            return self._mark_failed(
+                content_id, "completed_archive_missing", generation=generation,
+            )
         return self.sync_content(
             content_id,
             archive_path,
@@ -526,6 +632,7 @@ class AskIndex:
         spans: list[dict[str, Any]],
         source_hash: str,
         fts_status: str,
+        generation: int,
     ) -> tuple[str, str | None]:
         backend = self._require_vector()
         profile_id = self.vector_profile_id
@@ -556,21 +663,18 @@ class AskIndex:
             }
 
         if not same_source:
-            with self.store.session_factory.begin() as session:
-                self._delete_vector_points(session, [int(row[0]) for row in point_rows])
-                session.query(AskIndexChunkRow).filter_by(
-                    profile_id=profile_id,
-                    content_id=content_id,
-                ).delete(synchronize_session=False)
-                self._save_vector_state(
-                    session,
-                    profile_id,
-                    content_id,
-                    source_hash,
-                    "pending",
-                    0,
-                    None,
-                )
+            with self._content_lock(content_id):
+                with self._write_transaction() as session:
+                    if not self._is_live_generation(session, content_id, generation):
+                        return "superseded", None
+                    self._delete_vector_points(session, [int(row[0]) for row in point_rows])
+                    session.query(AskIndexChunkRow).filter_by(
+                        profile_id=profile_id,
+                        content_id=content_id,
+                    ).delete(synchronize_session=False)
+                    self._save_vector_state(
+                        session, profile_id, content_id, source_hash, "pending", 0, None,
+                    )
             existing_points = {}
 
         completed_ids = set(existing_points)
@@ -585,110 +689,92 @@ class AskIndex:
                 for vector in vectors:
                     _validate_vector(vector, backend.dimension)
 
-                with self.store.session_factory.begin() as session:
-                    existing_rows = {
-                        row.stable_id: row for row in session.scalars(
-                            select(AskIndexChunkRow).where(
-                                AskIndexChunkRow.profile_id == profile_id,
-                                AskIndexChunkRow.content_id == content_id,
-                                AskIndexChunkRow.stable_id.in_([span["stable_id"] for span in batch]),
+                with self._content_lock(content_id):
+                    with self._write_transaction() as session:
+                        if not self._is_live_generation(session, content_id, generation):
+                            return "superseded", None
+                        existing_rows = {
+                            row.stable_id: row for row in session.scalars(
+                                select(AskIndexChunkRow).where(
+                                    AskIndexChunkRow.profile_id == profile_id,
+                                    AskIndexChunkRow.content_id == content_id,
+                                    AskIndexChunkRow.stable_id.in_([span["stable_id"] for span in batch]),
+                                )
                             )
-                        )
-                    }
-                    chunk_rows: list[AskIndexChunkRow] = []
-                    for span in batch:
-                        row = existing_rows.get(span["stable_id"])
-                        if row is None:
-                            row = AskIndexChunkRow(
-                                stable_id=span["stable_id"],
-                                profile_id=profile_id,
-                                content_id=content_id,
-                                source_kind=span["source_kind"],
-                                location_kind=span["location_kind"],
-                                source_ref=span["source_ref"],
-                                source_refs=list(span["source_refs"]),
-                                chunk_ordinal=span["chunk_ordinal"],
-                                start_seconds=span["start_seconds"],
-                                end_seconds=span["end_seconds"],
-                                text_hash=span["text_hash"],
-                                content_text=span["text"],
+                        }
+                        chunk_rows: list[AskIndexChunkRow] = []
+                        for span in batch:
+                            row = existing_rows.get(span["stable_id"])
+                            if row is None:
+                                row = AskIndexChunkRow(
+                                    stable_id=span["stable_id"], profile_id=profile_id,
+                                    content_id=content_id, source_kind=span["source_kind"],
+                                    location_kind=span["location_kind"], source_ref=span["source_ref"],
+                                    source_refs=list(span["source_refs"]),
+                                    chunk_ordinal=span["chunk_ordinal"],
+                                    start_seconds=span["start_seconds"], end_seconds=span["end_seconds"],
+                                    text_hash=span["text_hash"], content_text=span["text"],
+                                )
+                                session.add(row)
+                            chunk_rows.append(row)
+                        session.flush()
+                        connection = session.connection()
+                        self._load_vector_extension(connection)
+                        for row, vector in zip(chunk_rows, vectors, strict=True):
+                            connection.exec_driver_sql(
+                                f"INSERT INTO {table_name}("
+                                "point_id, embedding, profile_id, content_id, active, source_kind, "
+                                "stable_id"
+                                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    row.id, struct.pack(f"{backend.dimension}f", *vector),
+                                    profile_id, content_id, 1, row.source_kind, row.stable_id,
+                                ),
                             )
-                            session.add(row)
-                        chunk_rows.append(row)
-                    session.flush()
-                    connection = session.connection()
-                    self._load_vector_extension(connection)
-                    for row, vector in zip(chunk_rows, vectors, strict=True):
-                        connection.exec_driver_sql(
-                            f"INSERT INTO {table_name}("
-                            "point_id, embedding, profile_id, content_id, active, source_kind, "
-                            "stable_id"
-                            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                row.id,
-                                struct.pack(f"{backend.dimension}f", *vector),
-                                profile_id,
-                                content_id,
-                                1,
-                                row.source_kind,
-                                row.stable_id,
-                            ),
+                            completed_ids.add(row.stable_id)
+                        self._save_vector_state(
+                            session, profile_id, content_id, source_hash,
+                            "partial", len(completed_ids), None,
                         )
-                        completed_ids.add(row.stable_id)
-                    self._save_vector_state(
-                        session,
-                        profile_id,
-                        content_id,
-                        source_hash,
-                        "partial",
-                        len(completed_ids),
-                        None,
-                    )
         except AskEmbeddingUnavailableError as error:
             status = "partial" if completed_ids else "failed"
-            with self.store.session_factory.begin() as session:
-                self._save_vector_state(
-                    session,
-                    profile_id,
-                    content_id,
-                    source_hash,
-                    status,
-                    len(completed_ids),
-                    "embedding_unavailable",
-                )
+            with self._content_lock(content_id):
+                with self._write_transaction() as session:
+                    if not self._is_live_generation(session, content_id, generation):
+                        return "superseded", None
+                    self._save_vector_state(
+                        session, profile_id, content_id, source_hash, status,
+                        len(completed_ids), "embedding_unavailable",
+                    )
             logger.warning("Q&A vector indexing paused for %s: %s", content_id, error)
             return status, "embedding_unavailable"
         except Exception:
             status = "partial" if completed_ids else "failed"
-            with self.store.session_factory.begin() as session:
-                self._save_vector_state(
-                    session,
-                    profile_id,
-                    content_id,
-                    source_hash,
-                    status,
-                    len(completed_ids),
-                    "vector_index_failed",
-                )
+            with self._content_lock(content_id):
+                with self._write_transaction() as session:
+                    if not self._is_live_generation(session, content_id, generation):
+                        return "superseded", None
+                    self._save_vector_state(
+                        session, profile_id, content_id, source_hash, status,
+                        len(completed_ids), "vector_index_failed",
+                    )
             logger.exception("Q&A vector index failed for %s", content_id)
             return status, "vector_index_failed"
 
         status = "indexed" if len(completed_ids) == len(vector_spans) else "partial"
         if fts_status == "partial" and status == "indexed":
             status = "partial"
-        with self.store.session_factory.begin() as session:
-            point_rows = self._vector_rows(session, content_id)
-            point_ids = [point_id for point_id, _ in point_rows]
-            self._set_vector_points_active(session, point_ids, True)
-            self._save_vector_state(
-                session,
-                profile_id,
-                content_id,
-                source_hash,
-                status,
-                len(completed_ids),
-                None,
-            )
+        with self._content_lock(content_id):
+            with self._write_transaction() as session:
+                if not self._is_live_generation(session, content_id, generation):
+                    return "superseded", None
+                point_rows = self._vector_rows(session, content_id)
+                point_ids = [point_id for point_id, _ in point_rows]
+                self._set_vector_points_active(session, point_ids, True)
+                self._save_vector_state(
+                    session, profile_id, content_id, source_hash,
+                    status, len(completed_ids), None,
+                )
         return status, None
 
     def _vector_rows(self, session, content_id: str) -> list[tuple[int, str]]:
@@ -758,18 +844,470 @@ class AskIndex:
             state.chunk_count = chunk_count
             state.error_code = error_code
             state.updated_at = datetime.now(UTC)
+        if status != "deleted":
+            state.chunking_trace = _set_trace_metadata(
+                state.chunking_trace, "deleted_state", None,
+            )
+
+    @staticmethod
+    def _archive_version_signature(directory: Path) -> str | None:
+        files: list[tuple[str, int, int] | tuple[str, None, None]] = []
+        for name in ("record.json", "index.md", "transcript.json"):
+            path = directory / name
+            if not path.is_file():
+                if name != "transcript.json":
+                    return None
+                files.append((name, None, None))
+                continue
+            try:
+                details = path.stat()
+            except OSError:
+                return None
+            files.append((name, details.st_size, details.st_mtime_ns))
+        return _stable_hash(files)
+
+    def _active_index_is_complete(self, session, content_id: str, state) -> bool:
+        archive_version = _trace_metadata(state.chunking_trace, "archive_version")
+        has_archive, archive_path = self._latest_completed_archive(content_id)
+        try:
+            current_signature = (
+                self._archive_version_signature(self._resolve_archive(archive_path))
+                if has_archive and archive_path is not None else None
+            )
+        except _ArchiveIndexError:
+            return False
+        if (
+            state.status != "indexed"
+            or state.chunk_count < 1
+            or archive_version is None
+            or archive_version.get("signature") != current_signature
+            or current_signature is None
+            or archive_version.get("profile_id") != self.profile_id
+            or archive_version.get("vector_profile_id") != self.vector_profile_id
+        ):
+            return False
+        text_rows = session.execute(
+            select(AskIndexChunkRow).where(
+                AskIndexChunkRow.profile_id == self.profile_id,
+                AskIndexChunkRow.content_id == content_id,
+            ).order_by(
+                AskIndexChunkRow.source_kind,
+                AskIndexChunkRow.location_kind,
+                AskIndexChunkRow.chunk_ordinal,
+            )
+        ).scalars().all()
+        spans = [{
+            "stable_id": row.stable_id,
+            "source_kind": row.source_kind,
+            "location_kind": row.location_kind,
+            "source_ref": row.source_ref,
+            "source_refs": list(row.source_refs or [row.source_ref]),
+            "chunk_ordinal": row.chunk_ordinal,
+            "start_seconds": row.start_seconds,
+            "end_seconds": row.end_seconds,
+            "text_hash": row.text_hash,
+            "text": row.content_text,
+        } for row in text_rows]
+        if (
+            len(text_rows) != state.chunk_count
+            or len({row.stable_id for row in text_rows}) != state.chunk_count
+            or _stable_hash(spans) != state.source_hash
+        ):
+            return False
+        if not self._vector_requested:
+            return True
+        vector_profile_id = self.vector_profile_id
+        if vector_profile_id is None:
+            return False
+        vector_state = session.get(AskIndexContentRow, (vector_profile_id, content_id))
+        if (
+            vector_state is None
+            or vector_state.status != "indexed"
+            or vector_state.source_hash != state.source_hash
+            or vector_state.chunk_count != state.chunk_count
+        ):
+            return False
+        expected_ids = {
+            _span_for_profile(span, content_id, vector_profile_id)["stable_id"]
+            for span in spans
+        }
+        vector_chunks = session.execute(select(AskIndexChunkRow).where(
+            AskIndexChunkRow.profile_id == vector_profile_id,
+            AskIndexChunkRow.content_id == content_id,
+        )).scalars().all()
+        if {row.stable_id for row in vector_chunks} != expected_ids:
+            return False
+        try:
+            table_name = self.vector_table_name
+            if table_name is None:
+                return False
+            connection = session.connection()
+            self._load_vector_extension(connection)
+            points = connection.exec_driver_sql(
+                f"SELECT stable_id, active FROM {table_name} "
+                "WHERE profile_id = ? AND content_id = ?",
+                (vector_profile_id, content_id),
+            ).all()
+        except (AskEmbeddingUnavailableError, SQLiteVecUnavailableError):
+            return False
+        return (
+            {str(stable_id) for stable_id, _ in points} == expected_ids
+            and all(bool(active) for _, active in points)
+        )
+
+    def restore_deleted(self, content_id: str) -> AskIndexResult:
+        """Reactivate only a complete index for the unchanged archived version."""
+
+        generation = self._next_generation(content_id)
+        if generation is None:
+            return AskIndexResult(
+                content_id, "pending", 0, "", "index_restore_in_progress",
+                needs_backfill=True,
+            )
+        with self._content_lock(content_id):
+            with self._write_transaction() as session:
+                if not self._generation_is_current(content_id, generation):
+                    return AskIndexResult(
+                        content_id, "pending", 0, "", "index_superseded",
+                        needs_backfill=True,
+                    )
+                content = session.get(ContentRow, content_id)
+                if content is None:
+                    return AskIndexResult(
+                        content_id, "failed", 0, "", "content_missing", needs_backfill=True,
+                    )
+                state = session.get(AskIndexContentRow, (self.profile_id, content_id))
+                if content.deleted_at is not None or state is None:
+                    return AskIndexResult(
+                        content_id,
+                        "pending",
+                        state.chunk_count if state else 0,
+                        state.source_hash if state else "",
+                        needs_backfill=True,
+                    )
+                if state.status == "indexed" and self._active_index_is_complete(
+                    session, content_id, state,
+                ):
+                    return AskIndexResult(
+                        content_id, "indexed", state.chunk_count, state.source_hash,
+                        vector_status="indexed" if self._vector_requested else None,
+                        needs_backfill=False,
+                    )
+                if state.status != "deleted":
+                    return AskIndexResult(
+                        content_id, "pending", state.chunk_count, state.source_hash,
+                        needs_backfill=True,
+                    )
+
+                deleted_state = _trace_metadata(state.chunking_trace, "deleted_state")
+                archive_version = _trace_metadata(state.chunking_trace, "archive_version")
+                has_archive, archive_path = self._latest_completed_archive(content_id)
+                try:
+                    current_signature = (
+                        self._archive_version_signature(self._resolve_archive(archive_path))
+                        if has_archive and archive_path is not None
+                        else None
+                    )
+                except _ArchiveIndexError:
+                    current_signature = None
+                text_rows = session.execute(
+                    select(AskIndexChunkRow)
+                    .where(
+                        AskIndexChunkRow.profile_id == self.profile_id,
+                        AskIndexChunkRow.content_id == content_id,
+                    )
+                    .order_by(
+                        AskIndexChunkRow.source_kind,
+                        AskIndexChunkRow.location_kind,
+                        AskIndexChunkRow.chunk_ordinal,
+                    )
+                ).scalars().all()
+                spans = [
+                    {
+                        "stable_id": row.stable_id,
+                        "source_kind": row.source_kind,
+                        "location_kind": row.location_kind,
+                        "source_ref": row.source_ref,
+                        "source_refs": list(row.source_refs or [row.source_ref]),
+                        "chunk_ordinal": row.chunk_ordinal,
+                        "start_seconds": row.start_seconds,
+                        "end_seconds": row.end_seconds,
+                        "text_hash": row.text_hash,
+                        "text": row.content_text,
+                    }
+                    for row in text_rows
+                ]
+                complete_text = (
+                    deleted_state is not None
+                    and deleted_state.get("text_status") == "indexed"
+                    and archive_version is not None
+                    and archive_version.get("signature") == current_signature
+                    and current_signature is not None
+                    and archive_version.get("profile_id") == self.profile_id
+                    and archive_version.get("vector_profile_id") == self.vector_profile_id
+                    and state.chunk_count > 0
+                    and len(text_rows) == state.chunk_count
+                    and len({row.stable_id for row in text_rows}) == state.chunk_count
+                    and _stable_hash(spans) == state.source_hash
+                )
+                vector_point_ids: list[int] = []
+                vector_status = None
+                if complete_text and self._vector_requested:
+                    vector_profile_id = self.vector_profile_id
+                    vector_state = (
+                        session.get(AskIndexContentRow, (vector_profile_id, content_id))
+                        if vector_profile_id is not None
+                        else None
+                    )
+                    vector_deleted_state = (
+                        _trace_metadata(vector_state.chunking_trace, "deleted_state")
+                        if vector_state is not None
+                        else None
+                    )
+                    try:
+                        point_rows = self._vector_rows(session, content_id)
+                    except (AskEmbeddingUnavailableError, SQLiteVecUnavailableError):
+                        point_rows = []
+                    vector_chunk_ids = set()
+                    if vector_profile_id is not None:
+                        vector_chunks = session.execute(
+                            select(AskIndexChunkRow).where(
+                                AskIndexChunkRow.profile_id == vector_profile_id,
+                                AskIndexChunkRow.content_id == content_id,
+                            )
+                        ).scalars().all()
+                        vector_chunk_ids = {row.stable_id for row in vector_chunks}
+                    point_ids_by_stable_id = {
+                        stable_id: point_id for point_id, stable_id in point_rows
+                    }
+                    expected_vector_spans = [
+                        _span_for_profile(span, content_id, vector_profile_id)
+                        for span in spans
+                    ] if vector_profile_id is not None else []
+                    expected_vector_ids = {
+                        span["stable_id"] for span in expected_vector_spans
+                    }
+                    actual_vector_spans = {
+                        row.stable_id: {
+                            **{key: getattr(row, key) for key in (
+                                "source_kind", "location_kind", "source_ref", "chunk_ordinal",
+                                "start_seconds", "end_seconds", "text_hash",
+                            )},
+                            "source_refs": list(row.source_refs or [row.source_ref]),
+                            "text": row.content_text,
+                        }
+                        for row in vector_chunks
+                    } if vector_profile_id is not None else {}
+                    expected_vector_content = {
+                        span["stable_id"]: {
+                            key: span[key]
+                            for key in (
+                                "source_kind", "location_kind", "source_ref", "chunk_ordinal",
+                                "start_seconds", "end_seconds", "text_hash", "source_refs", "text",
+                            )
+                        }
+                        for span in expected_vector_spans
+                    }
+                    complete_text = (
+                        vector_state is not None
+                        and vector_deleted_state is not None
+                        and vector_deleted_state.get("vector_status") == "indexed"
+                        and vector_state.status == "deleted"
+                        and vector_state.source_hash == state.source_hash
+                        and vector_state.chunk_count == state.chunk_count
+                        and vector_chunk_ids == expected_vector_ids
+                        and actual_vector_spans == expected_vector_content
+                        and set(point_ids_by_stable_id) == vector_chunk_ids
+                    )
+                    if complete_text:
+                        vector_point_ids = list(point_ids_by_stable_id.values())
+                        vector_state.status = "indexed"
+                        vector_state.error_code = None
+                        vector_state.updated_at = datetime.now(UTC)
+                        vector_state.chunking_trace = _set_trace_metadata(
+                            vector_state.chunking_trace, "deleted_state", None,
+                        )
+                        vector_status = "indexed"
+
+                if not complete_text:
+                    return AskIndexResult(
+                        content_id,
+                        "pending",
+                        state.chunk_count,
+                        state.source_hash,
+                        vector_status="pending" if self._vector_requested else None,
+                        needs_backfill=True,
+                    )
+
+                state.status = "indexed"
+                state.error_code = None
+                state.updated_at = datetime.now(UTC)
+                state.chunking_trace = _set_trace_metadata(
+                    state.chunking_trace, "deleted_state", None,
+                )
+                if vector_point_ids:
+                    self._set_vector_points_active(session, vector_point_ids, True)
+                return AskIndexResult(
+                    content_id,
+                    "indexed",
+                    state.chunk_count,
+                    state.source_hash,
+                    vector_status=vector_status,
+                    needs_backfill=False,
+                )
 
     def mark_deleted(self, content_id: str) -> AskIndexResult:
         """Keep rebuildable spans but exclude the soft-deleted item from search."""
 
-        with self._lock:
-            return self._mark_deleted(content_id)
+        generation = self._next_generation(content_id)
+        if generation is None:
+            return AskIndexResult(
+                content_id, "pending", 0, "", "index_restore_in_progress",
+            )
+        with self._content_lock(content_id):
+            return self._mark_deleted(content_id, generation=generation)
+
+    def invalidate_generations(self, content_ids: Iterable[str]) -> None:
+        """Advance in-memory generations so in-flight indexers discard stale writes."""
+        for content_id in dict.fromkeys(content_ids):
+            self._next_generation(content_id)
+
+    def mark_deleted_batch(
+        self, content_ids: Iterable[str], *, chunk_size: int = 200,
+    ) -> None:
+        """Mark multiple soft-deleted contents as deleted in batched transactions."""
+        unique_ids = list(dict.fromkeys(content_ids))
+        if not unique_ids:
+            return
+        generations: dict[str, int] = {}
+        for content_id in unique_ids:
+            generation = self._next_generation(content_id)
+            if generation is not None:
+                generations[content_id] = generation
+        active_ids = [cid for cid in unique_ids if cid in generations]
+        if not active_ids:
+            return
+        lock_indices = sorted({hash(cid) % len(self._content_locks) for cid in active_ids})
+        acquired: list[RLock] = []
+        try:
+            for idx in lock_indices:
+                lock = self._content_locks[idx]
+                lock.acquire()
+                acquired.append(lock)
+            now = datetime.now(UTC)
+            for offset in range(0, len(active_ids), chunk_size):
+                batch = active_ids[offset : offset + chunk_size]
+                with self._write_transaction() as session:
+                    current_batch = [
+                        cid for cid in batch
+                        if self._generation_is_current(cid, generations[cid])
+                    ]
+                    if not current_batch:
+                        continue
+                    profile_ids = [self.profile_id]
+                    if self.vector_profile_id is not None:
+                        profile_ids.append(self.vector_profile_id)
+                    existing_rows = session.execute(
+                        select(AskIndexContentRow).where(
+                            AskIndexContentRow.profile_id.in_(profile_ids),
+                            AskIndexContentRow.content_id.in_(current_batch),
+                        )
+                    ).scalars().all()
+                    row_map = {
+                        (row.profile_id, row.content_id): row for row in existing_rows
+                    }
+                    if self.vector_profile_id is not None and self.vector_table_name is not None:
+                        connection = session.connection()
+                        self._load_vector_extension(connection)
+                        placeholders = ", ".join("?" for _ in current_batch)
+                        point_rows = connection.exec_driver_sql(
+                            f"SELECT point_id FROM {self.vector_table_name} "
+                            f"WHERE profile_id = ? AND content_id IN ({placeholders})",
+                            (self.vector_profile_id, *current_batch),
+                        ).all()
+                        point_ids = [int(row[0]) for row in point_rows]
+                        for p_offset in range(0, len(point_ids), chunk_size):
+                            self._set_vector_points_active(
+                                session, point_ids[p_offset : p_offset + chunk_size], False,
+                            )
+                    for content_id in current_batch:
+                        state = row_map.get((self.profile_id, content_id))
+                        if state is None:
+                            state = AskIndexContentRow(
+                                profile_id=self.profile_id,
+                                content_id=content_id,
+                                source_hash="",
+                                status="deleted",
+                                chunk_count=0,
+                                error_code=None,
+                                updated_at=now,
+                            )
+                            session.add(state)
+                            previous_text_status = None
+                        else:
+                            deleted_state = _trace_metadata(state.chunking_trace, "deleted_state")
+                            previous_text_status = (
+                                deleted_state.get("text_status")
+                                if state.status == "deleted" and deleted_state is not None
+                                else state.status
+                            )
+                            state.status = "deleted"
+                            state.updated_at = now
+                            state.error_code = None
+                        state.chunking_trace = _set_trace_metadata(
+                            state.chunking_trace,
+                            "deleted_state",
+                            {"text_status": previous_text_status},
+                        )
+                        if self.vector_profile_id is not None:
+                            vector_state = row_map.get((self.vector_profile_id, content_id))
+                            if vector_state is None:
+                                vector_state = AskIndexContentRow(
+                                    profile_id=self.vector_profile_id,
+                                    content_id=content_id,
+                                    source_hash="",
+                                    status="deleted",
+                                    chunk_count=0,
+                                    error_code=None,
+                                    updated_at=now,
+                                )
+                                session.add(vector_state)
+                                previous_vector_status = None
+                            else:
+                                deleted_state = _trace_metadata(
+                                    vector_state.chunking_trace, "deleted_state",
+                                )
+                                previous_vector_status = (
+                                    deleted_state.get("vector_status")
+                                    if vector_state.status == "deleted" and deleted_state is not None
+                                    else vector_state.status
+                                )
+                                vector_state.status = "deleted"
+                                vector_state.updated_at = now
+                                vector_state.error_code = None
+                            vector_state.chunking_trace = _set_trace_metadata(
+                                vector_state.chunking_trace,
+                                "deleted_state",
+                                {"vector_status": previous_vector_status},
+                            )
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
 
     def record_failure(self, content_id: str, error_code: str) -> AskIndexResult:
-        return self._mark_failed(content_id, error_code)
+        generation = self._next_generation(content_id)
+        if generation is None:
+            return AskIndexResult(
+                content_id, "pending", 0, "", "index_restore_in_progress",
+            )
+        return self._mark_failed(content_id, error_code, generation=generation)
 
-    def _mark_deleted(self, content_id: str) -> AskIndexResult:
-        with self.store.session_factory.begin() as session:
+    def _mark_deleted(self, content_id: str, *, generation: int) -> AskIndexResult:
+        with self._write_transaction() as session:
+            if not self._generation_is_current(content_id, generation):
+                return AskIndexResult(
+                    content_id, "pending", 0, "", "index_superseded",
+                )
             state = session.get(AskIndexContentRow, (self.profile_id, content_id))
             if state is None:
                 state = AskIndexContentRow(
@@ -782,12 +1320,20 @@ class AskIndex:
                     updated_at=datetime.now(UTC),
                 )
                 session.add(state)
+                previous_text_status = None
             else:
+                deleted_state = _trace_metadata(state.chunking_trace, "deleted_state")
+                previous_text_status = (
+                    deleted_state.get("text_status")
+                    if state.status == "deleted" and deleted_state is not None
+                    else state.status
+                )
                 state.status = "deleted"
                 state.updated_at = datetime.now(UTC)
                 state.error_code = None
 
             vector_status = None
+            previous_vector_status = None
             if self.vector_profile_id is not None:
                 vector_rows = self._vector_rows(session, content_id)
                 self._set_vector_points_active(
@@ -806,11 +1352,33 @@ class AskIndex:
                         0,
                         None,
                     )
+                    vector_state = session.get(
+                        AskIndexContentRow, (self.vector_profile_id, content_id)
+                    )
                 else:
+                    deleted_state = _trace_metadata(
+                        vector_state.chunking_trace, "deleted_state",
+                    )
+                    previous_vector_status = (
+                        deleted_state.get("vector_status")
+                        if vector_state.status == "deleted" and deleted_state is not None
+                        else vector_state.status
+                    )
                     vector_state.status = "deleted"
                     vector_state.updated_at = datetime.now(UTC)
                     vector_state.error_code = None
+                if vector_state is not None:
+                    vector_state.chunking_trace = _set_trace_metadata(
+                        vector_state.chunking_trace,
+                        "deleted_state",
+                        {"vector_status": previous_vector_status},
+                    )
                 vector_status = "deleted"
+            state.chunking_trace = _set_trace_metadata(
+                state.chunking_trace,
+                "deleted_state",
+                {"text_status": previous_text_status},
+            )
             return AskIndexResult(
                 content_id,
                 "deleted",
@@ -819,48 +1387,62 @@ class AskIndex:
                 vector_status=vector_status,
             )
 
-    def _mark_failed(self, content_id: str, error_code: str) -> AskIndexResult:
-        with self.store.session_factory.begin() as session:
-            if session.get(ContentRow, content_id) is None:
-                return AskIndexResult(content_id, "failed", 0, "", error_code)
-            session.query(AskIndexChunkRow).filter_by(
-                profile_id=self.profile_id,
-                content_id=content_id,
-            ).delete(synchronize_session=False)
-            state = session.get(AskIndexContentRow, (self.profile_id, content_id))
-            if state is None:
-                state = AskIndexContentRow(
+    def _mark_failed(
+        self, content_id: str, error_code: str, *, generation: int | None = None,
+    ) -> AskIndexResult:
+        with self._content_lock(content_id):
+            with self._write_transaction() as session:
+                if generation is not None and not self._generation_is_current(
+                    content_id, generation,
+                ):
+                    return AskIndexResult(content_id, "pending", 0, "", "index_superseded")
+                content = session.get(ContentRow, content_id)
+                if content is None:
+                    return AskIndexResult(content_id, "failed", 0, "", error_code)
+                if content.deleted_at is not None:
+                    state = session.get(AskIndexContentRow, (self.profile_id, content_id))
+                    return AskIndexResult(
+                        content_id, "deleted", state.chunk_count if state else 0,
+                        state.source_hash if state else "",
+                    )
+                session.query(AskIndexChunkRow).filter_by(
                     profile_id=self.profile_id,
                     content_id=content_id,
-                    source_hash="",
-                    status="failed",
-                    chunk_count=0,
-                    error_code=error_code,
-                    updated_at=datetime.now(UTC),
-                )
-                session.add(state)
-            else:
-                state.source_hash = ""
-                state.status = "failed"
-                state.chunk_count = 0
-                state.error_code = error_code
-                state.updated_at = datetime.now(UTC)
-            vector_status = None
-            if self.vector_profile_id is not None:
-                vector_rows = self._vector_rows(session, content_id)
-                self._set_vector_points_active(
-                    session, [point_id for point_id, _ in vector_rows], False
-                )
-                self._save_vector_state(
-                    session,
-                    self.vector_profile_id,
-                    content_id,
-                    "",
-                    "failed",
-                    0,
-                    error_code,
-                )
-                vector_status = "failed"
+                ).delete(synchronize_session=False)
+                state = session.get(AskIndexContentRow, (self.profile_id, content_id))
+                if state is None:
+                    state = AskIndexContentRow(
+                        profile_id=self.profile_id,
+                        content_id=content_id,
+                        source_hash="",
+                        status="failed",
+                        chunk_count=0,
+                        error_code=error_code,
+                        updated_at=datetime.now(UTC),
+                    )
+                    session.add(state)
+                else:
+                    state.source_hash = ""
+                    state.status = "failed"
+                    state.chunk_count = 0
+                    state.error_code = error_code
+                    state.updated_at = datetime.now(UTC)
+                vector_status = None
+                if self.vector_profile_id is not None:
+                    vector_rows = self._vector_rows(session, content_id)
+                    self._set_vector_points_active(
+                        session, [point_id for point_id, _ in vector_rows], False
+                    )
+                    self._save_vector_state(
+                        session,
+                        self.vector_profile_id,
+                        content_id,
+                        "",
+                        "failed",
+                        0,
+                        error_code,
+                    )
+                    vector_status = "failed"
         return AskIndexResult(
             content_id,
             "failed",
@@ -870,11 +1452,23 @@ class AskIndex:
             vector_status=vector_status,
         )
 
-    def backfill(self) -> dict[str, int]:
+    def invalidate_inflight_work(self) -> None:
+        with self._generation_lock:
+            for content_id, generation in list(self._content_generations.items()):
+                self._content_generations[content_id] = generation + 1
+
+    def backfill(
+        self, *, should_continue: Callable[[], bool] | None = None,
+        skip_content_ids: set[str] | None = None,
+    ) -> dict[str, int]:
         """Reconcile all completed archive snapshots; safe to rerun."""
 
         results = {"indexed": 0, "partial": 0, "failed": 0, "deleted": 0}
         for entry in self.store.list_history(archived_only=True, include_deleted=True):
+            if should_continue is not None and not should_continue():
+                break
+            if skip_content_ids is not None and entry.content.id in skip_content_ids:
+                continue
             if entry.content.deleted_at is not None:
                 result = self.mark_deleted(entry.content.id)
             else:
@@ -896,11 +1490,14 @@ class AskIndex:
             return True, Path(archive_path)
         return False, None
 
-    def coverage_snapshot(self) -> dict[str, int]:
+    def coverage_snapshot(
+        self, *, content_ids: set[str] | None = None,
+    ) -> dict[str, int]:
         """Report index state against completed, non-deleted library content."""
 
-        entries = self.store.list_history(archived_only=True, include_deleted=False)
-        content_ids = {entry.content.id for entry in entries}
+        if content_ids is None:
+            entries = self.store.list_history(archived_only=True, include_deleted=False)
+            content_ids = {entry.content.id for entry in entries}
         with self.store.session_factory() as session:
             states = session.execute(
                 select(AskIndexContentRow.content_id, AskIndexContentRow.status).where(
@@ -973,21 +1570,28 @@ class AskIndex:
             ).one_or_none() or (None, None)
         return {"duration_seconds": duration, "last_indexed_timestamp": last_position}
 
-    def vector_coverage_snapshot(self) -> dict[str, Any]:
+    def vector_coverage_snapshot(
+        self, *, content_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         """Report verified active vector-point coverage for active archives."""
 
-        return self._vector_coverage_snapshot(verify_points=True)
+        return self._vector_coverage_snapshot(verify_points=True, content_ids=content_ids)
 
-    def vector_state_coverage_snapshot(self) -> dict[str, Any]:
+    def vector_state_coverage_snapshot(
+        self, *, content_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         """Report persisted vector state counts without checking active vector rows."""
 
-        return self._vector_coverage_snapshot(verify_points=False)
+        return self._vector_coverage_snapshot(verify_points=False, content_ids=content_ids)
 
-    def _vector_coverage_snapshot(self, *, verify_points: bool) -> dict[str, Any]:
+    def _vector_coverage_snapshot(
+        self, *, verify_points: bool, content_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
         self._require_vector()
         assert self.vector_profile_id is not None and self.vector_table_name is not None
-        entries = self.store.list_history(archived_only=True, include_deleted=False)
-        content_ids = {entry.content.id for entry in entries}
+        if content_ids is None:
+            entries = self.store.list_history(archived_only=True, include_deleted=False)
+            content_ids = {entry.content.id for entry in entries}
         with self.store.session_factory() as session:
             states = session.execute(
                 select(
@@ -1592,7 +2196,7 @@ class AskIndex:
                 state is None
                 or state.chunking_input_hash != input_hash
                 or state.chunking_status is None
-                or state.status not in {"indexed", "partial"}
+                or state.status not in {"indexed", "partial", "deleted"}
             ):
                 return None
             rows = session.execute(select(AskIndexChunkRow).where(
@@ -1623,7 +2227,7 @@ class AskIndex:
                 "input_bytes": state.chunking_input_bytes,
                 "output_tokens": state.chunking_output_tokens,
                 "error_code": state.chunking_error_code,
-                "trace": state.chunking_trace or [],
+                "trace": _public_chunking_trace(state.chunking_trace or []),
             }
         return spans, chunking
 

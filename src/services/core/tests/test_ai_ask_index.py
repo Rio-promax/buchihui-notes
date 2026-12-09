@@ -2,9 +2,10 @@ import json
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, current_thread
 from zipfile import ZipFile
 
 import pytest
@@ -788,22 +789,29 @@ def test_backup_restore_rebuilds_index_and_reports_coverage(tmp_path, monkeypatc
             "/api/v1/data-governance/restore",
             json={"path": str(restored_backup)},
         )
+        backfill_future = restored_app.state.ask_index_backfill_future
+        assert backfill_future is not None
+        backfill_future.result(timeout=10)
 
     assert restored_response.status_code == 200
     payload = restored_response.json()
     assert payload["restored_content_count"] == 1
     assert payload["restored_archive_files"] >= 1
-    assert payload["ask_index_backfill"]["indexed"] == 1
-    assert payload["ask_index_coverage"] == {
+    assert payload["ask_index_backfill"] == {
+        "indexed": 0, "partial": 0, "failed": 0, "deleted": 0,
+    }
+    assert payload["ask_index_backfill_status"] in {"scheduled", "running"}
+    assert restored_app.state.ask_index.coverage_snapshot() == {
         "total_completed": 1,
         "indexed": 1,
         "partial": 0,
         "failed": 0,
         "pending": 0,
     }
-    assert payload["ask_index_vector_coverage"]["indexed"] == 1
-    assert payload["ask_index_vector_coverage"]["covered_chunks"] == 2
-    assert payload["ask_index_vector_coverage"]["total_chunks"] == 2
+    vector_coverage = restored_app.state.ask_index.vector_coverage_snapshot()
+    assert vector_coverage["indexed"] == 1
+    assert vector_coverage["covered_chunks"] == 2
+    assert vector_coverage["total_chunks"] == 2
     hits = restored_app.state.ask_index.search("恢复归档后必须重建索引并核对覆盖")
     assert len(hits) == 1
     assert hits[0].location_kind == "timestamp"
@@ -811,6 +819,166 @@ def test_backup_restore_rebuilds_index_and_reports_coverage(tmp_path, monkeypatc
         "恢复归档后必须重建索引并核对覆盖"
     )
     assert any(vector_hit.source_ref == hits[0].source_ref for vector_hit in vector_hits)
+
+
+def test_backup_restore_waits_for_index_writes_and_invalidates_old_backfill(tmp_path, monkeypatch):
+    import app.api.main as main_module
+    from fastapi.testclient import TestClient
+
+    app = main_module.create_app("sqlite:///:memory:", tmp_path / "archives")
+    with TestClient(app) as client:
+        index = app.state.ask_index
+        assert index is not None
+        initial_backfill = app.state.ask_index_backfill_future
+        if initial_backfill is not None:
+            initial_backfill.result(timeout=10)
+        begin_restore = getattr(index, "begin_restore", None)
+        assert callable(begin_restore), "backup restore must expose an index write barrier"
+
+        backfill_content = _content(app.state.store, "restore-barrier-backfill")
+        single_content = None
+        old_transcript = Transcript(
+            "zh", "asr", "test", (TranscriptSegment(1, 2, "旧快照索引文本"),),
+        )
+        old_backfill_archive = _archive(tmp_path / "archives", backfill_content, old_transcript)
+        _completed_archive_job(app.state.store, backfill_content.id, old_backfill_archive)
+
+        single_build_ready = Event()
+        backfill_build_ready = Event()
+        release_single_build = Event()
+        release_backfill_build = Event()
+        single_write_ready = Event()
+        release_single_write = Event()
+        backfill_write_attempted = Event()
+        restore_started = Event()
+        restore_called = Event()
+        release_restore = Event()
+        backfill_thread_names: set[str] = set()
+
+        original_build_chunks = index._build_chunks
+
+        def pause_chunk_build(source_units, content_id):
+            result = original_build_chunks(source_units, content_id)
+            if content_id == backfill_content.id:
+                backfill_thread_names.add(current_thread().name)
+                backfill_build_ready.set()
+                assert release_backfill_build.wait(timeout=10)
+            elif single_content is not None and content_id == single_content.id:
+                single_build_ready.set()
+                assert release_single_build.wait(timeout=10)
+            return result
+
+        original_live_generation = index._is_live_generation
+
+        def pause_single_write(session, content_id, generation):
+            live = original_live_generation(session, content_id, generation)
+            if content_id == single_content.id and live:
+                single_write_ready.set()
+                assert release_single_write.wait(timeout=10)
+            return live
+
+        original_write_transaction = index._write_transaction
+
+        @contextmanager
+        def observe_backfill_write_attempt():
+            if current_thread().name in backfill_thread_names:
+                backfill_write_attempted.set()
+            with original_write_transaction() as session:
+                yield session
+
+        original_begin_restore = begin_restore
+
+        def observe_restore_start():
+            restore_started.set()
+            original_begin_restore()
+
+        original_restore_backup = main_module.restore_backup
+
+        def pause_restore_backup(*args, **kwargs):
+            restore_called.set()
+            assert single_sync_future.done(), "restore must wait for active index transactions"
+            assert release_restore.wait(timeout=10)
+            return original_restore_backup(*args, **kwargs)
+
+        monkeypatch.setattr(index, "_build_chunks", pause_chunk_build)
+        monkeypatch.setattr(index, "_is_live_generation", pause_single_write)
+        monkeypatch.setattr(index, "_write_transaction", observe_backfill_write_attempt)
+        monkeypatch.setattr(index, "begin_restore", observe_restore_start)
+        monkeypatch.setattr(main_module, "restore_backup", pause_restore_backup)
+
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="r2-restore") as executor:
+            monkeypatch.setattr(
+                main_module, "_read_ask_siliconflow_key",
+                lambda _store: ("test-key", "configured"),
+            )
+            backfill_response = client.post("/api/v1/ask/index/backfill")
+            assert backfill_response.status_code == 202
+            old_backfill_future = app.state.ask_index_backfill_future
+            assert old_backfill_future is not None
+            assert backfill_build_ready.wait(timeout=10)
+
+            single_content = _content(app.state.store, "restore-barrier-single")
+            old_single_archive = _archive(tmp_path / "archives", single_content, old_transcript)
+            _completed_archive_job(app.state.store, single_content.id, old_single_archive)
+            single_sync_future = executor.submit(index.sync_latest, single_content.id)
+            restore_future = None
+            try:
+                assert single_build_ready.wait(timeout=10)
+
+                new_transcript = Transcript(
+                    "zh", "asr", "test",
+                    (TranscriptSegment(3, 4, "恢复后应保留的新快照索引文本"),),
+                )
+                new_single_archive = _archive(
+                    tmp_path / "archives", single_content, new_transcript,
+                )
+                new_backfill_archive = _archive(
+                    tmp_path / "archives", backfill_content, new_transcript,
+                )
+                _completed_archive_job(app.state.store, single_content.id, new_single_archive)
+                _completed_archive_job(app.state.store, backfill_content.id, new_backfill_archive)
+                backup_response = client.post("/api/v1/data-governance/backup")
+                assert backup_response.status_code == 201
+                backup_path = backup_response.json()["path"]
+
+                release_single_build.set()
+                assert single_write_ready.wait(timeout=10)
+                restore_future = executor.submit(
+                    client.post,
+                    "/api/v1/data-governance/restore",
+                    json={"path": backup_path},
+                )
+                assert restore_started.wait(timeout=10)
+
+                release_backfill_build.set()
+                assert backfill_write_attempted.wait(timeout=10)
+                assert not restore_called.wait(timeout=0.1)
+                assert not old_backfill_future.done()
+
+                release_single_write.set()
+                assert single_sync_future.result(timeout=10).status == "indexed"
+                assert restore_called.wait(timeout=10)
+                blocked_sync = index.sync_latest(single_content.id)
+                assert blocked_sync.status == "pending"
+                assert blocked_sync.error_code == "index_restore_in_progress"
+                release_restore.set()
+                restore_response = restore_future.result(timeout=10)
+                assert restore_response.status_code == 200
+                old_backfill_future.result(timeout=10)
+
+                restored_backfill = app.state.ask_index_backfill_future
+                assert restored_backfill is not None
+                assert restored_backfill is not old_backfill_future
+                restored_backfill.result(timeout=10)
+                assert index.search("旧快照索引文本") == ()
+                assert len(index.search("恢复后应保留的新快照索引文本")) == 2
+            finally:
+                release_single_build.set()
+                release_backfill_build.set()
+                release_single_write.set()
+                release_restore.set()
+                if restore_future is not None:
+                    restore_future.result(timeout=10)
 
 
 def test_vector_search_filters_content_and_keeps_source_positions(tmp_path):
@@ -964,6 +1132,230 @@ def test_vector_index_persists_updates_deletes_and_restores(tmp_path):
     assert updated.vector_status == "indexed"
     assert len(restarted_index.search_vector("新版授权许可说明")) == 1
     assert restarted_backend.document_calls == 1
+
+
+def test_restore_deleted_reactivates_matching_complete_indexes_without_rebuilding(
+    tmp_path, monkeypatch,
+):
+    store = SQLiteStore("sqlite:///:memory:")
+    root = tmp_path / "archives"
+    backend = _FakeEmbedding()
+    boundary_calls = []
+
+    def propose(_kind, units, *, timeout):
+        boundary_calls.append(len(units))
+        return {"ends": [len(units)]}, {"input_bytes": 80, "usage": {"completion_tokens": 3}}
+
+    index = AskIndex(
+        store,
+        root,
+        embedding_backend=backend,
+        chunk_boundary_proposer=propose,
+        chunking_model="test-boundary-v1",
+    )
+    content = _content(store, "restore-matching-index")
+    path = _archive(
+        root,
+        content,
+        Transcript(
+            "zh", "asr", "faster-whisper:test",
+            (TranscriptSegment(2, 4, "恢复后仍可检索的授权许可"),),
+        ),
+    )
+    _completed_archive_job(store, content.id, path)
+    first = index.sync_latest(content.id)
+    assert first.status == "indexed"
+    assert first.vector_status == "indexed"
+    initial_boundary_calls = len(boundary_calls)
+    initial_embedding_calls = backend.document_calls
+
+    store.soft_delete_content(content.id)
+    index.mark_deleted(content.id)
+    store.restore_content(content.id)
+    monkeypatch.setattr(index, "_read_spans", lambda *_args: pytest.fail("restore read archive contents"))
+    monkeypatch.setattr(index, "_build_chunks", lambda *_args: pytest.fail("restore rebuilt chunks"))
+
+    restored = index.restore_deleted(content.id)
+
+    assert restored.needs_backfill is False
+    assert restored.status == "indexed"
+    assert restored.vector_status == "indexed"
+    assert len(boundary_calls) == initial_boundary_calls
+    assert backend.document_calls == initial_embedding_calls
+    assert len(index.search("授权许可")) == 1
+    assert len(index.search_vector(
+        "授权许可", content_ids=[content.id],
+        query_vector=_FakeEmbedding._vector("授权许可"), limit=4,
+    )) == 1
+
+
+def test_restore_deleted_is_idempotent_for_an_already_complete_active_index(tmp_path):
+    store = SQLiteStore("sqlite:///:memory:")
+    root = tmp_path / "archives"
+    index = AskIndex(store, root)
+    content = _content(store, "restore-active-index")
+    path = _archive(
+        root,
+        content,
+        Transcript(
+            "zh", "asr", "faster-whisper:test",
+            (TranscriptSegment(1, 2, "已完整建立的可检索索引"),),
+        ),
+    )
+    _completed_archive_job(store, content.id, path)
+    indexed = index.sync_latest(content.id)
+    before = index.read_content_spans(content.id, evidence_kind="original")
+
+    restored = index.restore_deleted(content.id)
+
+    assert restored.status == "indexed"
+    assert restored.needs_backfill is False
+    assert restored.source_hash == indexed.source_hash
+    assert index.read_content_spans(content.id, evidence_kind="original") == before
+
+
+def test_restore_deleted_requires_backfill_when_archive_version_changed(tmp_path):
+    store = SQLiteStore("sqlite:///:memory:")
+    root = tmp_path / "archives"
+    index = AskIndex(store, root, embedding_backend=_FakeEmbedding())
+    content = _content(store, "restore-changed-archive")
+    path = _archive(
+        root,
+        content,
+        Transcript("zh", "asr", "faster-whisper:test", (
+            TranscriptSegment(2, 4, "旧版归档专属授权证据"),
+        )),
+    )
+    _completed_archive_job(store, content.id, path)
+    index.sync_latest(content.id)
+
+    store.soft_delete_content(content.id)
+    index.mark_deleted(content.id)
+    (path / "index.md").write_text("# 已更新的归档\n\n新版归档内容\n", encoding="utf-8")
+    store.restore_content(content.id)
+
+    restored = index.restore_deleted(content.id)
+
+    assert restored.needs_backfill is True
+    assert index.search("旧版归档专属授权证据") == ()
+
+
+def test_restore_deleted_requests_backfill_when_archive_files_are_missing(tmp_path):
+    store = SQLiteStore("sqlite:///:memory:")
+    root = tmp_path / "archives"
+    index = AskIndex(store, root, embedding_backend=_FakeEmbedding())
+    content = _content(store, "restore-missing-archive")
+    path = _archive(
+        root,
+        content,
+        Transcript("zh", "asr", "faster-whisper:test", (
+            TranscriptSegment(2, 4, "缺失归档需要后台重建"),
+        )),
+    )
+    _completed_archive_job(store, content.id, path)
+    index.sync_latest(content.id)
+    store.soft_delete_content(content.id)
+    index.mark_deleted(content.id)
+    store.restore_content(content.id)
+    shutil.rmtree(path)
+
+    restored = index.restore_deleted(content.id)
+
+    assert restored.needs_backfill is True
+    assert restored.status == "pending"
+
+
+def test_restore_deleted_does_not_activate_partial_or_unproven_index(tmp_path):
+    store = SQLiteStore("sqlite:///:memory:")
+    root = tmp_path / "archives"
+    backend = _FakeEmbedding(fail_on_call=1)
+    index = AskIndex(store, root, embedding_backend=backend)
+    content = _content(store, "restore-partial-index")
+    path = _archive(
+        root,
+        content,
+        Transcript("zh", "asr", "faster-whisper:test", (
+            TranscriptSegment(2, 4, "部分索引不得提前恢复"),
+        )),
+    )
+    _completed_archive_job(store, content.id, path)
+    first = index.sync_latest(content.id)
+    assert first.status == "indexed"
+    assert first.vector_status == "failed"
+
+    store.soft_delete_content(content.id)
+    index.mark_deleted(content.id)
+    with store.session_factory.begin() as session:
+        state = session.get(AskIndexContentRow, (index.profile_id, content.id))
+        assert state is not None
+        state.chunking_trace = []
+    store.restore_content(content.id)
+
+    restored = index.restore_deleted(content.id)
+
+    assert restored.needs_backfill is True
+    assert restored.status != "indexed"
+    assert index.search("部分索引不得提前恢复") == ()
+
+
+def test_delete_during_embedding_returns_quickly_and_stale_vectors_cannot_win(tmp_path):
+    class BlockingFirstEmbedding(_FakeEmbedding):
+        def __init__(self):
+            super().__init__()
+            self.first_started = Event()
+            self.release_first = Event()
+            self.call_lock = Lock()
+            self.call_number = 0
+
+        def embed_documents(self, texts, *, timeout=60):
+            with self.call_lock:
+                self.call_number += 1
+                call_number = self.call_number
+            if call_number == 1:
+                self.first_started.set()
+                assert self.release_first.wait(timeout=5)
+            return super().embed_documents(texts, timeout=timeout)
+
+    store = SQLiteStore("sqlite:///:memory:")
+    root = tmp_path / "archives"
+    backend = BlockingFirstEmbedding()
+    index = AskIndex(store, root, embedding_backend=backend)
+    content = _content(store, "delete-during-embedding")
+    path = _archive(
+        root,
+        content,
+        Transcript("zh", "asr", "faster-whisper:test", (
+            TranscriptSegment(2, 4, "慢嵌入后删除并恢复的内容"),
+        )),
+    )
+    _completed_archive_job(store, content.id, path)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        stale_sync = executor.submit(index.sync_latest, content.id)
+        assert backend.first_started.wait(timeout=5)
+        store.soft_delete_content(content.id)
+        delete = executor.submit(index.mark_deleted, content.id)
+        try:
+            deleted = delete.result(timeout=0.2)
+        except TimeoutError:
+            backend.release_first.set()
+            stale_sync.result(timeout=5)
+            delete.result(timeout=5)
+            pytest.fail("mark_deleted waited for the embedding request")
+
+        assert deleted.status == "deleted"
+        store.restore_content(content.id)
+        current_sync = executor.submit(index.sync_latest, content.id)
+        current_result = current_sync.result(timeout=5)
+        backend.release_first.set()
+        stale_sync.result(timeout=5)
+
+    assert current_result.status == "indexed"
+    assert current_result.vector_status == "indexed"
+    assert len(index.search("慢嵌入后删除并恢复的内容")) == 1
+    assert len(index.search_vector(
+        "慢嵌入后删除并恢复的内容", query_vector=_FakeEmbedding._vector("慢嵌入"), limit=4,
+    )) == 1
 
 
 def test_vector_partial_coverage_resumes_without_reembedding_completed_chunks(tmp_path, monkeypatch):

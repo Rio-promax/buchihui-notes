@@ -29,13 +29,20 @@ def summarize(adapter):
 @pytest.mark.parametrize(("url", "mode", "model", "expected"), [
     ("https://api.deepseek.com", "responses", "deepseek-flash", {"reasoning": {"effort": "none"}}),
     ("https://api.deepseek.com/v1/chat/completions", None, "deepseek-v4-pro", {"thinking": {"type": "disabled"}}),
-    ("https://gateway.example/v1/responses", None, "deepseek-flash", {}),
-    ("https://api.deepseek.com.gateway.example/responses", None, "deepseek-flash", {}),
-    ("https://api.deepseek.com/responses", None, "deepseek-unknown", {}),
+    ("https://api.siliconflow.cn/v1", "chat_completions", "deepseek-ai/DeepSeek-V4.1-Flash", {"enable_thinking": False}),
+    ("https://dashscope.aliyuncs.com/compatible-mode/v1", "chat_completions", "qwen3.8-max", {"enable_thinking": False}),
+    ("https://open.bigmodel.cn/api/paas/v4", "chat_completions", "glm-4.5", {"thinking": {"type": "disabled"}}),
+    ("https://ark.cn-beijing.volces.com/api/v3", "chat_completions", "doubao-seed", {"thinking": {"type": "disabled"}}),
+    ("https://api.moonshot.cn/v1", "chat_completions", "kimi-k2", {"thinking": {"type": "disabled"}}),
+    ("https://openrouter.ai/api/v1", "chat_completions", "deepseek/deepseek-r1", {"reasoning": {"effort": "none"}}),
+    ("https://api.openai.com/v1", "chat_completions", "gpt-5-mini", {"reasoning_effort": "none"}),
+    ("https://gateway.example/v1/responses", None, "any-model", {"reasoning": {"effort": "none"}}),
+    ("https://gateway.example/v1/chat/completions", None, "any-model", {"enable_thinking": False}),
 ])
-def test_summary_uses_thinking_control_for_verified_endpoint_and_model(monkeypatch, url, mode, model, expected):
+def test_summary_disables_thinking_across_providers(monkeypatch, url, mode, model, expected):
+    monkeypatch.setattr("app.adapters.summary.openai_compatible._THINKING_CONTROL_CACHE", {})
     adapter = OpenAICompatibleSummarizer(SummarySettings(
-        api_url=url, model=model, api_mode=mode, provider="qwen",
+        api_url=url, model=model, api_mode=mode, provider="openai-compatible",
     ))
     requests = []
 
@@ -48,7 +55,86 @@ def test_summary_uses_thinking_control_for_verified_endpoint_and_model(monkeypat
     monkeypatch.setattr(adapter, "_request", respond)
     assert FINAL in summarize(adapter).markdown
     assert len(requests) == 1
-    assert {key: val for key, val in requests[0].items() if key in ("reasoning", "thinking")} == expected
+    control_keys = ("reasoning", "thinking", "enable_thinking", "reasoning_effort")
+    assert {key: val for key, val in requests[0].items() if key in control_keys} == expected
+
+
+def test_unknown_api_falls_back_on_rejected_thinking_param_and_caches(monkeypatch):
+    monkeypatch.setattr("app.adapters.summary.openai_compatible._THINKING_CONTROL_CACHE", {})
+    adapter = OpenAICompatibleSummarizer(SummarySettings(
+        api_url="https://custom-relay.example/v1/chat/completions",
+        model="custom-reasoner",
+        api_mode="chat_completions",
+    ))
+    requests = []
+
+    def respond(payload):
+        requests.append(payload)
+        if "enable_thinking" in payload:
+            raise SummaryProviderError("总结服务返回错误（HTTP 400）：unknown parameter: enable_thinking")
+        return {"choices": [{"message": {"content": FINAL}}]}
+
+    monkeypatch.setattr(adapter, "_request", respond)
+    assert FINAL in summarize(adapter).markdown
+    assert len(requests) == 2
+    assert requests[0]["enable_thinking"] is False
+    assert requests[1]["thinking"] == {"type": "disabled"}
+
+    # Second call reuses the cached working patch without another 400 roundtrip.
+    assert FINAL in summarize(adapter).markdown
+    assert len(requests) == 3
+    assert requests[2]["thinking"] == {"type": "disabled"}
+
+
+def test_strict_api_falls_back_to_plain_payload_when_all_thinking_params_rejected(monkeypatch):
+    monkeypatch.setattr("app.adapters.summary.openai_compatible._THINKING_CONTROL_CACHE", {})
+    adapter = OpenAICompatibleSummarizer(SummarySettings(
+        api_url="https://strict-gateway.example/v1/chat/completions",
+        model="strict-model",
+        api_mode="chat_completions",
+    ))
+    requests = []
+
+    def respond(payload):
+        requests.append(payload)
+        for key in ("enable_thinking", "thinking", "reasoning_effort", "reasoning"):
+            if key in payload:
+                raise SummaryProviderError(f"总结服务返回错误（HTTP 400）：Extra inputs are not permitted: {key}")
+        return {"choices": [{"message": {"content": FINAL}}]}
+
+    monkeypatch.setattr(adapter, "_request", respond)
+    assert FINAL in summarize(adapter).markdown
+    assert len(requests) == 4
+    control_keys = ("reasoning", "thinking", "enable_thinking", "reasoning_effort")
+    assert not any(k in requests[-1] for k in control_keys)
+
+
+@pytest.mark.parametrize("error_msg", [
+    "总结服务返回错误（HTTP 401）：invalid api key",
+    "总结服务返回错误（HTTP 429）：rate limit exceeded",
+    "总结服务返回错误（HTTP 400）：maximum context length exceeded",
+    "总结服务返回错误（HTTP 400）：不支持 json_schema",
+    "总结服务返回错误（HTTP 400）：unsupported parameter: max_tokens",
+    "总结服务请求超时，请稍后重试；反复超时请在设置页调大超时时间",
+])
+def test_non_param_errors_do_not_trigger_thinking_fallback(monkeypatch, error_msg):
+    monkeypatch.setattr("app.adapters.summary.openai_compatible._THINKING_CONTROL_CACHE", {})
+    adapter = OpenAICompatibleSummarizer(SummarySettings(
+        api_url="https://custom-relay.example/v1/chat/completions",
+        model="custom-reasoner",
+        api_mode="chat_completions",
+    ))
+    calls = 0
+
+    def respond(_payload):
+        nonlocal calls
+        calls += 1
+        raise SummaryProviderError(error_msg)
+
+    monkeypatch.setattr(adapter, "_request", respond)
+    with pytest.raises(SummaryProviderError):
+        summarize(adapter)
+    assert calls == 1
 
 
 def responses_message(text):

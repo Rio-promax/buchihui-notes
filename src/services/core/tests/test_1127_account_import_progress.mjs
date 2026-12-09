@@ -12,6 +12,10 @@ const snapshotter = source.slice(
   source.indexOf("  function snapshotAccountImportItems("),
   source.indexOf("  function renderAccountImport()")
 );
+const accountImportTierSource = source.slice(
+  source.indexOf("  function accountImportTier("),
+  source.indexOf("  function randomDelay(")
+);
 
 function functionSource(startMarker, endMarker) {
   const start = source.indexOf(startMarker);
@@ -80,7 +84,7 @@ test("XHS import submits only visible selected candidates", async () => {
   };
   const submitted = [];
   const submit = functionSource("  async function submitAccountImport() {", "  async function continueAccountImport(");
-  await vm.runInNewContext(`(async () => { ${snapshotter}; ${submit}; await submitAccountImport(); })()`, {
+  await vm.runInNewContext(`(async () => { ${snapshotter}; ${accountImportTierSource}; ${submit}; await submitAccountImport(); })()`, {
     S: { accountImport: state, accountImportBatches: new Map() },
     performance, xhsOperationId: () => "test", accountImportCandidateKey: (_state, item) => item.id,
     trackUsage() {}, traceXhsFavorites() {}, syncXhsTaskStatus() {}, setInterval() {},
@@ -254,17 +258,18 @@ async function submitBilibiliResponse(response, options = {}) {
     ? 'const batch = S.accountImportBatches.get("favorite"); batch.retryRequested = true; await submitAccountImport();'
       + (options.resumeAfterPause ? ' if (["paused", "needs_login", "needs_verification", "platform_limit"].includes(batch.phase)) await submitAccountImport();' : "")
     : "";
-  await vm.runInNewContext(`(async () => { ${itemLabels}; ${snapshotter}; ${render}; ${submit}; await submitAccountImport(); ${retryRun} })()`, context);
+  await vm.runInNewContext(`(async () => { ${itemLabels}; ${snapshotter}; ${accountImportTierSource}; ${render}; ${submit}; await submitAccountImport(); ${retryRun} })()`, context);
   return { candidate, candidates, state, S, body, button, postCalls };
 }
 
 test("keeps the submitted title and URL and labels an accepted job as queued", async () => {
-  const { candidate, body } = await submitBilibiliResponse({
+  const { candidate, body, S } = await submitBilibiliResponse({
     accepted: [{ job: { id: "job-1", state: "queued" }, reused: false }],
     skipped: [], failed: [],
   });
 
-  assert.equal(candidate.duplicate_status, "queued");
+  assert.equal(candidate.duplicate_status, "processing");
+  assert.equal(S.accountImportBatches.get("favorite").items[0].status, "queued");
   assert.match(body.innerHTML, /原始标题/);
   assert.match(body.innerHTML, /https:\/\/www\.bilibili\.com\/video\/BV1/);
   assert.match(body.innerHTML, /已入队/);
@@ -301,14 +306,15 @@ test("continues after a candidate has an explicit failed response", async () => 
   ];
   const { S, postCalls } = await submitBilibiliResponse(null, {
     candidates,
-    post: async (_payload, { postCalls: calls }) => calls.length === 1
-      ? { accepted: [], skipped: [], failed: [{ url: candidates[0].url, reason: "明确失败" }] }
-      : { accepted: [{ job: { id: "job-2", state: "queued" } }], skipped: [], failed: [] },
+    post: async () => ({
+      accepted: [{ job: { id: "job-2", source_url: candidates[1].url, state: "queued" } }],
+      skipped: [], failed: [{ url: candidates[0].url, reason: "明确失败" }],
+    }),
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1", "video:BV2"]);
-  assert.deepEqual(batch.items.map((item) => item.status), ["failed", "queued"]);
+  assert.deepEqual(postCalls, ["video:BV2"]);
+  assert.deepEqual(batch.items.map((item) => item.status), ["queued", "failed"]);
   assert.equal(batch.failures[0].message, "明确失败");
 });
 
@@ -320,23 +326,26 @@ test("retries only explicit failures and keeps the original denominator", async 
   const { S, postCalls } = await submitBilibiliResponse(null, {
     candidates,
     retryAfterFirstRun: true,
-    post: async (_payload, { postCalls: calls }) => {
-      if (calls.length === 1) return { accepted: [], skipped: [], failed: [{ url: candidates[0].url, reason: "第一次失败" }] };
-      return { accepted: [{ job: { id: `job-${calls.length}`, state: "queued" } }], skipped: [], failed: [] };
+    post: async (payload, { postCalls: calls }) => {
+      if (calls.length === 1) return {
+        accepted: [{ job: { id: "job-2", source_url: candidates[1].url, state: "queued" } }],
+        skipped: [], failed: [{ url: candidates[0].url, reason: "第一次失败" }],
+      };
+      return { accepted: [{ job: { id: "job-1", source_url: candidates[0].url, state: "queued" } }], skipped: [], failed: [] };
     },
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1", "video:BV2", "video:BV1"]);
+  assert.deepEqual(postCalls, ["video:BV2", "video:BV1"]);
   assert.equal(batch.total, 2);
   assert.equal(batch.created, 2);
   assert.equal(batch.processed, 2);
   assert.equal(batch.phase, "completed");
   assert.deepEqual(batch.items.map((item) => item.status), ["queued", "queued"]);
-  assert.deepEqual(Array.from(batch.items[0].history), ["第一次失败"]);
+  assert.deepEqual(Array.from(batch.items[1].history), ["第一次失败"]);
 });
 
-test("stops the batch when the scan has expired and leaves later candidates unsubmitted", async () => {
+test("marks the whole bulk submission unsubmitted when its scan expired", async () => {
   const candidates = [
     { candidate_id: "video:BV1", selectable: true, title: "视频一", url: "https://www.bilibili.com/video/BV1" },
     { candidate_id: "video:BV2", selectable: true, title: "视频二", url: "https://www.bilibili.com/video/BV2" },
@@ -344,10 +353,7 @@ test("stops the batch when the scan has expired and leaves later candidates unsu
   ];
   const { S, postCalls } = await submitBilibiliResponse(null, {
     candidates,
-    post: async ({ candidate_ids: [id] }) => {
-      if (id === candidates[0].candidate_id) {
-        return { accepted: [], skipped: [], failed: [{ url: candidates[0].url, reason: "视频已删除" }] };
-      }
+    post: async () => {
       const error = new Error("扫描已过期");
       error.status = 404;
       error.detail = "scan_not_found";
@@ -356,13 +362,13 @@ test("stops the batch when the scan has expired and leaves later candidates unsu
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1", "video:BV2"]);
+  assert.deepEqual(postCalls, ["video:BV3"]);
   assert.equal(batch.phase, "scan_expired");
-  assert.deepEqual(batch.items.map((item) => item.status), ["failed", "not_submitted", "not_submitted"]);
+  assert.deepEqual(batch.items.map((item) => item.status), ["not_submitted", "not_submitted", "not_submitted"]);
   assert.match(batch.reason, /重新扫描/);
 });
 
-test("waits for the current response before stopping the remaining candidates", async () => {
+test("keeps all accepted candidates when a stop click races with bulk submission", async () => {
   const candidates = [
     { candidate_id: "video:BV1", selectable: true, title: "视频一", url: "https://www.bilibili.com/video/BV1" },
     { candidate_id: "video:BV2", selectable: true, title: "视频二", url: "https://www.bilibili.com/video/BV2" },
@@ -371,14 +377,16 @@ test("waits for the current response before stopping the remaining candidates", 
     candidates,
     post: async (_payload, context) => {
       context.S.accountImportBatches.get("favorite").stopRequested = true;
-      return { accepted: [{ job: { id: "job-1", state: "queued" } }], skipped: [], failed: [] };
+      return { accepted: candidates.map((candidate, index) => ({
+        job: { id: `job-${index + 1}`, source_url: candidate.url, state: "queued" },
+      })), skipped: [], failed: [] };
     },
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1"]);
-  assert.equal(batch.phase, "stopped");
-  assert.deepEqual(batch.items.map((item) => item.status), ["queued", "not_submitted"]);
+  assert.deepEqual(postCalls, ["video:BV2"]);
+  assert.equal(batch.phase, "completed");
+  assert.deepEqual(batch.items.map((item) => item.status), ["queued", "queued"]);
 });
 
 test("does not submit later candidates after a transport error leaves the current result unknown", async () => {
@@ -392,9 +400,9 @@ test("does not submit later candidates after a transport error leaves the curren
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1"]);
+  assert.deepEqual(postCalls, ["video:BV2"]);
   assert.equal(batch.phase, "failed");
-  assert.deepEqual(batch.items.map((item) => item.status), ["unknown", "not_submitted"]);
+  assert.deepEqual(batch.items.map((item) => item.status), ["unknown", "unknown"]);
 });
 
 test("never claims a task on a matching URL and timestamp alone", async () => {
@@ -464,12 +472,7 @@ test("reconciles an ambiguous response by returned job ID when URL matches multi
   const reconcile = functionSource("  async function reconcileBilibiliUnknown(", "  async function continueAccountImport(");
   const context = {
     S,
-    async api() {
-      return [
-        { id: "job-other", source_url: item.url },
-        { id: "job-current", source_url: item.url },
-      ];
-    },
+    async api() { return { id: "job-current", source_url: item.url }; },
     async syncJobsAfterMutation() {}, renderAccountImportProgress() {},
   };
 
@@ -491,6 +494,7 @@ test("keeps a Bilibili scan running in the background and records fetched and to
   const context = {
     S,
     accountScanPath: (source) => `/imports/bilibili/${source}-scans`,
+    accountImportCandidateKey: (_state, item) => item.candidate_id,
     async api(path) { assert.match(path, /watchlater-scans\/scan-1$/); return scans.shift(); },
     del() {}, renderAccountImport() {}, renderAccountImportProgress() {},
     setTimeout(callback) { callback(); return 1; },
@@ -505,15 +509,14 @@ test("keeps a Bilibili scan running in the background and records fetched and to
   assert.equal(state.candidates.length, 1);
 });
 
-test("keeps earlier Bilibili failures visible when a later item pauses for platform limit", async () => {
+test("preserves every candidate when the bulk request hits a platform limit", async () => {
   const candidates = [
     { candidate_id: "video:BV1", selectable: true, title: "视频一", url: "https://www.bilibili.com/video/BV1" },
     { candidate_id: "video:BV2", selectable: true, title: "视频二", url: "https://www.bilibili.com/video/BV2" },
   ];
   const { S, postCalls, state } = await submitBilibiliResponse(null, {
     candidates,
-    post: async (_payload, { postCalls: calls }) => {
-      if (calls.length === 1) return { accepted: [], skipped: [], failed: [{ url: candidates[0].url, reason: "明确失败" }] };
+    post: async () => {
       const error = new Error("平台限制");
       error.status = 429;
       error.detail = "rate_limit";
@@ -522,14 +525,14 @@ test("keeps earlier Bilibili failures visible when a later item pauses for platf
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1", "video:BV2"]);
+  assert.deepEqual(postCalls, ["video:BV2"]);
   assert.equal(batch.phase, "platform_limit");
-  assert.equal(batch.failures.length, 1);
-  assert.deepEqual(batch.items.map((item) => item.status), ["failed", "not_submitted"]);
+  assert.equal(batch.failures.length, 0);
+  assert.deepEqual(batch.items.map((item) => item.status), ["not_submitted", "not_submitted"]);
   assert.equal(state.submitting, false);
 });
 
-test("resumes a Bilibili failed-only retry subset after platform limit", async () => {
+test("retries only explicit Bilibili failures and preserves the denominator", async () => {
   const candidates = [
     { candidate_id: "video:BV1", selectable: true, title: "视频一", url: "https://www.bilibili.com/video/BV1" },
     { candidate_id: "video:BV2", selectable: true, title: "视频二", url: "https://www.bilibili.com/video/BV2" },
@@ -538,49 +541,44 @@ test("resumes a Bilibili failed-only retry subset after platform limit", async (
   const { S, postCalls } = await submitBilibiliResponse(null, {
     candidates,
     retryAfterFirstRun: true,
-    resumeAfterPause: true,
     post: async (_payload, { postCalls: calls }) => {
-      if (calls.length === 1) return { accepted: [], skipped: [], failed: [{ url: candidates[0].url, reason: "一次失败" }] };
-      if (calls.length === 2) return { accepted: [{ job: { id: "job-2", state: "queued" } }], skipped: [], failed: [] };
-      if (calls.length === 3) return { accepted: [], skipped: [], failed: [{ url: candidates[2].url, reason: "一次失败" }] };
-      if (calls.length === 4) {
-        const error = new Error("平台限制");
-        error.status = 429;
-        throw error;
-      }
-      return { accepted: [{ job: { id: `job-${calls.length}`, state: "queued" } }], skipped: [], failed: [] };
+      if (calls.length === 1) return {
+        accepted: candidates.slice(1).map((candidate, index) => ({
+          job: { id: `job-${index + 2}`, source_url: candidate.url, state: "queued" },
+        })),
+        skipped: [], failed: [{ url: candidates[0].url, reason: "一次失败" }],
+      };
+      return { accepted: [{ job: { id: "job-1", source_url: candidates[0].url, state: "queued" } }], skipped: [], failed: [] };
     },
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1", "video:BV2", "video:BV3", "video:BV1", "video:BV1", "video:BV3"]);
+  assert.deepEqual(postCalls, ["video:BV3", "video:BV1"]);
   assert.equal(batch.phase, "completed");
   assert.equal(batch.total, 3);
+  assert.equal(batch.created, 3);
+  assert.equal(batch.processed, 3);
   assert.deepEqual(batch.items.map((item) => item.status), ["queued", "queued", "queued"]);
 });
 
-test("classifies a Bilibili 422 candidate rejection as explicit failure and continues", async () => {
+test("marks a rejected Bilibili bulk request as failed without claiming enqueue", async () => {
   const candidates = [
     { candidate_id: "video:BV1", selectable: true, title: "视频一", url: "https://www.bilibili.com/video/BV1" },
     { candidate_id: "video:BV2", selectable: true, title: "视频二", url: "https://www.bilibili.com/video/BV2" },
   ];
   const { S, postCalls } = await submitBilibiliResponse(null, {
     candidates,
-    post: async (_payload, { postCalls: calls }) => {
-      if (calls.length === 1) {
-        const error = new Error("候选不可导入");
-        error.status = 422;
-        error.detail = "candidate_not_selectable";
-        throw error;
-      }
-      return { accepted: [{ job: { id: "job-2", state: "queued" } }], skipped: [], failed: [] };
+    post: async () => {
+      const error = new Error("候选不可导入");
+      error.status = 422;
+      error.detail = "candidate_not_selectable";
+      throw error;
     },
   });
 
   const batch = S.accountImportBatches.get("favorite");
-  assert.deepEqual(postCalls, ["video:BV1", "video:BV2"]);
-  assert.equal(batch.items[0].status, "failed");
-  assert.equal(batch.items[1].status, "queued");
+  assert.deepEqual(postCalls, ["video:BV2"]);
+  assert.deepEqual(batch.items.map((item) => item.status), ["failed", "failed"]);
   assert.equal(batch.processed, 2);
   assert.equal(batch.phase, "failed");
 });
@@ -630,7 +628,8 @@ test("renders source-specific controls for concurrent Bilibili and XHS imports",
   const action = functionSource("  async function onAction(act, target) {", "  function bindEvents() {");
   const shellCommands = [];
   const actionContext = {
-    S, renderAccountImportProgress() {},
+    S, renderAccountImportProgress() {}, closeXhsImportReminder() {},
+    findXhsImportBatch: () => xhsBatch,
     sendXhsShellCommand(action, payload) { shellCommands.push([action, payload.mode]); },
   };
   await vm.runInNewContext(`(async () => { ${action}; await onAction("account-import-xhs-open-browser", {}); })()`, actionContext);
@@ -661,7 +660,7 @@ test("stops an XHS batch after the current item settles", async () => {
     },
     async syncJobsAfterMutation() {}, toast() {},
     setTimeout: () => 1, clearInterval() {},
-    $: () => ({ hidden: true, classList: { toggle() {} } }),
+    $: () => ({ hidden: true, classList: { toggle() {} }, focus() {} }),
   };
 
   await vm.runInNewContext(`(async () => { ${worker}; await continueAccountImport(S.accountImportBatches.get("xiaohongshu")); })()`, context);
@@ -693,7 +692,7 @@ test("stops XHS submissions after an enqueue result becomes unknown", async () =
     },
     async syncJobsAfterMutation() {}, toast() {},
     setTimeout: () => 1, clearInterval() {},
-    $: () => ({ hidden: true, classList: { toggle() {} } }),
+    $: () => ({ hidden: true, classList: { toggle() {} }, focus() {} }),
   };
 
   await vm.runInNewContext(`(async () => { ${worker}; await continueAccountImport(S.accountImportBatches.get("xiaohongshu")); })()`, context);
@@ -802,7 +801,7 @@ test("retries only explicit XHS failures without changing the original denominat
     },
     async syncJobsAfterMutation() {}, toast() {},
     setTimeout: () => 1, clearInterval() {},
-    $: () => ({ hidden: true, classList: { toggle() {} } }),
+    $: () => ({ hidden: true, classList: { toggle() {} }, focus() {} }),
   };
 
   await vm.runInNewContext(`(async () => { ${worker}; await continueAccountImport(S.accountImportBatches.get("xiaohongshu")); })()`, context);
@@ -849,7 +848,7 @@ test("resumes an XHS failed-only retry subset after verification pause", async (
     },
     async syncJobsAfterMutation() {}, toast() {},
     setTimeout: () => 1, clearInterval() {},
-    $: () => ({ hidden: true, classList: { toggle() {} } }),
+    $: () => ({ hidden: true, classList: { toggle() {} }, focus() {} }),
   };
 
   await vm.runInNewContext(`(async () => { ${worker}; await continueAccountImport(S.accountImportBatches.get("xiaohongshu")); })()`, context);
@@ -879,7 +878,11 @@ test("wires XHS end in platform-limit and retry in a failed terminal state", asy
   const S = { accountImport: state, accountImportBatches: new Map([[state.source, batch]]) };
   const action = functionSource("  async function onAction(act, target) {", "  function bindEvents() {");
   let resumed = null;
-  const context = { S, renderAccountImportProgress() {}, stateImportResume: async (value) => { resumed = value; } };
+  const context = {
+    S, renderAccountImportProgress() {}, renderAccountImport() {}, syncXhsTaskStatus() {},
+    closeXhsImportReminder() {}, xhsImportReminder: null, findXhsImportBatch: () => batch,
+    cancelXhsRescan() {}, stateImportResume: async (value) => { resumed = value; },
+  };
 
   await vm.runInNewContext(`(async () => { ${action}; await onAction("account-import-xhs-end", { dataset: {} }); })()`, context);
 

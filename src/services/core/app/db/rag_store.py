@@ -421,20 +421,36 @@ class RagStore:
     def invalidate_content(self, content_id: str) -> None:
         """Withdraw all internal RAG evidence when a source is deleted."""
 
+        self.invalidate_contents_batch([content_id])
+
+    def invalidate_contents_batch(
+        self, content_ids: list[str] | tuple[str, ...], *, chunk_size: int = 200,
+    ) -> None:
+        """Withdraw internal RAG evidence for multiple deleted sources in batched transactions."""
+
+        unique_ids = list(dict.fromkeys(content_ids))
+        if not unique_ids:
+            return
         now = datetime.now(UTC)
-        with self.store.session_factory.begin() as session:
-            session.query(ContentTopicRow).filter_by(content_id=content_id).delete()
-            links = session.execute(select(ContentRagDetailTagRow).where(
-                ContentRagDetailTagRow.content_id == content_id,
-            )).scalars().all()
-            for link in links:
-                link.status = "invalid"
-                link.updated_at = now
-            coverage = session.get(RagCoverageRow, content_id)
-            if coverage is not None:
-                coverage.status = "source_missing"
-                coverage.error_code = "source_deleted"
-                coverage.updated_at = now
+        for offset in range(0, len(unique_ids), chunk_size):
+            batch = unique_ids[offset : offset + chunk_size]
+            with self.store.session_factory.begin() as session:
+                session.query(ContentTopicRow).filter(
+                    ContentTopicRow.content_id.in_(batch)
+                ).delete(synchronize_session=False)
+                links = session.execute(select(ContentRagDetailTagRow).where(
+                    ContentRagDetailTagRow.content_id.in_(batch),
+                )).scalars().all()
+                for link in links:
+                    link.status = "invalid"
+                    link.updated_at = now
+                coverages = session.execute(select(RagCoverageRow).where(
+                    RagCoverageRow.content_id.in_(batch),
+                )).scalars().all()
+                for coverage in coverages:
+                    coverage.status = "source_missing"
+                    coverage.error_code = "source_deleted"
+                    coverage.updated_at = now
 
     def upsert_detail_tag(
         self, *, name: str, definition: str, content_id: str,
@@ -749,15 +765,16 @@ class RagStore:
                 "created_at": row.created_at, "updated_at": row.updated_at,
                 "archived_at": row.archived_at}
 
-    def list_sessions(self, limit: int = 50, *, archived: bool = False) -> list[dict]:
+    def list_sessions(self, limit: int | None = None, *, archived: bool = False) -> list[dict]:
         query = select(RagSessionRow).where(RagSessionRow.deleted_at.is_(None))
         if archived:
             query = query.where(RagSessionRow.archived_at.is_not(None)).order_by(
                 RagSessionRow.archived_at.desc(), RagSessionRow.id)
         else:
             query = query.where(RagSessionRow.archived_at.is_(None)).order_by(
-                RagSessionRow.updated_at.desc()).limit(min(100, max(1, limit))
-                )
+                RagSessionRow.updated_at.desc(), RagSessionRow.id)
+            if limit is not None:
+                query = query.limit(min(100, max(1, limit)))
         with self.store.session_factory() as session:
             return [self.session_dict(row) for row in session.scalars(query)]
 
@@ -879,6 +896,29 @@ class RagStore:
                 query.cancel_requested = True
                 query.status = "cancelling"
                 query.updated_at = row.updated_at
+
+    def delete_archived_sessions(self) -> int:
+        now = datetime.now(UTC)
+        with self.store.session_factory.begin() as session:
+            rows = session.execute(select(RagSessionRow).where(
+                RagSessionRow.deleted_at.is_(None),
+                RagSessionRow.archived_at.is_not(None),
+            )).scalars().all()
+            if not rows:
+                return 0
+            session_ids = [row.id for row in rows]
+            for row in rows:
+                row.deleted_at = now
+                row.updated_at = now
+            queries = session.execute(select(RagQueryRow).where(
+                RagQueryRow.session_id.in_(session_ids),
+                RagQueryRow.status.in_(["queued", "running", "cancelling"]),
+            )).scalars().all()
+            for query in queries:
+                query.cancel_requested = True
+                query.status = "cancelling"
+                query.updated_at = now
+            return len(rows)
 
     def upsert_scan_item(self, *, query_id: str, content_id: str, source_version: str,
                          cursor: str | None, decision: str, evidence_refs: list[str],

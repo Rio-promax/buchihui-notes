@@ -2,7 +2,7 @@
 ; MultisourceKB Inno Setup Script (v0.3.0)
 ; =====================================================================
 
-#define AppName "天南笔记"
+#define AppName "不吃灰收藏"
 #define AppVersion "0.3.0"
 #define AppPublisher "MultisourceKB Project"
 #define AppExeName "MultisourceKB.exe"

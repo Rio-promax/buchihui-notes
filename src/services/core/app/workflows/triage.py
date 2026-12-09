@@ -29,13 +29,110 @@ from app.knowledge.prompts import TRIAGE_PREVIEW_PROMPT, TRIAGE_SUGGEST_PROMPT
 _HIGH_EVIDENCE_SPECULATION = re.compile(
     r"^(可能|似乎|大概|也许|疑似)|可能是|似乎|大概讲|也许涉及"
 )
+_BOILERPLATE_HEADING = re.compile(
+    r"^(内容总结|总结|正文总结|摘要|概述|前言|结语|附录|参考|其他|小结)$"
+)
+SUGGEST_MAX_GROUPS = 10
+SUGGEST_SAMPLE_LIMIT = 300
+_SUGGEST_BRIEF_MAX_CHARS = 120
+_SUGGEST_CRITERION_MAX_CHARS = 80
+_CARD_FALLBACK_SUMMARY_MAX_CHARS = 150
+_CARD_SHORT_INTRO_THRESHOLD = 20
+_CARD_LONG_SUMMARY_MIN_CHARS = 600
+_CARD_MAX_HEADINGS = 4
+_CARD_HEADING_MAX_CHARS = 24
+_CONTAINER_GRANULARITY_RULES = {
+    "folder": (
+        "收藏夹：按“主题域、项目或长期使用场景”划分的中粗粒度主归属集合；"
+        "各组应尽量互斥，让大多数内容都能落入 1 个明确的主收藏夹。"
+    ),
+    "tag": (
+        "标签：按“内容形态、方法维度或横切属性”划分的细分标记；"
+        "所有提议标签应保持同一维度风格，不与宽泛大类混层。"
+    ),
+}
+_PREVIEW_CARDINALITY_RULES = {
+    "folder": (
+        "收藏夹：每条内容优先匹配 1 个最贴合的主收藏夹（仅当核心内容同时跨两个并列主题时给 2 个）；"
+        "若已有一个明确的 high 主归属，不要再给仅边缘相关的其他收藏夹追加 maybe。"
+    ),
+    "tag": (
+        "标签：每条内容通常匹配 0–3 个适用标签；仅在内容明确体现该标签对应属性时输出。"
+    ),
+}
+
+
+def _extract_summary_fallback(summary: str, max_chars: int) -> str:
+    """Return the first meaningful body paragraph from summary markdown, skipping bare headings."""
+
+    blocks = [part.strip() for part in re.split(r"\n\s*\n", summary) if part.strip()]
+    body_candidate = ""
+    heading_candidate = ""
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        non_heading_lines = [line for line in lines if not re.match(r"^#{1,6}\s+", line)]
+        if non_heading_lines:
+            body_candidate = re.sub(r"\s+", " ", " ".join(non_heading_lines)).strip()
+            if body_candidate:
+                break
+        elif not heading_candidate:
+            cleaned = re.sub(r"^#{1,6}\s+", "", lines[0]).strip()
+            if cleaned and not _BOILERPLATE_HEADING.fullmatch(cleaned):
+                heading_candidate = cleaned
+    chosen = body_candidate or heading_candidate
+    return re.sub(r"\s+", " ", chosen).strip()[:max_chars]
+
+
+def _extract_long_summary_headings(summary: str) -> list[str]:
+    if len(summary) < _CARD_LONG_SUMMARY_MIN_CHARS:
+        return []
+    headings: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"^#{2,3}\s+(.+?)\s*$", summary, re.MULTILINE):
+        heading = re.sub(r"\s+", " ", match.group(1)).strip()
+        heading = re.sub(r"^[*_`]+|[*_`]+$", "", heading).strip()
+        if not heading or _BOILERPLATE_HEADING.fullmatch(heading):
+            continue
+        clipped = heading[:_CARD_HEADING_MAX_CHARS]
+        if clipped in seen:
+            continue
+        seen.add(clipped)
+        headings.append(clipped)
+        if len(headings) >= _CARD_MAX_HEADINGS:
+            break
+    return headings
+
+
+def build_triage_suggest_card(
+    item: Mapping[str, Any] | ContentItem | dict[str, Any],
+) -> dict[str, str] | None:
+    """Build a compact id + title + brief card so grouping suggestions see up to 300 items."""
+
+    material_level = _item_value(item, "material_level")
+    introduction = re.sub(r"\s+", " ", str(_item_value(item, "introduction", "") or "")).strip()
+    summary = str(_item_value(item, "summary_text", "") or "").strip()
+    if material_level == "M0" or not (introduction or summary):
+        return None
+
+    title = str(_item_value(item, "title", "") or "").strip()[:60]
+    brief = introduction
+    if (not brief or len(brief) < _CARD_SHORT_INTRO_THRESHOLD) and summary:
+        fallback = _extract_summary_fallback(summary, _SUGGEST_BRIEF_MAX_CHARS)
+        if fallback and fallback not in brief:
+            brief = f"{brief}；{fallback}" if brief else fallback
+    brief = re.sub(r"\s+", " ", brief).strip()[:_SUGGEST_BRIEF_MAX_CHARS]
+    return {
+        "id": str(_item_value(item, "id", "") or ""),
+        "title": title,
+        "brief": brief,
+    }
 
 
 def build_triage_card(item: Mapping[str, Any] | ContentItem | dict[str, Any]) -> dict[str, str] | None:
-    """Build a compact, deterministic card shared by suggestions and preview."""
+    """Build an introduction-first preview card, adding compact section headings for long summaries."""
 
     material_level = _item_value(item, "material_level")
-    introduction = str(_item_value(item, "introduction", "") or "").strip()
+    introduction = re.sub(r"\s+", " ", str(_item_value(item, "introduction", "") or "")).strip()
     summary = str(_item_value(item, "summary_text", "") or "").strip()
     if material_level == "M0" or not (introduction or summary):
         return None
@@ -60,72 +157,23 @@ def build_triage_card(item: Mapping[str, Any] | ContentItem | dict[str, Any]) ->
     else:
         duration_label = ">20分钟"
 
-    card = {
+    brief = introduction
+    if (not brief or len(brief) < _CARD_SHORT_INTRO_THRESHOLD) and summary:
+        fallback = _extract_summary_fallback(summary, _CARD_FALLBACK_SUMMARY_MAX_CHARS)
+        if fallback and fallback not in brief:
+            brief = f"{brief}；{fallback}" if brief else fallback
+    feature_parts: list[str] = [brief] if brief else []
+    headings = _extract_long_summary_headings(summary)
+    if headings:
+        feature_parts.append("小节：" + " / ".join(headings))
+
+    return {
         "id": str(_item_value(item, "id", "") or ""),
         "title": title,
         "platform": platform,
         "duration_label": duration_label,
-        "features": "",
+        "features": "\n".join(feature_parts).strip(),
     }
-    if len(json.dumps(card, ensure_ascii=False)) > 350:
-        while card["title"] and len(json.dumps(card, ensure_ascii=False)) > 350:
-            card["title"] = card["title"][:-1]
-    feature_parts: list[str] = []
-
-    def append_text(value: str, *, reserve_chars: int = 0) -> bool:
-        value = value.strip()
-        if not value:
-            return True
-        separator_json_len = 2 if feature_parts else 0
-        available = 350 - len(json.dumps(card, ensure_ascii=False)) - separator_json_len - reserve_chars
-        if available <= 0:
-            return False
-        text = value[:available]
-        feature_parts.append(text)
-        card["features"] = "\n".join(feature_parts)
-        while len(json.dumps(card, ensure_ascii=False)) > 350:
-            if feature_parts[-1]:
-                feature_parts[-1] = feature_parts[-1][:-1]
-            else:
-                feature_parts.pop()
-                card["features"] = "\n".join(feature_parts)
-                return False
-            card["features"] = "\n".join(feature_parts)
-        if not feature_parts[-1]:
-            feature_parts.pop()
-            card["features"] = "\n".join(feature_parts)
-            return False
-        return len(feature_parts[-1]) == len(value)
-
-    if introduction:
-        append_text(introduction)
-
-    headings = [
-        match.group(1).strip()
-        for match in re.finditer(r"^#{2,3}\s+(.+?)\s*$", summary, re.MULTILINE)
-        if match.group(1).strip()
-    ][:5]
-    for heading in headings:
-        if not append_text(heading):
-            break
-
-    paragraphs = [
-        re.sub(r"^#{1,6}\s+", "", part.strip(), flags=re.MULTILINE).strip()
-        for part in re.split(r"\n\s*\n", summary)
-        if part.strip()
-    ]
-    paragraphs = [part for part in paragraphs if part]
-    if len(json.dumps(card, ensure_ascii=False)) < 310 and paragraphs:
-        first = paragraphs[0]
-        last = paragraphs[-1]
-        if first == last:
-            append_text(first)
-        else:
-            append_text(first, reserve_chars=40)
-            append_text(last)
-
-    card["features"] = "\n".join(feature_parts)
-    return card
 
 
 def suggest_groups(
@@ -143,8 +191,8 @@ def suggest_groups(
         return {"groups": [], "insufficient_ids": insufficient_ids}
 
     sampled_cards = [
-        card for record in _sample_evenly(eligible_records, 40)
-        if (card := build_triage_card(record)) is not None
+        card for record in _sample_evenly(eligible_records, SUGGEST_SAMPLE_LIMIT)
+        if (card := build_triage_suggest_card(record)) is not None
     ]
     if not sampled_cards:
         return {"groups": [], "insufficient_ids": insufficient_ids}
@@ -179,12 +227,19 @@ def suggest_groups(
         for group in selected_groups
     ]
     unselected = [
-        {"id": group.id, "name": group.name}
+        {
+            "id": group.id,
+            "name": group.name,
+            "total_count": int(getattr(group, "content_count", 0) or 0),
+        }
         for group in library_groups
         if group.id not in selected_ids
     ]
     prompt = _replace_prompt(TRIAGE_SUGGEST_PROMPT, {
         "target_kind_label": label,
+        "container_granularity_rule": _CONTAINER_GRANULARITY_RULES.get(
+            target_kind, _CONTAINER_GRANULARITY_RULES["folder"],
+        ),
         "scope_label_or_default": scope_label or "全部内容",
         "user_goal_or_none": goal or "无",
         "selected_groups_json": json.dumps(selected_groups_for_prompt, ensure_ascii=False),
@@ -193,36 +248,45 @@ def suggest_groups(
     })
     response = _complete_json(summarizer_factory, prompt, _suggest_schema(target_kind))
     valid_ids = {card["id"] for card in sampled_cards}
-    valid_existing_ids = {group.id for group in library_groups if group.id not in selected_ids}
+    existing_group_by_id = {group.id: group for group in library_groups if group.id not in selected_ids}
     seen_temp_ids: set[str] = set()
+    seen_existing_ids: set[str] = set()
     groups: list[dict[str, Any]] = []
     for item in response.get("groups", []) if isinstance(response.get("groups"), list) else []:
-        if not isinstance(item, dict) or len(groups) >= 6:
+        if not isinstance(item, dict) or len(groups) >= SUGGEST_MAX_GROUPS:
             continue
         name = str(item.get("name") or "").strip()
-        criterion = str(item.get("criterion") or "").strip()
+        criterion = str(item.get("criterion") or "").strip()[:_SUGGEST_CRITERION_MAX_CHARS]
         temp_id = str(item.get("temp_id") or "").strip()
         rep_ids = list(dict.fromkeys(
             str(value) for value in item.get("rep_ids", []) if str(value) in valid_ids
-        )) if isinstance(item.get("rep_ids"), list) else []
+        ))[:3] if isinstance(item.get("rep_ids"), list) else []
         existing_id = item.get("existing_group_id")
+        existing_id_str = str(existing_id) if existing_id is not None else None
+        if existing_id_str is not None:
+            existing_group = existing_group_by_id.get(existing_id_str)
+            if existing_group is None or existing_id_str in seen_existing_ids:
+                continue
+            name = existing_group.name
         if (
             item.get("kind") != target_kind
             or not temp_id
             or temp_id in seen_temp_ids
-            or not 2 <= len(name) <= 8
-            or not 15 <= len(criterion) <= 35
-            or not 2 <= len(rep_ids) <= 3
-            or (existing_id is not None and str(existing_id) not in valid_existing_ids)
+            or (existing_id_str is None and not 2 <= len(name) <= 12)
+            or (existing_id_str is not None and not name)
+            or len(criterion) < 8
+            or not rep_ids
         ):
             continue
         seen_temp_ids.add(temp_id)
+        if existing_id_str is not None:
+            seen_existing_ids.add(existing_id_str)
         groups.append({
             "temp_id": temp_id,
             "name": name,
             "kind": target_kind,
             "criterion": criterion,
-            "existing_group_id": str(existing_id) if existing_id is not None else None,
+            "existing_group_id": existing_id_str,
             "rep_ids": rep_ids,
         })
     return {"groups": groups, "insufficient_ids": insufficient_ids}
@@ -242,6 +306,7 @@ def preview_matches(
             "insufficient_ids": insufficient_ids,
             "matches": [],
             "unmatched_ids": [],
+            "already_in_ids": [],
             "needs_refine_ids": [],
         }
     if not groups:
@@ -249,6 +314,7 @@ def preview_matches(
             "insufficient_ids": insufficient_ids,
             "matches": [],
             "unmatched_ids": [card["id"] for card in cards],
+            "already_in_ids": [],
             "needs_refine_ids": _needs_refine(cards, summaries, []),
         }
 
@@ -261,8 +327,8 @@ def preview_matches(
     ]
     prompt = _replace_prompt(TRIAGE_PREVIEW_PROMPT, {
         "target_kind_label": "收藏夹" if target_kind == "folder" else "标签",
-        "kind_cardinality_rule：收藏夹通常 0–2 个；标签通常 0–3 个": (
-            "收藏夹通常 0–2 个；标签通常 0–3 个"
+        "kind_cardinality_rule": _PREVIEW_CARDINALITY_RULES.get(
+            target_kind, _PREVIEW_CARDINALITY_RULES["folder"],
         ),
         "target_groups_json": json.dumps(target_groups, ensure_ascii=False),
         "batch_items_json": json.dumps(prompt_cards, ensure_ascii=False),
@@ -301,7 +367,13 @@ def preview_matches(
 
     matched_content_ids = {item["content_id"] for item in matches}
     high_content_ids = {item["content_id"] for item in matches if item["tier"] == "high"}
-    unmatched_ids = [card["id"] for card in cards if card["id"] not in matched_content_ids]
+    already_in_content_ids = set(already_in_by_content)
+    already_in_ids = [card["id"] for card in cards if card["id"] in already_in_content_ids]
+    unmatched_ids = [
+        card["id"] for card in cards
+        if card["id"] not in matched_content_ids
+        and card["id"] not in already_in_content_ids
+    ]
     needs_refine_ids = [
         card["id"] for card in cards
         if card["id"] not in high_content_ids
@@ -311,6 +383,7 @@ def preview_matches(
         "insufficient_ids": insufficient_ids,
         "matches": matches,
         "unmatched_ids": unmatched_ids,
+        "already_in_ids": already_in_ids,
         "needs_refine_ids": needs_refine_ids,
     }
 
@@ -352,8 +425,8 @@ def refine_maybe(
 
     prompt = _replace_prompt(TRIAGE_PREVIEW_PROMPT, {
         "target_kind_label": "收藏夹" if target_kind == "folder" else "标签",
-        "kind_cardinality_rule：收藏夹通常 0–2 个；标签通常 0–3 个": (
-            "收藏夹通常 0–2 个；标签通常 0–3 个"
+        "kind_cardinality_rule": _PREVIEW_CARDINALITY_RULES.get(
+            target_kind, _PREVIEW_CARDINALITY_RULES["folder"],
         ),
         "target_groups_json": json.dumps(target_groups, ensure_ascii=False),
         "batch_items_json": json.dumps(items, ensure_ascii=False),
@@ -555,9 +628,13 @@ def _should_downgrade_high(evidence: str, title: str) -> bool:
 
     normalized_evidence = without_punctuation(evidence)
     normalized_title = without_punctuation(title)
-    return bool(normalized_evidence and (
+    return bool(normalized_evidence and normalized_title and (
         normalized_evidence == normalized_title
-        or normalized_evidence in normalized_title
+        or (
+            len(normalized_title) >= 10
+            and normalized_evidence in normalized_title
+            and len(normalized_evidence) >= len(normalized_title) * 0.85
+        )
     ))
 
 
@@ -570,7 +647,7 @@ def _complete_json(
     try:
         response, _metadata = summarizer.complete_json(
             prompt, schema, timeout=summarizer.settings.timeout_seconds,
-            max_output_tokens=3000,
+            max_output_tokens=4000,
         )
     except SummaryProviderError as error:
         if "HTTP 400" not in str(error).upper() or summarizer.json_object_mode:
@@ -581,7 +658,7 @@ def _complete_json(
         )
         response, _metadata = fallback.complete_json(
             prompt, schema, timeout=fallback.settings.timeout_seconds,
-            max_output_tokens=3000,
+            max_output_tokens=4000,
         )
     return response
 
@@ -605,7 +682,7 @@ def _suggest_schema(target_kind: str) -> dict[str, Any]:
         "type": "object", "additionalProperties": False,
         "properties": {
             "groups": {
-                "type": "array", "maxItems": 6,
+                "type": "array", "maxItems": SUGGEST_MAX_GROUPS,
                 "items": {
                     "type": "object", "additionalProperties": False,
                     "properties": {

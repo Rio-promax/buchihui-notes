@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 
+from httpx import ASGITransport, AsyncClient
 from fastapi.testclient import TestClient
 
 from app.api import main as main_mod
@@ -143,3 +147,60 @@ def test_r10_upload_rejects_oversized_content_length_and_stream(tmp_path: Path, 
     )
     assert stream_resp.status_code == 413
     assert list((tmp_path / "data" / "uploads").glob("*")) == []
+
+
+def test_local_upload_processing_does_not_block_health_route(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PRODUCT_DATA_DIR", str(tmp_path / "data"))
+    app = create_app(
+        database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
+        archive_root=tmp_path / "archives",
+    )
+    _configure_summary(app)
+    monkeypatch.setattr(app.state.job_queue, "submit", lambda *args, **kwargs: None)
+    client = TestClient(app)
+    entered = Event()
+    release = Event()
+    entered_at: list[float] = []
+    original_prepare = main_mod.prepare_local_import
+
+    def slow_prepare(*args, **kwargs):
+        entered_at.append(monotonic())
+        entered.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("test did not release slow local import")
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(main_mod, "prepare_local_import", slow_prepare)
+    def release_after_slow_call() -> None:
+        if entered.wait(timeout=2):
+            sleep(0.5)
+            release.set()
+
+    releaser = Thread(target=release_after_slow_call, daemon=True)
+    releaser.start()
+
+    async def exercise_routes() -> None:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test",
+        ) as async_client:
+            upload = asyncio.create_task(async_client.post(
+                "/api/v1/imports/local-file",
+                headers={"X-File-Name": "notes.txt"},
+                content="上传处理期间仍应响应健康检查".encode("utf-8"),
+            ))
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set()
+            health = await asyncio.wait_for(async_client.get("/health"), timeout=3)
+            assert health.status_code == 200
+            assert monotonic() - entered_at[0] < 0.4
+            release.set()
+            assert (await asyncio.wait_for(upload, timeout=5)).status_code == 201
+
+    try:
+        asyncio.run(exercise_routes())
+    finally:
+        release.set()
+        releaser.join(timeout=1)

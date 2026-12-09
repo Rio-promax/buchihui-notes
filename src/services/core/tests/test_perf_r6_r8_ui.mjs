@@ -46,3 +46,36 @@ test("R6/R7/R8 UI contracts are wired in index.html and app.js", () => {
   // Syntax-check via vm.Script
   new vm.Script(js, { filename: "app.js" });
 });
+
+test("R8 unknown import reconciliation fetches the single job by id", async () => {
+  const { js } = loadAppContext();
+  const start = js.indexOf("  async function reconcileBilibiliUnknown(");
+  const end = js.indexOf("\n  async function continueAccountImport(", start);
+  assert.ok(start >= 0 && end > start);
+  const requests = [];
+  const item = {
+    candidateId: "candidate-1",
+    status: "unknown",
+    uncertainJobId: "job-123",
+    url: "https://example.test/source",
+    sourceItem: {},
+  };
+  const batch = { items: [item], created: 0, reason: "", phase: "processing", failures: [] };
+  const context = {
+    S: { accountImportBatches: new Map([["source", batch]]) },
+    api: async (path) => {
+      requests.push(path);
+      return { id: "job-123", source_url: item.url };
+    },
+    renderAccountImportProgress() {},
+    syncJobsAfterMutation: async () => {},
+    encodeURIComponent,
+    String,
+  };
+  vm.createContext(context);
+  vm.runInContext(js.slice(start, end), context);
+  await context.reconcileBilibiliUnknown("source", "candidate-1");
+  assert.deepEqual(requests, ["/jobs/job-123"]);
+  assert.equal(item.status, "queued");
+  assert.equal(batch.created, 1);
+});

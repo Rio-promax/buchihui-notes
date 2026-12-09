@@ -12,8 +12,8 @@
     <OutputPath>../../../local/desktop-shell/bin/$(Configuration)/</OutputPath>
     <Version>0.3.0</Version>
     <ApplicationIcon>ProductIcon.ico</ApplicationIcon>
-    <Product>天南笔记</Product>
-    <AssemblyTitle>天南笔记</AssemblyTitle>
+    <Product>不吃灰收藏</Product>
+    <AssemblyTitle>不吃灰收藏</AssemblyTitle>
   </PropertyGroup>
 
   <ItemGroup>

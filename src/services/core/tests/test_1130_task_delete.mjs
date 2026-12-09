@@ -28,6 +28,7 @@ test("single task deletion refreshes after cancellation even if DELETE fails", a
     $$: () => [],
     toast: (message) => notices.push(message),
     renderJobsToolbar: () => {},
+    renderJobs: () => {},
   };
   const deleteStart = source.indexOf("  async function deleteJobWithState(");
   const deleteEnd = source.indexOf("  async function checkDuplicateJobs(", deleteStart);

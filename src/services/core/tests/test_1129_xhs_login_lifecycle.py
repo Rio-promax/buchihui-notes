@@ -125,13 +125,14 @@ class XhsLoginForm {
         if (CheckThrows) throw new InvalidOperationException("session failed");
         return SlowCheck?.Task ?? Task.FromResult(new XhsSessionResult(Status, "session"));
     }
+    public Task<XhsSessionResult> CheckSessionCurrentAsync() => CheckSessionAsync(preserveCurrentPage: true);
     public Task<XhsSessionResult> ScanFavoritesAsync(string id, string task, string scope, string album) {
         Scans++; return Task.FromResult(new XhsSessionResult("CONNECTED", "scanned"));
     }
-    public Task<XhsSessionResult> ReadNoteLinkAsync(string url, bool current) {
+    public Task<XhsSessionResult> ReadNoteLinkAsync(string url, bool current, bool verifyRecovery = false) {
         Reads++; return Task.FromResult(new XhsSessionResult("CONNECTED", "read"));
     }
-    public Task<XhsSessionResult> ReadNoteAsync(string op, string url, string scope, string album) => ReadNoteLinkAsync(url, false);
+    public Task<XhsSessionResult> ReadNoteAsync(string op, string url, string scope, string album) => ReadNoteLinkAsync(url, false, false);
     public Task<XhsSessionResult> ClearCookiesAndVerifyAsync() => Task.FromResult(new XhsSessionResult("NOT_CONNECTED", "cleared"));
     public void CancelFavoritesScan(string id) { Cancels++; }
     public void CloseForShutdown() { _shuttingDown = true; IsDisposed = true; FormClosed?.Invoke(this, EventArgs.Empty); Closed.TrySetResult(); }

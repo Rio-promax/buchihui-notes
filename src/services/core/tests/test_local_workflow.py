@@ -575,6 +575,10 @@ def test_ui_is_served_from_root(tmp_path: Path) -> None:
     response = client.get("/")
 
     assert response.status_code == 200
-    assert "天南笔记" in response.text
+    assert "不吃灰收藏" in response.text
+    assert 'data-section="about"' in response.text
     assert 'id="intake-preview"' in response.text
     assert 'data-view-target="jobs"' not in response.text
+    icon_response = client.get("/ui/product-icon.png")
+    assert icon_response.status_code == 200
+    assert icon_response.headers["content-type"] == "image/png"

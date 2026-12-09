@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../app/ui/app.js", import.meta.url), "utf8");
 function harness() {
-  const ctx = { API: "/api/v1", jobEvents: new Map(), esc: String, jobState: (job) => ({ key: job.state }) };
+  const ctx = { API: "/api/v1", jobEvents: new Map(), jobActionsInFlight: new Map(), esc: String, jobState: (job) => ({ key: job.state }) };
   vm.createContext(ctx);
   const constants = source.slice(source.indexOf('  const JOB_STAGE_ORDER ='), source.indexOf('  /* R1/R3/R10：'));
   const stages = source.slice(source.indexOf('  function jobStagesHtml(job)'), source.indexOf('  /* 11-18 R2：排队位次'));

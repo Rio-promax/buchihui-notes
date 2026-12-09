@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>天南笔记</title>
-  <link rel="stylesheet" href="/ui/style.css?v=setup-guide" />
-  <script defer src="/ui/app.js"></script>
+  <title>不吃灰收藏</title>
+  <link rel="icon" type="image/png" href="/ui/product-icon.png" />
+  <link rel="stylesheet" href="/ui/style.css?v=tile-tag-clean" />
+  <script defer src="/ui/app.js?v=tile-tag-clean"></script>
 </head>
 <body>
   <!-- 图标集：5 个导航（含太阳）+ 各页功能图标 -->
@@ -92,7 +93,7 @@
               <span class="dropzone" id="intake-drop"><svg class="ico"><use href="#i-file"/></svg><span>拖入文件，或点击选择本地媒体</span><input class="visually-hidden" type="file" id="intake-file" multiple /></span>
             </label>
             <div class="intake-card__query">
-              <button class="btn btn--outline" type="button" data-act="intake-local">识别</button>
+              <div class="intake-local-files" id="intake-local-files" aria-live="polite" hidden></div>
               <span class="intake-count" id="intake-local-count" role="status" aria-live="polite">识别 0 个</span>
             </div>
           </div>
@@ -117,9 +118,6 @@
 
           <section class="account-import-strip account-import-strip--compact" aria-label="账号快捷导入">
             <h2 class="account-import-strip__title">账号快捷导入</h2>
-            <button class="account-import-progress" id="account-import-progress" type="button" data-act="account-import-progress-open" aria-haspopup="dialog" hidden>
-              <span></span><span class="account-import-progress__sphere" aria-hidden="true"></span>
-            </button>
             <div class="account-import-strip__actions">
               <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="favorite">B站收藏</button>
               <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="watchlater">B站稍后再看</button>
@@ -131,7 +129,6 @@
           <div class="intake-card__divider"></div>
 
           <div class="intake-card__foot">
-            <span class="intake-submit__check"><span>提交前检查</span><span class="dot" aria-label="检查通过"></span></span>
             <div class="intake-card__actions">
               <button class="btn btn--quiet" type="button" data-act="intake-clear">清空</button>
               <button class="btn btn--primary" type="button" data-act="intake-submit">提交</button>
@@ -398,6 +395,7 @@
             <h1 class="ask-sessions__brand">AI 问答</h1>
             <h2 class="pane__title">会话</h2>
             <button class="btn btn--outline btn--wide" type="button" data-act="ask-new"><svg class="ico"><use href="#i-plus"/></svg> 新会话</button>
+            <button class="btn btn--quiet btn--wide" type="button" data-act="ask-archive-open">已归档</button>
             <div class="ask-sessions__list" id="ask-sessions" role="list"></div>
           </aside>
 
@@ -416,7 +414,7 @@
                 <button class="btn btn--primary" type="button" data-act="ask-send">发送</button>
               </div>
             </div>
-            <span class="visually-hidden" id="ask-scope-note" role="status"></span>
+            <div class="ask-scope__active" id="ask-scope-note" role="status"></div>
           </section>
 
           <div class="ask-resizer" data-resizer="settings" role="separator" aria-orientation="vertical" aria-label="调整设置栏宽度"></div>
@@ -458,6 +456,7 @@
             <button class="set-nav__item" type="button" data-section="storage">存储</button>
             <button class="set-nav__item" type="button" data-section="appearance">外观</button>
             <button class="set-nav__item" type="button" data-section="access" hidden>访问</button>
+            <button class="set-nav__item" type="button" data-section="about">关于</button>
           </nav>
           <section class="card set-pane" id="set-pane" aria-live="polite"></section>
         </div>
@@ -498,9 +497,10 @@
                 <h2 class="doc-section-label">内容总结</h2>
                 <div class="doc-section-head__actions">
                   <button class="icon-btn doc-section-head__btn" id="doc-intro-regen-btn" type="button" data-act="doc-intro-regen" data-tip="重新生成简介" aria-label="重新生成简介"><svg class="ico"><use href="#i-refresh"/></svg></button>
-                  <button class="link-btn" id="doc-edit-btn" type="button" data-act="doc-edit">编辑</button>
+                  <button class="link-btn" id="doc-edit-btn" type="button" data-act="doc-edit">编辑简介</button>
                 </div>
               </div>
+              <div class="doc-resummarize-status" id="doc-resummarize-status" role="status" hidden></div>
               <p class="doc-intro" id="doc-intro">—</p>
               <div class="doc-tag-editor" id="doc-tag-editor" hidden></div>
               <article class="doc-article" id="doc-article"></article>
@@ -528,6 +528,10 @@
     </main>
   </div>
 
+  <button class="account-import-progress" id="account-import-progress" type="button" data-act="account-import-progress-open" aria-haspopup="dialog" hidden>
+    <span></span><span class="account-import-progress__sphere" aria-hidden="true"></span>
+  </button>
+
   <!-- Tooltip 浮层 -->
   <div class="tip" id="tip" role="tooltip" hidden></div>
 
@@ -550,7 +554,10 @@
     <section class="confirm-dialog__panel ask-archive-panel" role="dialog" aria-modal="true" aria-labelledby="ask-archive-title">
       <h2 id="ask-archive-title">已归档会话</h2>
       <div id="ask-archive-list" aria-live="polite"></div>
-      <div class="confirm-dialog__actions"><button class="btn btn--quiet" type="button" data-act="ask-archive-close">关闭</button></div>
+      <div class="confirm-dialog__actions">
+        <button class="link-btn link-btn--danger" type="button" id="ask-archive-delete-all" data-act="ask-archive-delete-all" hidden>全部删除</button>
+        <button class="btn btn--quiet" type="button" data-act="ask-archive-close">关闭</button>
+      </div>
     </section>
   </div>
 
@@ -665,8 +672,30 @@
       <div class="account-import-modal__body" id="account-import-progress-body"></div>
     </section>
   </div>
+  <div class="account-import-modal xhs-import-reminder" id="xhs-import-reminder" hidden>
+    <div class="account-import-modal__backdrop" data-act="account-import-intervention-close"></div>
+    <section class="account-import-modal__dialog" role="dialog" aria-modal="true" aria-labelledby="xhs-import-reminder-title">
+      <header class="account-import-modal__head">
+        <h2 class="account-import-modal__title" id="xhs-import-reminder-title"></h2>
+        <button class="icon-btn icon-btn--sm" id="xhs-import-reminder-close" type="button" data-act="account-import-intervention-close" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="account-import-modal__body xhs-import-reminder__body" id="xhs-import-reminder-body"></div>
+      <footer class="account-import-modal__foot"><div class="account-import-modal__actions" id="xhs-import-reminder-actions"></div></footer>
+    </section>
+  </div>
+  <div class="confirm-dialog" id="account-import-close-confirm" hidden>
+    <div class="confirm-dialog__backdrop" data-act="account-import-close-cancel"></div>
+    <section class="confirm-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="account-import-close-title">
+      <h2 id="account-import-close-title">关闭导入</h2>
+      <div class="confirm-dialog__actions">
+        <button class="btn btn--quiet" type="button" data-act="account-import-close-cancel">返回</button>
+        <button class="btn btn--outline" type="button" data-act="account-import-background">转入后台</button>
+        <button class="btn btn--primary" type="button" data-act="account-import-terminate">终止任务</button>
+      </div>
+    </section>
+  </div>
   <div class="account-import-modal" id="account-import-modal" hidden>
-    <div class="account-import-modal__backdrop" data-act="account-import-close"></div>
+    <div class="account-import-modal__backdrop" data-act="account-import-background"></div>
     <section class="account-import-modal__dialog" role="dialog" aria-modal="true" aria-labelledby="account-import-title">
       <header class="account-import-modal__head">
         <h2 class="account-import-modal__title" id="account-import-title"></h2>

@@ -324,7 +324,7 @@ def test_diagnostic_bundle_includes_redacted_usage_report_and_chinese_overview(t
 
     secret_title = "绝密视频标题_PRIVATE_TITLE_XYZ"
     secret_url = "https://www.bilibili.com/video/BV1SECRET999?token=raw-secret-token"
-    secret_key = "sk-" + "super-secret-usage-key-123456"
+    secret_key = "sk-super-secret-usage-key-123456"
     store.set_setting("summary_api_key", secret_key)
 
     old_item = _create_archived_content(

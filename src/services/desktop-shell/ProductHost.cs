@@ -694,7 +694,7 @@ namespace LoginShell
 </head>
 <body>
   <div class=""spinner""></div>
-  <h2>正在启动天南笔记服务...</h2>
+  <h2>正在启动不吃灰收藏服务...</h2>
 </body>
 </html>";
         }

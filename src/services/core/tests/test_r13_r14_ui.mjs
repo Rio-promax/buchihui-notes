@@ -98,7 +98,7 @@ const sandbox = {
         };
       }
       if (String(url).includes("/history")) {
-        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ items: [] }) };
+        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => sandbox.__TEST_STATE__.history };
       }
       return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
     },
@@ -163,7 +163,8 @@ assert.deepEqual(JSON.parse(JSON.stringify(scopePayload())), {
   favorite_folder_ids: [],
   untagged: true,
 });
-assert.match(elements.get("#ask-scope-note").textContent, /1 条内容/);
+assert.match(elements.get("#ask-scope-note").textContent, /其他/);
+assert.match(elements.get("#ask-scope-note").textContent, /1 条/);
 
 // Test R14: Drill into folder "f1" and apply
 S.scopeKind = "folder";

@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.adapters.sources.prepared import PreparedSource
+from app.api import main as main_mod
 from app.api.main import create_app
 from app.domain.models import (
     AnalysisSettings,
@@ -63,6 +64,14 @@ def test_r9_experience_counts_idempotency_and_diagnostic_export(tmp_path: Path) 
 def test_r10_archive_succeeds_without_embedding_and_handles_retry(
     tmp_path: Path, monkeypatch
 ) -> None:
+    original_ask_index = main_mod.AskIndex
+
+    def local_only_ask_index(store, archive_root, **kwargs):
+        kwargs["chunk_boundary_proposer"] = None
+        kwargs["chunking_model"] = None
+        return original_ask_index(store, archive_root, **kwargs)
+
+    monkeypatch.setattr(main_mod, "AskIndex", local_only_ask_index)
     archive_root = tmp_path / "archive"
     archive_root.mkdir()
     app = create_app(
@@ -92,6 +101,10 @@ def test_r10_archive_succeeds_without_embedding_and_handles_retry(
         "generate_introduction",
         lambda self, *args, **kwargs: "这是一段简介。",
     )
+    from app.knowledge.rag import RagService
+    monkeypatch.setattr(
+        RagService, "run_tagging", lambda self, content_id: {"status": "complete"},
+    )
 
     source = PreparedSource(
         kind=ContentKind.ARTICLE,
@@ -115,12 +128,14 @@ def test_r10_archive_succeeds_without_embedding_and_handles_retry(
     )
     content, _run, job = app.state.workflow.submit(source, settings)
     app.state.workflow.run(job.id, transcript=source.transcript)
+    app.state.ask_index_content_futures[content.id].result(timeout=10)
 
     # Without retrieval key: archive succeeded, embedding disabled, content browsable!
     saved_job = store.get_job(job.id)
     assert saved_job.state.value == "completed"
     assert saved_job.metadata["stage_results"]["archive"] == "completed"
     assert saved_job.metadata["stage_results"]["embedding"] == "disabled"
+    assert app.state.ask_index.search_keyword("第一段正文内容用于归档测试")
 
     client = TestClient(app)
     history = client.get("/api/v1/history").json()
@@ -152,6 +167,9 @@ def test_r10_archive_succeeds_without_embedding_and_handles_retry(
 
         def sync_latest(self, cid: str):
             return FakeResult(not self.should_fail)
+
+        def read_content_spans(self, cid: str, *, evidence_kind: str):
+            return ()
 
         def coverage_snapshot(self):
             return {"total_completed": 1, "pending": 0, "failed": 0, "indexed": 1, "partial": 0}
