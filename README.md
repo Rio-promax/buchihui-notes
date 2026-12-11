@@ -7,9 +7,6 @@
 **你的跨平台收藏补完计划**  
 把散落在 B站、小红书与本地文件夹里的「吃灰收藏」，变成一眼读懂、自动归类、句句有据可查的个人知识库。
 
-[![Download](https://img.shields.io/badge/下载%20Windows%20安装包-v0.3.0%20免环境直装%20(116%20MiB)-2563EB?style=for-the-badge)](https://github.com/Rio-promax/buchihui-notes/releases/download/v0.3.0/buchihui-notes-setup-v0.3.0-win-x64.exe)
-[![DemoVideo](https://img.shields.io/badge/观看%2033%20秒实机演示-1080p%2060fps%20有声版-0F172A?style=for-the-badge)](https://github.com/Rio-promax/buchihui-notes/releases/download/v0.3.0/buchihui-notes-demo-33s.mp4)
-
 [![Windows](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-3B82F6?style=flat-square)](#-下载与三步上手)
 [![Privacy](https://img.shields.io/badge/本地优先-数据与密钥仅存本机-059669?style=flat-square)](#-隐私与本地数据承诺)
 [![Format](https://img.shields.io/badge/开放格式-本地%20Markdown%20归档-334155?style=flat-square)](#-隐私与本地数据承诺)
@@ -19,18 +16,6 @@
 
 <img src="assets/cover_4x3_uhd.png" width="94%" alt="不吃灰收藏主视觉" />
 
-</div>
-
----
-
-## 🎬 33 秒实机演示
-
-> 别再把几百条收藏链接一条条复制进 AI 聊天框——点击下方封面即可观看 / 下载 **33 秒实机有声演示**（从「一键批量拾取」到「角标溯源问答」完整闭环）：
-
-<div align="center">
-  <a href="https://github.com/Rio-promax/buchihui-notes/releases/download/v0.3.0/buchihui-notes-demo-33s.mp4">
-    <img src="assets/cover_16x9.png" width="94%" alt="点击观看不吃灰收藏 33 秒实机演示" />
-  </a>
 </div>
 
 ---
