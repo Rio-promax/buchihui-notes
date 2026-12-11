@@ -114,8 +114,26 @@
 👉 **[直接下载不吃灰收藏 Windows x64 安装包（v0.3.0，约 116 MiB）](https://github.com/Rio-promax/buchihui-notes/releases/download/v0.3.0/buchihui-notes-setup-v0.3.0-win-x64.exe)** · [查看全部 Releases](https://github.com/Rio-promax/buchihui-notes/releases)
 
 1. **双击安装**：自带 Python 运行时、FFmpeg/FFprobe 与自包含 .NET 桌面运行环境，Windows 10 / 11（x64）无需预装任何开发环境；后续覆盖升级会完整保留本地笔记与配置。
-2. **配置模型**：首次启动跟随引导填入任一兼容 OpenAI 接口格式的大模型 API Key（如 DeepSeek、硅基流动等，内置一键连通性测试），并可按需在「设置 → 转写」一键下载本地语音转写组件或配置云端转写。
+2. **配置模型**：首次启动跟随引导填入任一兼容 OpenAI 接口格式的大模型 API Key（如 DeepSeek、硅基流动等，内置一键连通性测试），并可按需在「设置 → 转写」一键下载本地语音转写组件或配置云端转写。👉 **不熟悉 API 的新手请看：[《API 配置与使用指南》](docs/API配置与使用指南.md)**
 3. **开始补完**：点击「B站收藏 / 小红书收藏」批量勾选，或直接粘贴链接、拖入本地音视频，让吃灰收藏真正为你所用。
+
+---
+
+## 🎁 推荐：硅基流动
+
+1. **12 月 31 日之前注册「硅基流动」有16元白嫖券**。
+2. 本产品会用到三类 AI 能力：**语音转文字（ASR）**、**大语言模型（总结/问答）**、**检索/重排（AI 问答必备）**。硅基流动把这三样全打包了，注册后拿到一个 Key，就能把软件里所有要填 API 的地方一次性配齐，不用跑好几个平台折腾。
+
+**获取步骤：**
+1. 打开邀请链接 `https://cloud.siliconflow.cn/i/tjFgdxD2`（或注册时填邀请码 `tjFgdxD2`）完成注册。
+2. 登录后在左侧菜单进入 **「账户管理」→「实名认证」**，完成认证即可拿到免费额度。
+3. 在左侧菜单进入 **「账户管理」→「API 密钥」**，新建并复制密钥备用。
+
+<div align="center">
+  <img src="assets/api-usage-guide/01_siliconflow_invite.jpg" width="90%" alt="硅基流动注册与 API 密钥入口" />
+</div>
+
+> 完整图文配置教程（含大语言模型、ASR 本地/云端选型与本地模型大小对比）请查看：**[API 配置与使用指南](docs/API配置与使用指南.md)**
 
 <details>
 <summary><b>🛠️ 从源码运行与构建（开发者选项）</b></summary>
