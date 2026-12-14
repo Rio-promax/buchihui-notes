@@ -31,7 +31,7 @@ def test_r3_stage_track_shortened():
     """R3：阶段轴内容收窄到 720px 居中，外框仍占整行以保证换行。"""
     assert ".job-stages { flex-basis: 100%; padding: 10px 0 4px; }" in CSS
     assert ".job-stages > * { max-width: 720px; margin-left: auto; margin-right: auto; }" in CSS
-    assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in CSS, "R3：五段等分保留"
+    assert "grid-template-columns: repeat(6, minmax(0, 1fr))" in CSS, "R3：六段等分保留"
 
 
 def test_r4_same_content_merged_to_latest_attempt():

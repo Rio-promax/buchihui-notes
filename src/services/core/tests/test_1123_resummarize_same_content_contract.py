@@ -47,7 +47,7 @@ def test_r1_reuse_content_keeps_id_and_adds_version(tmp_path: Path, monkeypatch:
     client = _client(tmp_path)
     first = client.post(
         "/api/v1/imports/local",
-        json={"title": "收藏了就不看", "text": "第一段原始转写。\n\n第二段原始转写。", "max_chunk_tokens": 32},
+        json={"text": "第一段原始转写。\n\n第二段原始转写。", "max_chunk_tokens": 32},
     )
     assert first.status_code == 201
     first_id = first.json()["content"]["id"]
@@ -75,7 +75,7 @@ def test_r1_reuse_content_keeps_bilibili_collection_id(tmp_path: Path, monkeypat
     install_fake_summary(monkeypatch)
     source_url = "https://www.bilibili.com/video/BV1vF4F64EsW/?p=1"
 
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None, vision_enabled=None):
         return [PreparedSource(
             kind=ContentKind.VIDEO,
             title="收藏了就不看",

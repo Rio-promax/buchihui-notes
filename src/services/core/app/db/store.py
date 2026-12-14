@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import re
+import sqlite3
 from statistics import median
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -17,6 +18,7 @@ from sqlalchemy import (
     DateTime, case, create_engine, delete, event, exists, func, inspect, or_, select, update,
 )
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -48,6 +50,7 @@ from app.db.models import (
     RagTopicRow,
     SummaryFeedbackRow,
     SummaryVersionRow,
+    SubmissionItemReceiptRow,
     TagRow,
 )
 from app.db.sqlite_vec import load_sqlite_vec
@@ -57,7 +60,11 @@ from app.domain.models import (
     AnalysisSettings,
     ContentItem,
     ContentKind,
+    DOMAIN_IDS,
     MAX_INTRODUCTION_CHARS,
+    normalize_domain_ids,
+    normalize_purposes,
+    resolve_effective_domain_ids,
     SourcePlatform,
     SourceRecord,
     new_id,
@@ -75,6 +82,7 @@ PROTECTED_SETTING_KEYS = frozenset(
         "bilibili_refresh_token",
     }
 )
+_LEGACY_FAVORITE_FOLDER_CLEANUP_SETTING = "migration_20261210_favorite_folders_cleared"
 
 _SQLITE_ID_CHUNK_SIZE = 900
 _LEGACY_CATEGORIES_MIGRATION_SETTING = "internal_migration_legacy_categories_to_tags"
@@ -117,10 +125,6 @@ class ContentNotFoundError(LookupError):
 
 
 class AnalysisRunNotFoundError(LookupError):
-    pass
-
-
-class FavoriteFolderNotFoundError(LookupError):
     pass
 
 
@@ -248,16 +252,6 @@ class PlatformConnection:
 
 
 @dataclass(frozen=True, slots=True)
-class FavoriteFolder:
-    id: str
-    name: str
-    parent_id: str | None
-    content_count: int
-    created_at: datetime
-    updated_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
 class Tag:
     id: str
     name: str
@@ -369,6 +363,7 @@ class SQLiteStore:
     def _ensure_runtime_schema(self, *, migrate_legacy_categories: bool = False) -> None:
         """Add local-only columns when an older desktop DB is opened."""
 
+        backup_path = self._backup_legacy_favorite_folder_data()
         with self.engine.begin() as connection:
             table_additions = {
                 "jobs": {
@@ -386,6 +381,10 @@ class SQLiteStore:
                     "acquisition_method": "TEXT NOT NULL DEFAULT 'adapter'",
                     "category": "VARCHAR(120) NOT NULL DEFAULT '未分类'",
                     "favorite": "BOOLEAN NOT NULL DEFAULT 0",
+                    "starred": "BOOLEAN NOT NULL DEFAULT 0",
+                    "purposes": "JSON NOT NULL DEFAULT '[]'",
+                    "domain_override_state": "VARCHAR(16) NOT NULL DEFAULT 'auto'",
+                    "manual_domain_ids": "JSON NOT NULL DEFAULT '[]'",
                     "deleted_at": "DATETIME",
                     "processing_model": "VARCHAR(200)",
                     "introduction": "TEXT NOT NULL DEFAULT ''",
@@ -478,6 +477,21 @@ class SQLiteStore:
                 "WHERE parent_id IS NOT NULL "
                 "AND (parent_id = id OR parent_id NOT IN (SELECT id FROM favorite_folders))"
             )
+            migration = connection.execute(
+                select(AppSettingRow.value).where(
+                    AppSettingRow.key == _LEGACY_FAVORITE_FOLDER_CLEANUP_SETTING
+                )
+            ).scalar_one_or_none()
+            if migration is None:
+                connection.execute(delete(ContentFavoriteFolderRow))
+                connection.execute(delete(FavoriteFolderRow))
+                connection.execute(
+                    AppSettingRow.__table__.insert().values(
+                        key=_LEGACY_FAVORITE_FOLDER_CLEANUP_SETTING,
+                        value=str(backup_path) if backup_path else "empty-before-upgrade",
+                        updated_at=datetime.now(UTC),
+                    )
+                )
 
         if migrate_legacy_categories:
             # New installations are created by ``Base.metadata.create_all`` above.
@@ -532,6 +546,49 @@ class SQLiteStore:
                     .values(value="done", updated_at=datetime.now(UTC))
                 )
 
+    def _backup_legacy_favorite_folder_data(self) -> Path | None:
+        """Snapshot a file database before its one-time legacy folder cleanup."""
+
+        with self.engine.connect() as connection:
+            migration = connection.execute(
+                select(AppSettingRow.value).where(
+                    AppSettingRow.key == _LEGACY_FAVORITE_FOLDER_CLEANUP_SETTING
+                )
+            ).scalar_one_or_none()
+            if migration is not None:
+                return None
+            folder_count = int(connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM favorite_folders"
+            ).scalar_one())
+            relation_count = int(connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM content_favorite_folders"
+            ).scalar_one())
+            database_path = connection.exec_driver_sql("PRAGMA database_list").first()[2]
+        if not folder_count and not relation_count:
+            return None
+        if not database_path:
+            return None
+
+        source_path = Path(database_path)
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup_path = source_path.with_name(
+            f"{source_path.stem}.pre-folder-cleanup-{timestamp}{source_path.suffix or '.sqlite3'}"
+        )
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        source = sqlite3.connect(source_path)
+        destination = sqlite3.connect(backup_path)
+        try:
+            source.backup(destination)
+        except Exception:
+            destination.close()
+            backup_path.unlink(missing_ok=True)
+            raise
+        finally:
+            source.close()
+            if destination:
+                destination.close()
+        return backup_path
+
     def create_content(
         self,
         *,
@@ -551,20 +608,26 @@ class SQLiteStore:
         tag_ids: list[str] | tuple[str, ...] | None = None,
         introduction: str = "",
         favorite: bool = False,
-        favorite_folder_ids: list[str] | tuple[str, ...] | None = None,
+        starred: bool = False,
+        purposes: list[str] | tuple[str, ...] = (),
+        domain_override_state: str = "auto",
+        manual_domain_ids: list[str] | tuple[str, ...] = (),
         processing_model: str | None = None,
         _session=None,
         _content_id: str | None = None,
     ) -> ContentItem:
-        folder_ids = _normalize_folder_ids(favorite_folder_ids)
         normalized_tag_ids = _normalize_ids(tag_ids)
+        normalized_purpose_codes = normalize_purposes(purposes)
+        normalized_manual_domain_ids = normalize_domain_ids(manual_domain_ids)
+        if domain_override_state not in {"auto", "manual", "cleared"}:
+            raise ValueError("domain_override_state_invalid")
+        if domain_override_state != "manual" and normalized_manual_domain_ids:
+            raise ValueError("manual_domain_ids_require_manual_state")
         # Keep the legacy category API usable while the UI migrates to tags.
         if tag_ids is None and category.strip() and category.strip() != "未分类":
             with self.session_factory.begin() as session:
                 tag = _get_or_create_tag(session, category.strip())
                 normalized_tag_ids = (tag.id,)
-        if folder_ids:
-            favorite = True
         content = ContentItem.create(
             kind=kind,
             title=title,
@@ -583,6 +646,10 @@ class SQLiteStore:
             category=category,
             introduction=introduction,
             favorite=favorite,
+            starred=starred,
+            purposes=normalized_purpose_codes,
+            domain_override_state=domain_override_state,
+            manual_domain_ids=normalized_manual_domain_ids,
             processing_model=processing_model,
         )
         if _content_id:
@@ -606,6 +673,10 @@ class SQLiteStore:
                     acquisition_method=content.source.acquisition_method,
                     category=content.category,
                     favorite=content.favorite,
+                    starred=content.starred,
+                    purposes=list(content.purposes),
+                    domain_override_state=content.domain_override_state,
+                    manual_domain_ids=list(content.manual_domain_ids),
                     introduction=content.introduction,
                     deleted_at=content.deleted_at,
                     processing_model=content.processing_model,
@@ -613,24 +684,6 @@ class SQLiteStore:
                     updated_at=content.updated_at,
                 )
             )
-            if folder_ids:
-                existing_folder_ids = set(
-                    session.execute(
-                        select(FavoriteFolderRow.id).where(FavoriteFolderRow.id.in_(folder_ids))
-                    ).scalars().all()
-                )
-                if existing_folder_ids != set(folder_ids):
-                    raise FavoriteFolderNotFoundError(
-                        next(iter(set(folder_ids) - existing_folder_ids))
-                    )
-                session.add_all(
-                    ContentFavoriteFolderRow(
-                        content_id=content.id,
-                        folder_id=folder_id,
-                        created_at=content.created_at,
-                    )
-                    for folder_id in folder_ids
-                )
             if normalized_tag_ids:
                 existing_tag_ids = set(
                     session.execute(
@@ -656,13 +709,16 @@ class SQLiteStore:
             row = session.get(ContentRow, content_id)
             if row is None:
                 raise ContentNotFoundError(content_id)
-            return _content_from_row(row)
+            content = _content_from_row(row)
+            content.domain_ids = _effective_domain_ids_for_rows(session, [row])[content_id]
+            return content
 
     def refresh_source_metadata(
         self, content_id: str, *, title: str, canonical_url: str | None,
         author: str | None, duration_seconds: float | None,
         thumbnail_url: str | None, content_hash: str, acquisition_method: str,
         published_at: datetime | None, language: str | None,
+        kind: ContentKind | None = None,
     ) -> ContentItem:
         """Replace scan metadata with the material acquired by a queued task."""
         with self.session_factory.begin() as session:
@@ -670,6 +726,8 @@ class SQLiteStore:
             if row is None:
                 raise ContentNotFoundError(content_id)
             row.title = title
+            if kind is not None:
+                row.kind = kind.value
             row.canonical_url = canonical_url
             row.author = author
             row.duration_seconds = duration_seconds
@@ -761,7 +819,10 @@ class SQLiteStore:
         tag_ids: list[str] | tuple[str, ...] | None = None,
         introduction: str | None = None,
         favorite: bool | None = None,
-        favorite_folder_ids: list[str] | tuple[str, ...] | None = None,
+        starred: bool | None = None,
+        purposes: list[str] | tuple[str, ...] | None = None,
+        domain_ids: list[str] | tuple[str, ...] | None = None,
+        domain_reset_to_auto: bool = False,
         processing_model: str | None = None,
     ) -> ContentItem:
         with self.session_factory.begin() as session:
@@ -795,40 +856,19 @@ class SQLiteStore:
                 row.introduction = clean_introduction
             if favorite is not None:
                 row.favorite = favorite
-            folder_ids = _normalize_folder_ids(favorite_folder_ids)
-            if favorite is False:
-                session.execute(
-                    delete(ContentFavoriteFolderRow).where(
-                        ContentFavoriteFolderRow.content_id == content_id
-                    )
-                )
-            if favorite_folder_ids is not None:
-                if favorite is False and folder_ids:
-                    raise ValueError("favorite_folder_conflicts")
-                existing_folder_ids = set(
-                    session.execute(
-                        select(FavoriteFolderRow.id).where(FavoriteFolderRow.id.in_(folder_ids))
-                    ).scalars().all()
-                ) if folder_ids else set()
-                if existing_folder_ids != set(folder_ids):
-                    raise FavoriteFolderNotFoundError(
-                        next(iter(set(folder_ids) - existing_folder_ids))
-                    )
-                session.execute(
-                    delete(ContentFavoriteFolderRow).where(
-                        ContentFavoriteFolderRow.content_id == content_id
-                    )
-                )
-                session.add_all(
-                    ContentFavoriteFolderRow(
-                        content_id=content_id,
-                        folder_id=folder_id,
-                        created_at=datetime.now(UTC),
-                    )
-                    for folder_id in folder_ids
-                )
-                if folder_ids:
-                    row.favorite = True
+            if starred is not None:
+                row.starred = starred
+            if purposes is not None:
+                row.purposes = list(normalize_purposes(purposes))
+            if domain_reset_to_auto and domain_ids is not None:
+                raise ValueError("domain_update_conflict")
+            if domain_reset_to_auto:
+                row.domain_override_state = "auto"
+                row.manual_domain_ids = []
+            elif domain_ids is not None:
+                normalized_domains = normalize_domain_ids(domain_ids)
+                row.domain_override_state = "manual" if normalized_domains else "cleared"
+                row.manual_domain_ids = list(normalized_domains)
             if tag_ids is not None:
                 normalized_tag_ids = _normalize_ids(tag_ids)
                 existing_tag_ids = set(
@@ -854,7 +894,9 @@ class SQLiteStore:
             if processing_model is not None:
                 row.processing_model = processing_model
             row.updated_at = datetime.now(UTC)
-        return _content_from_row(row)
+            content = _content_from_row(row)
+            content.domain_ids = _effective_domain_ids_for_rows(session, [row])[content_id]
+            return content
 
     def soft_delete_content(self, content_id: str) -> ContentItem:
         now = datetime.now(UTC)
@@ -1253,7 +1295,7 @@ class SQLiteStore:
     def get_content_associations(self, content_ids: list[str]) -> dict[str, dict[str, list[str]]]:
         normalized_ids = list(dict.fromkeys(content_id for content_id in content_ids if content_id))
         associations = {
-            content_id: {"favorite_folder_ids": [], "tag_ids": [], "tag_names": []}
+            content_id: {"tag_ids": [], "tag_names": []}
             for content_id in normalized_ids
         }
         if not normalized_ids:
@@ -1262,22 +1304,6 @@ class SQLiteStore:
         with self.session_factory() as session:
             for offset in range(0, len(normalized_ids), _SQLITE_ID_CHUNK_SIZE):
                 chunk = normalized_ids[offset : offset + _SQLITE_ID_CHUNK_SIZE]
-                folder_rows = session.execute(
-                    select(ContentFavoriteFolderRow.content_id, ContentFavoriteFolderRow.folder_id)
-                    .join(
-                        FavoriteFolderRow,
-                        FavoriteFolderRow.id == ContentFavoriteFolderRow.folder_id,
-                    )
-                    .where(ContentFavoriteFolderRow.content_id.in_(chunk))
-                    .order_by(
-                        ContentFavoriteFolderRow.content_id,
-                        FavoriteFolderRow.created_at.asc(),
-                        FavoriteFolderRow.name.asc(),
-                    )
-                )
-                for content_id, folder_id in folder_rows:
-                    associations[content_id]["favorite_folder_ids"].append(folder_id)
-
                 tag_rows = session.execute(
                     select(ContentTagRow.content_id, TagRow.id, TagRow.name)
                     .join(TagRow, TagRow.id == ContentTagRow.tag_id)
@@ -1296,20 +1322,113 @@ class SQLiteStore:
                     associations[content_id]["tag_names"].append(tag_name)
         return associations
 
+    def domain_ids_for_contents(self, content_ids: list[str]) -> dict[str, tuple[str, ...]]:
+        normalized_ids = list(dict.fromkeys(item for item in content_ids if item))
+        domains: dict[str, tuple[str, ...]] = {}
+        with self.session_factory() as session:
+            for offset in range(0, len(normalized_ids), _SQLITE_ID_CHUNK_SIZE):
+                chunk = normalized_ids[offset:offset + _SQLITE_ID_CHUNK_SIZE]
+                rows = session.execute(
+                    select(ContentRow).where(ContentRow.id.in_(chunk))
+                ).scalars().all()
+                domains.update(_effective_domain_ids_for_rows(session, rows))
+        return domains
+
+    def _organize_content_tags(
+        self, content_ids: list[str], operation: str, tag_ids: list[str],
+    ) -> dict[str, Any]:
+        succeeded: list[str] = []
+        skipped: list[str] = []
+        failed: list[dict[str, str]] = []
+        requested = set(tag_ids)
+        local_tags = select(TagRow.id).where(TagRow.user_id == "local")
+
+        if content_ids:
+            with self.session_factory.begin() as session:
+                # Reserve the writer before reading the links that will be updated.
+                if session.get_bind().dialect.name == "sqlite":
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                valid = (
+                    set(session.scalars(local_tags.where(TagRow.id.in_(tag_ids))))
+                    if requested and operation != "remove_tags" else set()
+                )
+                now = datetime.now(UTC)
+                for offset in range(0, len(content_ids), _SQLITE_ID_CHUNK_SIZE):
+                    chunk = content_ids[offset:offset + _SQLITE_ID_CHUNK_SIZE]
+                    rows = {
+                        row.id: row for row in session.scalars(
+                            select(ContentRow).where(ContentRow.id.in_(chunk)).with_for_update()
+                        )
+                    }
+                    current_by_content: dict[str, set[str]] = {content_id: set() for content_id in chunk}
+                    for content_id, tag_id in session.execute(
+                        select(ContentTagRow.content_id, ContentTagRow.tag_id).where(
+                            ContentTagRow.content_id.in_(chunk),
+                            ContentTagRow.tag_id.in_(local_tags),
+                        )
+                    ):
+                        current_by_content[content_id].add(tag_id)
+
+                    for content_id in chunk:
+                        row = rows.get(content_id)
+                        if row is None:
+                            failed.append({"id": content_id, "reason": "content_not_found"})
+                            continue
+                        if row.deleted_at is not None:
+                            skipped.append(content_id)
+                            continue
+                        current = current_by_content[content_id]
+                        if operation == "add_tags":
+                            target = current | requested
+                        elif operation == "remove_tags":
+                            target = current - requested
+                        else:
+                            target = requested
+                        if target == current:
+                            skipped.append(content_id)
+                            continue
+                        added = target - current
+                        if added - valid:
+                            failed.append({"id": content_id, "reason": "tag_not_found"})
+                            continue
+                        removed = current - target
+                        if removed:
+                            session.execute(delete(ContentTagRow).where(
+                                ContentTagRow.content_id == content_id,
+                                ContentTagRow.tag_id.in_(removed),
+                            ))
+                        session.add_all(
+                            ContentTagRow(content_id=content_id, tag_id=tag_id, created_at=now)
+                            for tag_id in tag_ids if tag_id in added
+                        )
+                        row.updated_at = now
+                        succeeded.append(content_id)
+        return {"operation": operation, "succeeded": succeeded, "skipped": skipped, "failed": failed}
+
     def batch_organize(
         self,
         content_ids: list[str],
         *,
         operation: str,
-        tag_id: str | None = None,
-        folder_ids: list[str] | tuple[str, ...] | None = None,
+        tag_ids: list[str] | tuple[str, ...] = (),
+        domain_ids: list[str] | tuple[str, ...] = (),
+        purposes: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """Apply one classification operation and report partial outcomes."""
+        """Apply one organization operation and report per-content outcomes."""
 
-        if operation not in {"add_tag", "remove_tag", "add_folder", "remove_folder"}:
+        if operation not in {
+            "set_starred", "unset_starred",
+            "add_tags", "remove_tags", "replace_tags",
+            "add_domains", "remove_domains", "replace_domains",
+            "reset_domains_to_auto",
+            "add_purposes", "remove_purposes", "replace_purposes",
+        }:
             raise ValueError("unsupported_classification_operation")
         normalized_ids = list(dict.fromkeys(item.strip() for item in content_ids if item.strip()))
-        normalized_folders = _normalize_folder_ids(folder_ids)
+        if operation.endswith("_tags"):
+            return self._organize_content_tags(normalized_ids, operation, _normalize_ids(tag_ids))
+        normalized_domains = normalize_domain_ids(domain_ids)
+        normalized_purposes = normalize_purposes(purposes)
         succeeded: list[str] = []
         skipped: list[str] = []
         failed: list[dict[str, str]] = []
@@ -1322,38 +1441,53 @@ class SQLiteStore:
                 if content.deleted_at is not None:
                     skipped.append(content_id)
                     continue
-                if operation in {"add_tag", "remove_tag"}:
-                    if not tag_id:
-                        raise ValueError("tag_required")
-                    if operation == "add_tag":
-                        current = self.tag_ids(content_id)
-                        if tag_id in current:
+                if operation in {"set_starred", "unset_starred"}:
+                    next_value = operation == "set_starred"
+                    if content.starred == next_value:
+                        skipped.append(content_id)
+                        continue
+                    self.update_content(content_id, starred=next_value)
+                elif operation.endswith("_domains"):
+                    current = list(content.domain_ids)
+                    if operation == "add_domains":
+                        next_values = list(dict.fromkeys([*current, *normalized_domains]))
+                        if len(next_values) > 5:
+                            raise ValueError("domain_ids_invalid")
+                        if set(current) == set(next_values):
                             skipped.append(content_id)
                             continue
-                        self.update_content(content_id, tag_ids=[*current, tag_id])
+                    elif operation == "remove_domains":
+                        next_values = [item for item in current if item not in normalized_domains]
+                        if set(current) == set(next_values):
+                            skipped.append(content_id)
+                            continue
                     else:
-                        current = [item for item in self.tag_ids(content_id) if item != tag_id]
-                        if len(current) == len(self.tag_ids(content_id)):
+                        next_values = list(normalized_domains)
+                        if content.domain_override_state == "manual" and set(current) == set(next_values):
                             skipped.append(content_id)
                             continue
-                        self.update_content(content_id, tag_ids=current)
+                    self.update_content(content_id, domain_ids=next_values)
+                elif operation == "reset_domains_to_auto":
+                    if content.domain_override_state == "auto":
+                        skipped.append(content_id)
+                        continue
+                    self.update_content(content_id, domain_reset_to_auto=True)
                 else:
-                    if not normalized_folders:
-                        raise ValueError("folder_required")
-                    current = self.favorite_folder_ids(content_id)
-                    if operation == "add_folder":
-                        next_ids = list(dict.fromkeys([*current, *normalized_folders]))
-                        if next_ids == current:
-                            skipped.append(content_id)
-                            continue
+                    current = list(content.purposes)
+                    if operation == "add_purposes":
+                        next_values = list(dict.fromkeys([*current, *normalized_purposes]))
+                    elif operation == "remove_purposes":
+                        next_values = [item for item in current if item not in normalized_purposes]
                     else:
-                        next_ids = [item for item in current if item not in normalized_folders]
-                        if next_ids == current:
-                            skipped.append(content_id)
-                            continue
-                    self.update_content(content_id, favorite_folder_ids=next_ids)
+                        next_values = list(normalized_purposes)
+                    if set(current) == set(next_values):
+                        skipped.append(content_id)
+                        continue
+                    self.update_content(content_id, purposes=next_values)
                 succeeded.append(content_id)
-            except (ContentNotFoundError, TagNotFoundError, FavoriteFolderNotFoundError, ValueError) as error:
+            except ContentNotFoundError:
+                failed.append({"id": content_id, "reason": "content_not_found"})
+            except ValueError as error:
                 failed.append({"id": content_id, "reason": str(error)})
         return {
             "operation": operation,
@@ -1362,130 +1496,19 @@ class SQLiteStore:
             "failed": failed,
         }
 
-    def batch_groups(
-        self,
-        content_ids: list[str],
-        *,
-        mode: str,
-        folder_ids: list[str] | tuple[str, ...] = (),
-        tag_ids: list[str] | tuple[str, ...] = (),
-    ) -> dict[str, list[str]]:
-        if mode not in {"sync", "append", "remove"}:
-            raise ValueError("unsupported_batch_groups_mode")
-        normalized_content_ids = list(dict.fromkeys(item.strip() for item in content_ids if item.strip()))
-        normalized_folder_ids = _normalize_folder_ids(folder_ids)
-        normalized_tag_ids = _normalize_ids(tag_ids)
-        if not normalized_content_ids:
-            raise ValueError("content_ids_required")
-
-        changed_content_ids: list[str] = []
-        tag_changed_ids: list[str] = []
-        with self.session_factory.begin() as session:
-            content_rows: dict[str, ContentRow] = {}
-            current_tags_by_content: dict[str, set[str]] = {}
-            current_folders_by_content: dict[str, set[str]] = {}
-            for offset in range(0, len(normalized_content_ids), _SQLITE_ID_CHUNK_SIZE):
-                chunk = normalized_content_ids[offset:offset + _SQLITE_ID_CHUNK_SIZE]
-                content_rows.update({
-                    row.id: row
-                    for row in session.execute(
-                        select(ContentRow).where(ContentRow.id.in_(chunk))
-                    ).scalars().all()
-                })
-                current_tags_by_content.update({
-                    content_id: set() for content_id in chunk
-                })
-                current_folders_by_content.update({
-                    content_id: set() for content_id in chunk
-                })
-                for content_id, tag_id in session.execute(
-                    select(ContentTagRow.content_id, ContentTagRow.tag_id).where(
-                        ContentTagRow.content_id.in_(chunk)
-                    )
-                ):
-                    current_tags_by_content[content_id].add(tag_id)
-                for content_id, folder_id in session.execute(
-                    select(
-                        ContentFavoriteFolderRow.content_id,
-                        ContentFavoriteFolderRow.folder_id,
-                    ).where(ContentFavoriteFolderRow.content_id.in_(chunk))
-                ):
-                    current_folders_by_content[content_id].add(folder_id)
-            missing_content_ids = [item for item in normalized_content_ids if item not in content_rows]
-            if missing_content_ids:
-                raise ContentNotFoundError(missing_content_ids[0])
-            existing_tag_ids = set(
-                session.execute(
-                    select(TagRow.id).where(TagRow.id.in_(normalized_tag_ids), TagRow.user_id == "local")
-                ).scalars().all()
-            ) if normalized_tag_ids else set()
-            if existing_tag_ids != set(normalized_tag_ids):
-                raise TagNotFoundError(next(iter(set(normalized_tag_ids) - existing_tag_ids)))
-            existing_folder_ids = set(
-                session.execute(
-                    select(FavoriteFolderRow.id).where(FavoriteFolderRow.id.in_(normalized_folder_ids))
-                ).scalars().all()
-            ) if normalized_folder_ids else set()
-            if existing_folder_ids != set(normalized_folder_ids):
-                raise FavoriteFolderNotFoundError(next(iter(set(normalized_folder_ids) - existing_folder_ids)))
-
-            for content_id in normalized_content_ids:
-                row = content_rows[content_id]
-                current_tags = current_tags_by_content[content_id]
-                current_folders = current_folders_by_content[content_id]
-                if mode == "sync":
-                    next_tags = set(normalized_tag_ids)
-                    next_folders = set(normalized_folder_ids)
-                elif mode == "append":
-                    next_tags = current_tags | set(normalized_tag_ids)
-                    next_folders = current_folders | set(normalized_folder_ids)
-                else:
-                    next_tags = current_tags - set(normalized_tag_ids)
-                    next_folders = current_folders - set(normalized_folder_ids)
-
-                changed = False
-                if current_tags != next_tags:
-                    session.execute(delete(ContentTagRow).where(ContentTagRow.content_id == content_id))
-                    session.add_all(
-                        ContentTagRow(content_id=content_id, tag_id=tag_id, created_at=datetime.now(UTC))
-                        for tag_id in sorted(next_tags)
-                    )
-                    tag_changed_ids.append(content_id)
-                    changed = True
-                if current_folders != next_folders:
-                    session.execute(
-                        delete(ContentFavoriteFolderRow).where(
-                            ContentFavoriteFolderRow.content_id == content_id
-                        )
-                    )
-                    session.add_all(
-                        ContentFavoriteFolderRow(
-                            content_id=content_id, folder_id=folder_id, created_at=datetime.now(UTC)
-                        )
-                        for folder_id in sorted(next_folders)
-                    )
-                    changed = True
-                if mode != "remove" and normalized_folder_ids and not row.favorite:
-                    row.favorite = True
-                    changed = True
-                if changed:
-                    row.updated_at = datetime.now(UTC)
-                    changed_content_ids.append(content_id)
-
-        return {
-            "content_ids": normalized_content_ids,
-            "changed_content_ids": changed_content_ids,
-            "tag_changed_ids": tag_changed_ids,
-        }
-
     def apply_triage_assignments(
         self,
         target_kind: str,
         groups: list[dict[str, Any]],
         assignments: list[dict[str, str]],
+        *,
+        domain_mode: str | None = None,
+        confirm_override_content_ids: list[str] | tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        if target_kind not in {"tag", "folder"}:
+        if target_kind not in {"tag", "domain"}:
             raise ValueError("unsupported_triage_target_kind")
+        if (target_kind == "domain") != (domain_mode in {"append", "replace"}):
+            raise ValueError("triage_domain_mode_required")
         group_by_client_id = {str(group["client_id"]): group for group in groups}
         assignment_pairs = list(dict.fromkeys(
             (str(item["group_client_id"]), str(item["content_id"])) for item in assignments
@@ -1500,7 +1523,7 @@ class SQLiteStore:
         skipped_by_content: dict[str, dict[str, str]] = {}
         created_groups: list[dict[str, str]] = []
         updated_groups: list[dict[str, str]] = []
-        tag_sync_ids: list[str] = []
+        organization_sync_ids: list[str] = []
         assigned_count = 0
         now = datetime.now(UTC)
 
@@ -1534,7 +1557,7 @@ class SQLiteStore:
                     select(TagRow).where(TagRow.user_id == "local")
                 ).scalars().all()
             else:
-                available_groups = session.execute(select(FavoriteFolderRow)).scalars().all()
+                available_groups = []
             groups_by_name = {row.name.casefold(): row for row in available_groups}
             groups_by_id = {row.id: row for row in available_groups}
 
@@ -1544,21 +1567,24 @@ class SQLiteStore:
                 name = str(requested.get("name") or "").strip()
                 if not name:
                     raise ValueError("triage_group_name_required")
+                if target_kind == "domain":
+                    domain_id = str(requested.get("existing_id") or "")
+                    if domain_id not in DOMAIN_IDS:
+                        raise ValueError("triage_domain_id_invalid")
+                    resolved_groups[client_id] = {"id": domain_id, "name": name}
+                    summary = {"id": domain_id, "name": name, "kind": target_kind}
+                    if summary not in updated_groups:
+                        updated_groups.append(summary)
+                    continue
                 row = groups_by_id.get(str(requested.get("existing_id") or ""))
                 created = False
                 if row is None:
                     row = groups_by_name.get(name.casefold())
                 if row is None:
-                    if target_kind == "tag":
-                        row = TagRow(
-                            id=new_id("tag"), user_id="local", name=name,
-                            created_at=now, updated_at=now,
-                        )
-                    else:
-                        row = FavoriteFolderRow(
-                            id=new_id("favorite-folder"), name=name, parent_id=None,
-                            created_at=now, updated_at=now,
-                        )
+                    row = TagRow(
+                        id=new_id("tag"), user_id="local", name=name,
+                        created_at=now, updated_at=now,
+                    )
                     session.add(row)
                     groups_by_name[name.casefold()] = row
                     groups_by_id[row.id] = row
@@ -1571,193 +1597,65 @@ class SQLiteStore:
 
             session.flush()
 
-            for client_id, content_id in active_pairs:
-                group = resolved_groups[client_id]
-                if target_kind == "tag":
+            if target_kind == "tag":
+                for client_id, content_id in active_pairs:
+                    group = resolved_groups[client_id]
                     linked = session.get(ContentTagRow, (content_id, group.id))
                     if linked is None:
                         session.add(ContentTagRow(content_id=content_id, tag_id=group.id, created_at=now))
                         assigned_count += 1
-                    tag_sync_ids.append(content_id)
-                else:
-                    linked = session.get(ContentFavoriteFolderRow, (content_id, group.id))
-                    if linked is None:
-                        session.add(ContentFavoriteFolderRow(
-                            content_id=content_id, folder_id=group.id, created_at=now,
-                        ))
-                        assigned_count += 1
-                    content_rows[content_id].favorite = True
-                content_rows[content_id].updated_at = now
+                    organization_sync_ids.append(content_id)
+                    content_rows[content_id].updated_at = now
+            else:
+                effective_domains = _effective_domain_ids_for_rows(
+                    session, list(content_rows.values()),
+                )
+                proposed_by_content: dict[str, list[str]] = {}
+                confirmed_overrides = set(confirm_override_content_ids)
+                for client_id, content_id in active_pairs:
+                    row = content_rows[content_id]
+                    if (
+                        row.domain_override_state in {"manual", "cleared"}
+                        and content_id not in confirmed_overrides
+                    ):
+                        skipped_by_content.setdefault(content_id, {
+                            "content_id": content_id,
+                            "title": row.title,
+                            "reason": "manual_domain_requires_confirmation",
+                        })
+                        continue
+                    proposed_by_content.setdefault(content_id, []).append(
+                        resolved_groups[client_id]["id"]
+                    )
+                for content_id, suggested in proposed_by_content.items():
+                    row = content_rows[content_id]
+                    current = list(effective_domains.get(content_id, ()))
+                    next_domains = (
+                        list(dict.fromkeys([*current, *suggested]))
+                        if domain_mode == "append" else list(dict.fromkeys(suggested))
+                    )
+                    if len(next_domains) > 5:
+                        skipped_by_content.setdefault(content_id, {
+                            "content_id": content_id,
+                            "title": row.title,
+                            "reason": "单条内容最多设置 5 个领域",
+                        })
+                        continue
+                    if set(next_domains) == set(current):
+                        continue
+                    row.domain_override_state = "manual" if next_domains else "cleared"
+                    row.manual_domain_ids = next_domains
+                    row.updated_at = now
+                    assigned_count += len(set(next_domains) - set(current))
+                    organization_sync_ids.append(content_id)
 
         return {
             "created_groups": created_groups,
             "updated_groups": updated_groups,
             "assigned_count": assigned_count,
             "skipped": list(skipped_by_content.values()),
-            "tag_sync_ids": list(dict.fromkeys(tag_sync_ids)),
+            "organization_sync_ids": list(dict.fromkeys(organization_sync_ids)),
         }
-
-
-    def create_favorite_folder(self, name: str, *, parent_id: str | None = None, _session=None) -> FavoriteFolder:
-        clean_name = name.strip()
-        if not clean_name:
-            raise ValueError("favorite_folder_name_required")
-        now = datetime.now(UTC)
-        with (nullcontext(_session) if _session is not None else self.session_factory.begin()) as session:
-            if parent_id is not None and session.get(FavoriteFolderRow, parent_id) is None:
-                raise FavoriteFolderNotFoundError(parent_id)
-            existing = session.execute(
-                select(FavoriteFolderRow).where(func.lower(FavoriteFolderRow.name) == clean_name.lower())
-            ).scalar_one_or_none()
-            if existing is not None:
-                raise ValueError("favorite_folder_exists")
-            row = FavoriteFolderRow(
-                id=new_id("favorite-folder"),
-                name=clean_name,
-                parent_id=parent_id,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(row)
-        return _favorite_folder_from_row(row, 0)
-
-    def list_favorite_folders(self) -> list[FavoriteFolder]:
-        with self.session_factory() as session:
-            completed_content = _completed_job_exists(ContentFavoriteFolderRow.content_id)
-            rows = session.execute(
-                select(FavoriteFolderRow).order_by(FavoriteFolderRow.created_at.asc())
-            ).scalars().all()
-            counts = dict(
-                session.execute(
-                    select(
-                        ContentFavoriteFolderRow.folder_id,
-                        func.count(func.distinct(ContentFavoriteFolderRow.content_id)),
-                    )
-                    .join(ContentRow, ContentRow.id == ContentFavoriteFolderRow.content_id)
-                    .where(
-                        ContentRow.deleted_at.is_(None),
-                        ContentRow.favorite.is_(True),
-                        completed_content,
-                    )
-                    .group_by(ContentFavoriteFolderRow.folder_id)
-                ).all()
-            )
-        return [_favorite_folder_from_row(row, int(counts.get(row.id, 0))) for row in rows]
-
-    def count_favorites(self) -> int:
-        with self.session_factory() as session:
-            return int(
-                session.execute(
-                    select(func.count(ContentRow.id)).where(
-                        ContentRow.favorite.is_(True),
-                        ContentRow.deleted_at.is_(None),
-                        _completed_job_exists(ContentRow.id),
-                    )
-                ).scalar_one()
-            )
-
-    def rename_favorite_folder(self, folder_id: str, name: str) -> FavoriteFolder:
-        clean_name = name.strip()
-        if not clean_name:
-            raise ValueError("favorite_folder_name_required")
-        now = datetime.now(UTC)
-        with self.session_factory.begin() as session:
-            row = session.get(FavoriteFolderRow, folder_id)
-            if row is None:
-                raise FavoriteFolderNotFoundError(folder_id)
-            duplicate = session.execute(
-                select(FavoriteFolderRow).where(
-                    FavoriteFolderRow.id != folder_id,
-                    func.lower(FavoriteFolderRow.name) == clean_name.lower(),
-                )
-            ).scalar_one_or_none()
-            if duplicate is not None:
-                raise ValueError("favorite_folder_exists")
-            row.name = clean_name
-            row.updated_at = now
-            completed_content = _completed_job_exists(ContentFavoriteFolderRow.content_id)
-            count = int(
-                session.execute(
-                    select(func.count(func.distinct(ContentFavoriteFolderRow.content_id)))
-                    .join(ContentRow, ContentRow.id == ContentFavoriteFolderRow.content_id)
-                    .where(
-                        ContentFavoriteFolderRow.folder_id == folder_id,
-                        ContentRow.deleted_at.is_(None),
-                        ContentRow.favorite.is_(True),
-                        completed_content,
-                    )
-                ).scalar_one()
-            )
-        return _favorite_folder_from_row(row, count)
-
-    def update_favorite_folder_parent(self, folder_id: str, parent_id: str | None) -> FavoriteFolder:
-        with self.session_factory.begin() as session:
-            row = session.get(FavoriteFolderRow, folder_id)
-            if row is None:
-                raise FavoriteFolderNotFoundError(folder_id)
-            if parent_id == folder_id:
-                raise ValueError("favorite_folder_parent_conflicts")
-            if parent_id is not None:
-                parent = session.get(FavoriteFolderRow, parent_id)
-                if parent is None:
-                    raise FavoriteFolderNotFoundError(parent_id)
-                seen = {folder_id}
-                while parent is not None:
-                    if parent.id in seen:
-                        raise ValueError("favorite_folder_parent_conflicts")
-                    seen.add(parent.id)
-                    parent = (
-                        session.get(FavoriteFolderRow, parent.parent_id)
-                        if parent.parent_id is not None
-                        else None
-                    )
-            row.parent_id = parent_id
-            row.updated_at = datetime.now(UTC)
-            completed_content = _completed_job_exists(ContentFavoriteFolderRow.content_id)
-            count = int(
-                session.execute(
-                    select(func.count(func.distinct(ContentFavoriteFolderRow.content_id)))
-                    .join(ContentRow, ContentRow.id == ContentFavoriteFolderRow.content_id)
-                    .where(
-                        ContentFavoriteFolderRow.folder_id == folder_id,
-                        ContentRow.deleted_at.is_(None),
-                        ContentRow.favorite.is_(True),
-                        completed_content,
-                    )
-                ).scalar_one()
-            )
-        return _favorite_folder_from_row(row, count)
-
-    def delete_favorite_folder(self, folder_id: str) -> None:
-        with self.session_factory.begin() as session:
-            row = session.get(FavoriteFolderRow, folder_id)
-            if row is None:
-                raise FavoriteFolderNotFoundError(folder_id)
-            session.execute(
-                update(FavoriteFolderRow)
-                .where(FavoriteFolderRow.parent_id == folder_id)
-                .values(parent_id=None)
-            )
-            session.execute(
-                delete(ContentFavoriteFolderRow).where(
-                    ContentFavoriteFolderRow.folder_id == folder_id
-                )
-            )
-            session.delete(row)
-
-    def favorite_folder_ids(self, content_id: str) -> list[str]:
-        with self.session_factory() as session:
-            return list(
-                session.execute(
-                    select(ContentFavoriteFolderRow.folder_id)
-                    .join(
-                        FavoriteFolderRow,
-                        FavoriteFolderRow.id == ContentFavoriteFolderRow.folder_id,
-                    )
-                    .where(ContentFavoriteFolderRow.content_id == content_id)
-                    .order_by(FavoriteFolderRow.created_at.asc(), FavoriteFolderRow.name.asc())
-                ).scalars().all()
-            )
 
 
     def get_content_by_url(self, canonical_url: str) -> ContentItem | None:
@@ -1982,12 +1880,28 @@ class SQLiteStore:
         return [_job_from_row(row) for row in rows]
 
     def create_analysis_run(
-        self, content_id: str, settings: AnalysisSettings, *, priority: int = 0
+        self,
+        content_id: str,
+        settings: AnalysisSettings,
+        *,
+        priority: int = 0,
+        job_id: str | None = None,
+        job_metadata: dict[str, Any] | None = None,
+        content_tag_ids: list[str] | tuple[str, ...] | None = None,
+        submission_item_id: str | None = None,
+        submission_binding: dict[str, Any] | None = None,
     ) -> tuple[AnalysisRun, Job]:
         content = self.get_content(content_id)
         run = AnalysisRun.create(content.id, settings)
         now = datetime.now(UTC)
-        job = Job(type="analyze", analysis_run_id=run.id, created_at=now, priority=priority)
+        job = Job(
+            type="analyze",
+            analysis_run_id=run.id,
+            id=job_id or new_id("job"),
+            created_at=now,
+            priority=priority,
+            metadata=dict(job_metadata or {}),
+        )
         request_ref = request_ref_context.get()
         if request_ref != "-":
             job.metadata["request_ref"] = request_ref
@@ -2003,6 +1917,7 @@ class SQLiteStore:
                     updated_at=run.updated_at,
                 )
             )
+            session.flush()
             session.add(
                 JobRow(
                     id=job.id,
@@ -2021,6 +1936,39 @@ class SQLiteStore:
                 )
             )
             session.flush()
+            if content_tag_ids is not None:
+                normalized_tag_ids = _normalize_ids(content_tag_ids)
+                existing_tag_ids = set(
+                    session.execute(
+                        select(TagRow.id).where(
+                            TagRow.id.in_(normalized_tag_ids), TagRow.user_id == "local"
+                        )
+                    ).scalars().all()
+                ) if normalized_tag_ids else set()
+                if existing_tag_ids != set(normalized_tag_ids):
+                    missing = next(iter(set(normalized_tag_ids) - existing_tag_ids))
+                    raise TagNotFoundError(missing)
+                session.execute(
+                    delete(ContentTagRow).where(ContentTagRow.content_id == content_id)
+                )
+                session.add_all(
+                    ContentTagRow(
+                        content_id=content_id,
+                        tag_id=tag_id,
+                        created_at=now,
+                    )
+                    for tag_id in normalized_tag_ids
+                )
+            if submission_item_id is not None and submission_binding is not None:
+                session.add(
+                    SubmissionItemReceiptRow(
+                        submission_item_id=submission_item_id,
+                        binding_json=submission_binding,
+                        response_json={},
+                        job_id=job.id,
+                        created_at=now,
+                    )
+                )
             session.add(
                 JobEventRow(
                     id=new_id("event"),
@@ -2046,6 +1994,66 @@ class SQLiteStore:
             if row is None:
                 raise LookupError(job_id)
             return _job_from_row(row)
+
+    def find_job_by_submission_item_id(self, submission_item_id: str) -> Job | None:
+        statement = (
+            select(JobRow)
+            .where(func.json_extract(JobRow.metadata_json, "$.submission_item_id") == submission_item_id)
+            .limit(1)
+        )
+        with self.session_factory() as session:
+            row = session.execute(statement).scalars().first()
+        return _job_from_row(row) if row is not None else None
+
+    def find_submission_item_receipt(self, submission_item_id: str) -> dict[str, Any] | None:
+        with self.session_factory() as session:
+            row = session.get(SubmissionItemReceiptRow, submission_item_id)
+        if row is None:
+            return None
+        return {
+            "binding": row.binding_json,
+            "response": row.response_json,
+            "job_id": row.job_id,
+        }
+
+    def save_submission_item_receipt(
+        self,
+        submission_item_id: str,
+        binding: dict[str, Any],
+        response: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            with self.session_factory.begin() as session:
+                row = session.get(SubmissionItemReceiptRow, submission_item_id)
+                if row is None:
+                    session.add(
+                        SubmissionItemReceiptRow(
+                            submission_item_id=submission_item_id,
+                            binding_json=binding,
+                            response_json=response,
+                            created_at=datetime.now(UTC),
+                        )
+                    )
+        except IntegrityError:
+            # A different API process may have committed this key first.
+            pass
+        receipt = self.find_submission_item_receipt(submission_item_id)
+        if receipt is None:
+            raise LookupError(submission_item_id)
+        return receipt
+
+    def complete_submission_item_receipt(
+        self,
+        submission_item_id: str,
+        binding: dict[str, Any],
+        response: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        with self.session_factory.begin() as session:
+            row = session.get(SubmissionItemReceiptRow, submission_item_id)
+            if row is None or row.job_id is None or row.binding_json != binding:
+                return None
+            row.response_json = response
+        return self.find_submission_item_receipt(submission_item_id)
 
     def get_analysis_run(self, run_id: str) -> AnalysisRun:
         with self.session_factory() as session:
@@ -2907,14 +2915,24 @@ class SQLiteStore:
         if not isinstance(tables, dict):
             raise ValueError("backup_snapshot_tables_missing")
         with self.session_factory.begin() as session:
-            folder_id_map: dict[str, str] = {}
             tag_id_map: dict[str, str] = {}
             topic_id_map: dict[str, str] = {}
             detail_tag_id_map: dict[str, str] = {}
+            folder_id_map: dict[str, str] = {}
+            legacy_folder_name_by_id: dict[str, str] = {}
 
-            existing_folders = session.execute(select(FavoriteFolderRow)).scalars().all()
-            existing_folder_ids = {row.id for row in existing_folders}
-            existing_folder_by_name = {row.name: row.id for row in existing_folders}
+            existing_folders_by_name = {
+                row.name: row.id
+                for row in session.execute(select(FavoriteFolderRow)).scalars().all()
+            }
+            for raw_folder in tables.get(FavoriteFolderRow.__tablename__, []):
+                if not isinstance(raw_folder, dict) or not raw_folder.get("id"):
+                    continue
+                folder_id = str(raw_folder["id"])
+                folder_name = str(raw_folder.get("name") or "").strip()
+                if folder_name:
+                    legacy_folder_name_by_id[folder_id] = folder_name
+                folder_id_map[folder_id] = existing_folders_by_name.get(folder_name, folder_id)
 
             existing_tags = session.execute(select(TagRow)).scalars().all()
             existing_tag_by_key = {(row.user_id, row.name): row.id for row in existing_tags}
@@ -2941,45 +2959,10 @@ class SQLiteStore:
                 for row in session.execute(select(RagAnswerFeedbackRow)).scalars().all()
             }
 
-            def _ordered_folders(raw_rows: list[Any]) -> list[dict[str, Any]]:
-                valid = [dict(item) for item in raw_rows if isinstance(item, dict) and item.get("id")]
-                by_id = {str(item["id"]): item for item in valid}
-                ordered: list[dict[str, Any]] = []
-                placed: set[str] = set()
-                visiting: set[str] = set()
-
-                def visit(fid: str) -> None:
-                    if fid in placed or fid in visiting:
-                        return
-                    visiting.add(fid)
-                    node = by_id[fid]
-                    pid = node.get("parent_id")
-                    if not isinstance(pid, str) or pid == fid or (pid not in by_id and pid not in existing_folder_ids):
-                        node["parent_id"] = None
-                    elif pid in by_id:
-                        if pid in visiting:
-                            node["parent_id"] = None
-                        else:
-                            visit(pid)
-                    visiting.remove(fid)
-                    placed.add(fid)
-                    ordered.append(node)
-
-                for item in valid:
-                    visit(str(item["id"]))
-                return ordered
-
             def _remap_scope_ids(scope_obj: Any) -> Any:
                 if not isinstance(scope_obj, dict):
                     return scope_obj
                 updated = dict(scope_obj)
-                if isinstance(updated.get("favorite_folder_ids"), list):
-                    updated["favorite_folder_ids"] = list(
-                        dict.fromkeys(
-                            folder_id_map.get(str(fid), str(fid))
-                            for fid in updated["favorite_folder_ids"]
-                        )
-                    )
                 if isinstance(updated.get("tag_ids"), list):
                     updated["tag_ids"] = list(
                         dict.fromkeys(
@@ -2987,18 +2970,40 @@ class SQLiteStore:
                             for tid in updated["tag_ids"]
                         )
                     )
+                if isinstance(updated.get("favorite_folder_ids"), list):
+                    old_folder_ids = list(dict.fromkeys(str(fid) for fid in updated["favorite_folder_ids"]))
+                    updated["favorite_folder_ids"] = [folder_id_map.get(fid, fid) for fid in old_folder_ids]
+                    folder_names = [
+                        legacy_folder_name_by_id.get(fid)
+                        or next((name for name, target_id in existing_folders_by_name.items()
+                                 if target_id == folder_id_map.get(fid, fid)), None)
+                        or f"旧收藏夹 {fid}"
+                        for fid in old_folder_ids
+                    ]
+                    updated["legacy_favorite_folder_names"] = list(dict.fromkeys(folder_names))
                 return updated
 
             for model in model_order:
                 count = 0
                 primary_keys = list(model.__mapper__.primary_key)
                 raw_list = tables.get(model.__tablename__, [])
-                if model is FavoriteFolderRow and isinstance(raw_list, list):
-                    raw_list = _ordered_folders(raw_list)
+                if model in {FavoriteFolderRow, ContentFavoriteFolderRow}:
+                    restored[model.__tablename__] = 0
+                    continue
                 for raw in raw_list:
                     if not isinstance(raw, dict):
                         continue
                     row_data = dict(raw)
+                    if model is RagSessionRow:
+                        row_data["scope"] = _remap_scope_ids(
+                            row_data.get("scope", row_data.get("scope_json"))
+                        )
+                        row_data.pop("scope_json", None)
+                    elif model is RagQueryRow:
+                        row_data["scope_snapshot"] = _remap_scope_ids(
+                            row_data.get("scope_snapshot", row_data.get("scope_snapshot_json"))
+                        )
+                        row_data.pop("scope_snapshot_json", None)
                     if model is TagRow:
                         tid = str(row_data.get("id") or "")
                         tkey = (str(row_data.get("user_id") or "local"), str(row_data.get("name") or ""))
@@ -3006,23 +3011,8 @@ class SQLiteStore:
                             if tid:
                                 tag_id_map[tid] = existing_tag_by_key[tkey]
                             continue
-                    elif model is FavoriteFolderRow:
-                        fid = str(row_data.get("id") or "")
-                        fname = str(row_data.get("name") or "")
-                        if fname in existing_folder_by_name and existing_folder_by_name[fname] != fid:
-                            if fid:
-                                folder_id_map[fid] = existing_folder_by_name[fname]
-                            continue
-                        pid = row_data.get("parent_id")
-                        if isinstance(pid, str):
-                            mapped_pid = folder_id_map.get(pid, pid)
-                            row_data["parent_id"] = (
-                                mapped_pid if mapped_pid in existing_folder_ids and mapped_pid != fid else None
-                            )
                     elif model is ContentTagRow and row_data.get("tag_id") is not None:
                         row_data["tag_id"] = tag_id_map.get(str(row_data["tag_id"]), row_data["tag_id"])
-                    elif model is ContentFavoriteFolderRow and row_data.get("folder_id") is not None:
-                        row_data["folder_id"] = folder_id_map.get(str(row_data["folder_id"]), row_data["folder_id"])
                     elif model is RagTopicRow:
                         topic_id = str(row_data.get("id") or "")
                         tname = str(row_data.get("name") or "")
@@ -3041,10 +3031,6 @@ class SQLiteStore:
                         row_data["topic_id"] = topic_id_map.get(str(row_data["topic_id"]), row_data["topic_id"])
                     elif model is ContentRagDetailTagRow and row_data.get("tag_id") is not None:
                         row_data["tag_id"] = detail_tag_id_map.get(str(row_data["tag_id"]), row_data["tag_id"])
-                    elif model is RagSessionRow and "scope_json" in row_data:
-                        row_data["scope_json"] = _remap_scope_ids(row_data.get("scope_json"))
-                    elif model is RagQueryRow and "scope_snapshot_json" in row_data:
-                        row_data["scope_snapshot_json"] = _remap_scope_ids(row_data.get("scope_snapshot_json"))
                     elif model is RagScanItemRow:
                         skey = (str(row_data.get("query_id") or ""), str(row_data.get("content_id") or ""))
                         if skey in existing_scan_keys:
@@ -3077,10 +3063,7 @@ class SQLiteStore:
                     }
                     session.add(model(**values))
                     count += 1
-                    if model is FavoriteFolderRow:
-                        existing_folder_ids.add(str(row_data["id"]))
-                        existing_folder_by_name[str(row_data["name"])] = str(row_data["id"])
-                    elif model is TagRow:
+                    if model is TagRow:
                         existing_tag_by_key[(str(row_data.get("user_id") or "local"), str(row_data.get("name") or ""))] = str(row_data["id"])
                     elif model is RagTopicRow:
                         existing_topic_by_name[str(row_data.get("name") or "")] = str(row_data["id"])
@@ -3396,7 +3379,6 @@ class SQLiteStore:
         descending: bool = True,
         include_deleted: bool = False,
         deleted_only: bool = False,
-        favorite_folder_id: str | None = None,
         tag_id: str | None = None,
         archived_only: bool = False,
         limit: int | None = None,
@@ -3423,18 +3405,6 @@ class SQLiteStore:
             statement = statement.where(ContentRow.platform == platform.strip())
         if author:
             statement = statement.where(ContentRow.author.ilike(f"%{author.strip()}%"))
-        if favorite_folder_id:
-            if favorite_folder_id == "all":
-                statement = statement.where(ContentRow.favorite.is_(True))
-            else:
-                statement = statement.where(
-                    exists(
-                        select(ContentFavoriteFolderRow.content_id).where(
-                            ContentFavoriteFolderRow.content_id == ContentRow.id,
-                            ContentFavoriteFolderRow.folder_id == favorite_folder_id,
-                        )
-                    )
-                )
         if tag_id:
             if tag_id == "untagged":
                 statement = statement.where(
@@ -3497,7 +3467,12 @@ class SQLiteStore:
         statement = statement.order_by(order, AnalysisRunRow.created_at.desc())
         with self.session_factory() as session:
             rows = session.execute(statement).all()
+            effective_domains = _effective_domain_ids_for_rows(
+                session, [row[0] for row in rows]
+            )
         entries = [_history_entry_from_rows(*row) for row in rows]
+        for entry in entries:
+            entry.content.domain_ids = effective_domains.get(entry.content.id, ())
         # A retry may create several runs for one Content; repeated imports of the
         # same BVID+P create several Content rows. Both render one row here.
         unique: dict[str, HistoryEntry] = {}
@@ -3520,9 +3495,13 @@ class SQLiteStore:
         )
         with self.session_factory() as session:
             row = session.execute(statement).first()
+            if row is not None:
+                effective_domains = _effective_domain_ids_for_rows(session, [row[0]])
         if row is None:
             raise ContentNotFoundError(content_id)
-        return _history_entry_from_rows(*row)
+        entry = _history_entry_from_rows(*row)
+        entry.content.domain_ids = effective_domains.get(content_id, ())
+        return entry
 
 
 def _snapshot_value(value: Any) -> Any:
@@ -3593,12 +3572,6 @@ def _task_feedback_from_row(row: JobFeedbackRow) -> TaskFeedback:
     )
 
 
-def _normalize_folder_ids(folder_ids: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
-    if not folder_ids:
-        return ()
-    return tuple(dict.fromkeys(folder_id.strip() for folder_id in folder_ids if folder_id.strip()))
-
-
 def _normalize_ids(values: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
     if not values:
         return ()
@@ -3646,16 +3619,6 @@ def _completed_job_exists(content_id_expression: Any):
     )
 
 
-def _favorite_folder_from_row(row: FavoriteFolderRow, content_count: int) -> FavoriteFolder:
-    return FavoriteFolder(
-        id=row.id,
-        name=row.name,
-        parent_id=row.parent_id,
-        content_count=content_count,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-    )
-
 def _content_from_row(row: ContentRow) -> ContentItem:
     return ContentItem(
         id=row.id,
@@ -3677,11 +3640,56 @@ def _content_from_row(row: ContentRow) -> ContentItem:
         category=row.category or "未分类",
         introduction=row.introduction or "",
         favorite=bool(row.favorite),
+        starred=bool(row.starred),
+        purposes=normalize_purposes(row.purposes or []),
+        domain_override_state=row.domain_override_state or "auto",
+        manual_domain_ids=normalize_domain_ids(row.manual_domain_ids or []),
+        domain_ids=(
+            normalize_domain_ids(row.manual_domain_ids or [])
+            if row.domain_override_state == "manual" else ()
+        ),
         deleted_at=row.deleted_at,
         processing_model=row.processing_model,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+def _effective_domain_ids_for_rows(session, rows: list[ContentRow]) -> dict[str, tuple[str, ...]]:
+    by_id = {row.id: row for row in rows}
+    if not by_id:
+        return {}
+    current_versions: dict[str, str] = {}
+    auto_domains: dict[str, list[str]] = {content_id: [] for content_id in by_id}
+    content_ids = list(by_id)
+    for offset in range(0, len(content_ids), _SQLITE_ID_CHUNK_SIZE):
+        chunk = content_ids[offset : offset + _SQLITE_ID_CHUNK_SIZE]
+        current_versions.update(dict(session.execute(
+            select(RagCoverageRow.content_id, RagCoverageRow.source_version).where(
+                RagCoverageRow.content_id.in_(chunk)
+            )
+        ).all()))
+        topic_rows = session.execute(
+            select(
+                ContentTopicRow.content_id,
+                ContentTopicRow.topic_id,
+                ContentTopicRow.source_version,
+            ).where(
+                ContentTopicRow.content_id.in_(chunk),
+                ContentTopicRow.status == "confirmed",
+            )
+        ).all()
+        for content_id, topic_id, source_version in topic_rows:
+            if current_versions.get(content_id) == source_version:
+                auto_domains[content_id].append(topic_id)
+    return {
+        content_id: resolve_effective_domain_ids(
+            row.domain_override_state or "auto",
+            row.manual_domain_ids or [],
+            auto_domains[content_id],
+        )
+        for content_id, row in by_id.items()
+    }
 
 
 def _utc_datetime(value: datetime) -> datetime:

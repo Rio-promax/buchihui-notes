@@ -117,13 +117,15 @@ def test_library_subflows_groups_triage_and_trash(page: Page, e2e_base_url: str)
     filter_btn.click()
     expect(page.locator("#lib-filter-panel")).to_be_hidden()
 
-    # Trash view -> back
+    # Trash view -> back (opened from library more menu)
+    page.locator("#lib-more-btn").click()
     page.locator('button[data-act="lib-trash"]').click()
     expect(page.locator('section.screen[data-screen="trash"]')).to_be_visible()
     page.locator('button[data-act="trash-back"]').click()
     expect(page.locator("#lib-browser-view")).to_be_visible()
 
-    # Group management view -> back
+    # Group management view -> back (opened from library more menu)
+    page.locator("#lib-more-btn").click()
     page.locator('button[data-act="lib-groups-open"]').click()
     expect(page.locator("#lib-groups-view")).to_be_visible()
     page.locator('button[data-act="lib-groups-back"]').click()
@@ -133,7 +135,7 @@ def test_library_subflows_groups_triage_and_trash(page: Page, e2e_base_url: str)
     page.locator('button[data-act="ai-triage-open"]').click()
     expect(page.locator("#ai-triage-view")).to_be_visible()
     page.locator('button[data-ai-triage-mode="without-tag"]').click()
-    page.locator('button[data-ai-triage-kind="folder"]').click()
+    page.locator('button[data-ai-triage-kind="domain"]').click()
     page.locator("#ai-triage-exit").click()
     expect(page.locator("#lib-browser-view")).to_be_visible()
 
@@ -153,7 +155,7 @@ def test_ask_scope_toggle_and_composer_guard(page: Page, e2e_base_url: str) -> N
     page.locator('button[data-act="ask-expand"]').click()
     expect(columns).to_have_attribute("data-ask-state", "expanded")
 
-    for kind in ("tag", "folder", "all"):
+    for kind in ("domain", "tag", "purpose", "all"):
         page.locator(f'#ask-scope-kind button[data-scope-kind="{kind}"]').click()
 
     ask_input = page.locator("#ask-input")
@@ -176,11 +178,37 @@ def test_settings_sections_switch_cleanly(page: Page, e2e_base_url: str) -> None
     page.locator('nav.rail button.rail__item[data-route="settings"]').click()
     expect(page.locator('section.screen[data-screen="settings"]')).to_be_visible()
 
-    for section in ("platform", "asr", "model", "storage"):
+    for section in ("platform", "model", "storage", "appearance", "about"):
         btn = page.locator(f'.set-nav__item[data-section="{section}"]')
         expect(btn).to_be_visible()
         btn.click()
         expect(page.locator("#set-pane")).to_be_visible()
+
+    recorder.assert_clean()
+
+
+def test_setup_guide_routes_platform_speech_and_llm_accurately(page: Page, e2e_base_url: str) -> None:
+    recorder = _ErrorRecorder(page)
+
+    page.goto(e2e_base_url, wait_until="domcontentloaded")
+    expect(page.locator("#setup-guide")).to_be_visible()
+
+    # Platform account -> settings platform section
+    page.locator('#setup-guide button[data-act="setup-guide-go"][data-section="platform"]').click()
+    expect(page.locator('section.screen[data-screen="settings"]')).to_be_visible()
+    expect(page.locator('.set-nav__item[data-section="platform"]')).to_have_class(
+        "set-nav__item is-current"
+    )
+
+    # Back to intake -> Speech model -> settings model/speech
+    page.locator('nav.rail button.rail__item[data-route="intake"]').click()
+    page.locator('#setup-guide button[data-act="setup-guide-go"][data-model-tab="speech"]').click()
+    expect(page.locator('.set-nav__item[data-section="model"]')).to_have_class(
+        "set-nav__item has-attention is-current"
+    )
+    expect(page.locator('#set-pane [role="tab"][data-model-tab="speech"]')).to_have_attribute(
+        "aria-selected", "true"
+    )
 
     recorder.assert_clean()
 

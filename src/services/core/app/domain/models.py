@@ -9,10 +9,41 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 MAX_INTRODUCTION_CHARS = 100
+PurposeCode = Literal["inspiration", "knowledge", "tool", "temporary"]
+PURPOSE_CODES = ("inspiration", "knowledge", "tool", "temporary")
+DOMAIN_IDS = frozenset(f"T{number:02d}" for number in range(1, 33))
+
+
+def normalize_domain_ids(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    normalized = tuple(dict.fromkeys(values))
+    if len(normalized) > 5 or any(value not in DOMAIN_IDS for value in normalized):
+        raise ValueError("domain_ids_invalid")
+    return normalized
+
+
+def normalize_purposes(values: list[str] | tuple[str, ...]) -> tuple[PurposeCode, ...]:
+    normalized = tuple(dict.fromkeys(values))
+    if any(value not in PURPOSE_CODES for value in normalized):
+        raise ValueError("purposes_invalid")
+    return normalized  # type: ignore[return-value]
+
+
+def resolve_effective_domain_ids(
+    state: str,
+    manual_domain_ids: list[str] | tuple[str, ...],
+    auto_domain_ids: list[str] | tuple[str, ...],
+) -> tuple[str, ...]:
+    if state == "manual":
+        return normalize_domain_ids(manual_domain_ids)
+    if state == "cleared":
+        return ()
+    if state == "auto":
+        return normalize_domain_ids(auto_domain_ids)
+    raise ValueError("domain_override_state_invalid")
 
 
 def utc_now() -> datetime:
@@ -75,6 +106,11 @@ class ContentItem:
     tags: tuple[str, ...] = ()
     introduction: str = ""
     favorite: bool = False
+    starred: bool = False
+    purposes: tuple[PurposeCode, ...] = ()
+    domain_override_state: str = "auto"
+    manual_domain_ids: tuple[str, ...] = ()
+    domain_ids: tuple[str, ...] = ()
     deleted_at: datetime | None = None
     processing_model: str | None = None
     created_at: datetime = field(default_factory=utc_now)
@@ -94,6 +130,10 @@ class ContentItem:
         tags: tuple[str, ...] = (),
         introduction: str = "",
         favorite: bool = False,
+        starred: bool = False,
+        purposes: list[str] | tuple[str, ...] = (),
+        domain_override_state: str = "auto",
+        manual_domain_ids: list[str] | tuple[str, ...] = (),
         deleted_at: datetime | None = None,
         processing_model: str | None = None,
     ) -> ContentItem:
@@ -116,6 +156,14 @@ class ContentItem:
             tags=tuple(dict.fromkeys(tag.strip() for tag in tags if tag.strip())),
             introduction=clean_introduction,
             favorite=favorite,
+            starred=starred,
+            purposes=normalize_purposes(purposes),
+            domain_override_state=domain_override_state,
+            manual_domain_ids=normalize_domain_ids(manual_domain_ids),
+            domain_ids=(
+                normalize_domain_ids(manual_domain_ids)
+                if domain_override_state == "manual" else ()
+            ),
             deleted_at=deleted_at,
             processing_model=processing_model,
         )
@@ -141,6 +189,7 @@ class AnalysisSettings:
     summary_prompt_hash: str | None = None
     summary_skill: dict[str, Any] | None = None
     extra_instruction: str | None = None
+    vision_enabled: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +209,7 @@ class AnalysisSettings:
             "summary_prompt_hash": self.summary_prompt_hash,
             "summary_skill": dict(self.summary_skill or {}) or None,
             "extra_instruction": self.extra_instruction,
+            "vision_enabled": self.vision_enabled,
         }
 
 

@@ -154,6 +154,28 @@ def environment_report(
             None if ffmpeg_path else "安装 FFmpeg 并加入 PATH",
         )
     )
+    ffprobe_path = resolve_ffmpeg_binary("ffprobe")
+    checks.append(
+        PreflightCheck(
+            "ffprobe",
+            "FFprobe",
+            "ok" if ffprobe_path else "warning",
+            False,
+            f"已找到：{ffprobe_path}" if ffprobe_path else "未找到；画面识别将降级，不影响文字处理",
+            None if ffprobe_path else "安装 FFmpeg 并加入 PATH",
+        )
+    )
+    vision_available = bool(ffmpeg_path and ffprobe_path)
+    checks.append(
+        PreflightCheck(
+            "vision",
+            "画面识别工具",
+            "ok" if vision_available else "warning",
+            False,
+            "FFmpeg 与 FFprobe 可用" if vision_available else "画面识别工具不完整；文字处理不受影响",
+            None if vision_available else "安装 FFmpeg 并加入 PATH",
+        )
+    )
     checks.append(
         PreflightCheck(
             "python",

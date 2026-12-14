@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from threading import Event
 
 from fastapi.testclient import TestClient
 
+from app.api import main as api_main
 from app.api.main import create_app
 from app.archive.schema import ARCHIVE_SCHEMA_VERSION
 from app.archive.writer import render_markdown
@@ -92,14 +94,13 @@ def test_r13_edit_full_summary_syncs_summary_archive_and_index_but_not_partial(t
     assert synced_ids == [content.id]
 
 
-def test_r14_freeze_scope_supports_untagged_and_preserves_favorites_and_tags(tmp_path: Path) -> None:
+def test_r14_freeze_scope_supports_untagged_and_legacy_favorite_snapshots(tmp_path: Path) -> None:
     app = create_app(
         database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
         archive_root=tmp_path / "archives",
     )
     store = app.state.store
     tag = store.create_tag("AI")
-    folder = store.create_favorite_folder("精选")
 
     c_tagged = store.create_content(
         kind=ContentKind.ARTICLE,
@@ -108,7 +109,7 @@ def test_r14_freeze_scope_supports_untagged_and_preserves_favorites_and_tags(tmp
         canonical_url=None,
         content_hash="h1",
     )
-    c_untagged_fav = store.create_content(
+    c_untagged_legacy_saved = store.create_content(
         kind=ContentKind.ARTICLE,
         title="无标签收藏文章",
         platform=SourcePlatform.LOCAL,
@@ -116,9 +117,8 @@ def test_r14_freeze_scope_supports_untagged_and_preserves_favorites_and_tags(tmp
         content_hash="h2",
     )
     store.update_content(c_tagged.id, tag_ids=[tag.id])
-    store.update_content(c_untagged_fav.id, favorite=True, favorite_folder_ids=[folder.id])
 
-    for idx, cid in enumerate((c_tagged.id, c_untagged_fav.id), start=1):
+    for idx, cid in enumerate((c_tagged.id, c_untagged_legacy_saved.id), start=1):
         _, job = store.create_analysis_run(cid, AnalysisSettings("test-model"))
         archive_dir = tmp_path / "archives" / f"a{idx}"
         archive_dir.mkdir(parents=True, exist_ok=True)
@@ -129,11 +129,53 @@ def test_r14_freeze_scope_supports_untagged_and_preserves_favorites_and_tags(tmp
     rag = RagService(store, AskIndex(store, archive_root=tmp_path / "archives"))
     untagged_scope = rag.freeze_scope({"kind": "all", "untagged": True})
     assert untagged_scope["untagged"] is True
-    assert untagged_scope["content_ids"] == [c_untagged_fav.id]
+    assert untagged_scope["content_ids"] == [c_untagged_legacy_saved.id]
 
     tag_scope = rag.freeze_scope({"kind": "all", "tag_ids": [tag.id]})
     assert tag_scope["content_ids"] == [c_tagged.id]
 
-    fav_scope = rag.freeze_scope({"kind": "favorites", "favorite_folder_ids": [folder.id]})
-    assert fav_scope["kind"] == "favorites"
-    assert fav_scope["content_ids"] == [c_untagged_fav.id]
+    fav_scope = rag.freeze_scope({
+        "kind": "favorites",
+        "content_ids": [c_untagged_legacy_saved.id],
+        "favorite_folder_ids": ["legacy-folder-id"],
+    })
+    assert fav_scope["kind"] == "selected"
+    assert fav_scope["content_ids"] == [c_untagged_legacy_saved.id]
+
+
+def test_r14_followup_dispatches_saved_legacy_scope(tmp_path: Path, monkeypatch) -> None:
+    archive_root = tmp_path / "archives"
+    app = create_app(database_url=f"sqlite:///{(tmp_path / 'test.db').as_posix()}",
+                     archive_root=archive_root)
+    store = app.state.store
+    tag = store.create_tag("scope")
+    scoped = store.create_content(kind=ContentKind.ARTICLE, title="Scoped", platform=SourcePlatform.LOCAL)
+    outside = store.create_content(kind=ContentKind.ARTICLE, title="Outside", platform=SourcePlatform.LOCAL)
+    store.update_content(scoped.id, tag_ids=[tag.id])
+    for content in (scoped, outside):
+        _, job = store.create_analysis_run(content.id, AnalysisSettings("test-model"))
+        directory = archive_root / content.id
+        directory.mkdir(parents=True)
+        job.metadata["archive_path"] = str(directory)
+        job.state = JobState.COMPLETED
+        store.save_job(job)
+    service = RagService(store, AskIndex(store, archive_root=archive_root))
+    app.state.rag_service = service
+    legacy_scope = {"kind": "all", "tag_ids": [tag.id]}
+    session_id = service.rag_store.create_session("Legacy session", legacy_scope)["id"]
+    dispatched = Event()
+    worker_input = []
+    monkeypatch.setattr(api_main, "_read_ask_siliconflow_key", lambda store: ("test-only", "configured"))
+    monkeypatch.setattr(service, "ask_settings", lambda: {"configured": True})
+
+    def capture_query(query_id):
+        worker_input.append(service.rag_store.get_query(query_id)["scope"])
+        dispatched.set()
+
+    monkeypatch.setattr(service, "run_query", capture_query)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/ask/queries", json={"session_id": session_id, "question": "Continue"})
+        assert response.status_code == 202, response.text
+        assert dispatched.wait(5)
+    assert worker_input[0]["content_ids"] == [scoped.id]
+    assert service.rag_store.get_session(session_id)["scope"]["content_ids"] == [scoped.id]

@@ -145,6 +145,16 @@ def _probe_duration(path: Path) -> float | None:
             except (EOFError, OSError, wave.Error):
                 pass
         return None
+    payload = _probe_media_entries(path, ffprobe, "format=duration")
+    try:
+        duration = payload.get("format", {}).get("duration") if payload is not None else None
+        parsed = float(duration) if duration is not None else None
+        return parsed if parsed is not None and 0 < parsed < float("inf") else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _probe_media_entries(path: Path, ffprobe: str, entries: str) -> dict | None:
     try:
         process = subprocess.run(
             [
@@ -152,7 +162,7 @@ def _probe_duration(path: Path) -> float | None:
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration",
+                entries,
                 "-of",
                 "json",
                 str(path),
@@ -169,13 +179,26 @@ def _probe_duration(path: Path) -> float | None:
         return None
     try:
         payload = json.loads(process.stdout or "")
-        duration = payload.get("format", {}).get("duration") if isinstance(payload, dict) else None
-        if duration is None:
-            return None
-        parsed = float(duration)
-        return parsed if parsed > 0 and parsed != float("inf") else None
-    except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+        return payload if isinstance(payload, dict) else None
+    except json.JSONDecodeError:
         return None
+
+
+def probe_media_has_audio(path: Path) -> bool | None:
+    ffprobe = resolve_ffmpeg_binary("ffprobe")
+    payload = _probe_media_entries(path, ffprobe, "stream=codec_type") if ffprobe else None
+    streams = payload.get("streams") if payload is not None else None
+    if not isinstance(streams, list) or not any(
+        isinstance(stream, dict) and stream.get("codec_type") == "video" for stream in streams
+    ):
+        return None
+    return any(isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams)
+
+
+def probe_media_duration(path: Path) -> float | None:
+    """Expose the existing bounded ffprobe duration check to source acquisition."""
+
+    return _probe_duration(path)
 
 
 def _file_hash(path: Path) -> str:

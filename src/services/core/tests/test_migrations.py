@@ -2,6 +2,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+import pytest
 from sqlalchemy import create_engine, inspect
 
 
@@ -114,13 +115,15 @@ def test_runtime_schema_upgrades_legacy_ask_chunk_columns(tmp_path) -> None:
     } <= chunk_state_columns
 
 
-def test_runtime_schema_migrates_legacy_categories_once(tmp_path) -> None:
+def test_runtime_schema_migrates_legacy_categories_once(tmp_path, monkeypatch) -> None:
     from app.db.store import SQLiteStore
     from app.domain.models import ContentKind, SourcePlatform
 
+    migration_setting = "internal_migration_legacy_categories_to_tags"
     database_path = Path(tmp_path) / "legacy-category.db"
     database_url = f"sqlite:///{database_path.as_posix()}"
     legacy_store = SQLiteStore(database_url)
+    assert legacy_store.get_setting(migration_setting) is None
     content = legacy_store.create_content(
         kind=ContentKind.VIDEO,
         title="旧分类内容",
@@ -133,13 +136,26 @@ def test_runtime_schema_migrates_legacy_categories_once(tmp_path) -> None:
         connection.exec_driver_sql("DROP TABLE tags")
     legacy_store.engine.dispose()
 
+    original_ensure_runtime_schema = SQLiteStore._ensure_runtime_schema
+
+    def interrupt_after_create_all(self, **kwargs):
+        raise RuntimeError("injected runtime schema failure")
+
+    monkeypatch.setattr(SQLiteStore, "_ensure_runtime_schema", interrupt_after_create_all)
+    with pytest.raises(RuntimeError, match="injected runtime schema failure"):
+        SQLiteStore(database_url)
+    assert legacy_store.get_setting(migration_setting) == "pending"
+    monkeypatch.setattr(SQLiteStore, "_ensure_runtime_schema", original_ensure_runtime_schema)
+
     migrated_store = SQLiteStore(database_url)
+    assert migrated_store.get_setting(migration_setting) == "done"
     assert migrated_store.tag_names(content.id) == ["旧分类"]
     tag_id = migrated_store.tag_ids(content.id)[0]
     migrated_store.delete_tag(tag_id)
     migrated_store.engine.dispose()
 
     restarted_store = SQLiteStore(database_url)
+    assert restarted_store.get_setting(migration_setting) == "done"
     assert restarted_store.list_tags() == []
     assert restarted_store.tag_names(content.id) == []
     restarted_store.engine.dispose()
@@ -147,6 +163,7 @@ def test_runtime_schema_migrates_legacy_categories_once(tmp_path) -> None:
     modern_database_path = Path(tmp_path) / "modern-category.db"
     modern_database_url = f"sqlite:///{modern_database_path.as_posix()}"
     modern_store = SQLiteStore(modern_database_url)
+    assert modern_store.get_setting(migration_setting) is None
     deleted_content = modern_store.create_content(
         kind=ContentKind.VIDEO,
         title="已删除标签的内容",
@@ -166,6 +183,7 @@ def test_runtime_schema_migrates_legacy_categories_once(tmp_path) -> None:
     modern_store.engine.dispose()
 
     restarted_modern_store = SQLiteStore(modern_database_url)
+    assert restarted_modern_store.get_setting(migration_setting) is None
     assert (
         restarted_modern_store.get_content(deleted_content.id).category == "已删除标签"
     )

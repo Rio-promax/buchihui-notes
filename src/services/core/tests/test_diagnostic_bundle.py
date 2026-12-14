@@ -148,6 +148,33 @@ def test_shell_environment_is_allowlisted_and_missing_is_explicit(tmp_path):
     assert "PRIVATE" not in json.dumps(report)
 
 
+def test_bundle_collects_logs_between_two_and_twenty_four_hours(tmp_path) -> None:
+    app = create_app("sqlite:///:memory:")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    within_window = now - timedelta(hours=12)
+    outside_window = now - timedelta(hours=25)
+
+    (log_dir / "shell.log").write_text(
+        f"{within_window.isoformat()} marker-between-2h-and-24h\n"
+        f"{outside_window.isoformat()} marker-outside-24h\n",
+        encoding="utf-8",
+    )
+
+    with zipfile.ZipFile(io.BytesIO(_bundle(app, log_dir, tmp_path))) as bundle:
+        shell_log = bundle.read("logs/shell.log") if "logs/shell.log" in bundle.namelist() else b""
+        manifest = json.loads(bundle.read("manifest.json"))
+
+    assert b"marker-between-2h-and-24h" in shell_log
+    assert b"marker-outside-24h" not in shell_log
+    assert manifest["log_window_hours"] == 24.0
+    coverage = manifest["log_coverage"]["shell"]
+    assert coverage["status"] == "included"
+    assert datetime.fromisoformat(coverage["first_at"]) == within_window
+    assert datetime.fromisoformat(coverage["last_at"]) == within_window
+
+
 def test_bundle_caps_log_bytes_and_keeps_startup_log_when_backend_is_large(tmp_path) -> None:
     app = create_app("sqlite:///:memory:")
     log_dir = tmp_path / "logs"
@@ -157,7 +184,7 @@ def test_bundle_caps_log_bytes_and_keeps_startup_log_when_backend_is_large(tmp_p
     app.state.log_dir = log_dir
     now = datetime.now(UTC) - timedelta(seconds=1)
     recent = now - timedelta(minutes=90)
-    old = now - timedelta(hours=3)
+    old = now - timedelta(hours=25)
     def line(timestamp, message):
         return f"{timestamp.isoformat()} {message}\n"
 

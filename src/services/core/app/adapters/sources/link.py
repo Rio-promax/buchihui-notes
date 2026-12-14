@@ -73,6 +73,7 @@ def prepare_link_import(
     language: str | None,
     bilibili_cookie: str | None = None,
     asr_configured: bool = False,
+    vision_enabled: bool = False,
 ) -> PreparedSource:
     """Prepare one source and keep the original single-video contract."""
 
@@ -82,6 +83,7 @@ def prepare_link_import(
         language=language,
         bilibili_cookie=bilibili_cookie,
         asr_configured=asr_configured,
+        vision_enabled=vision_enabled,
     )
     if len(sources) != 1:
         raise LinkImportError("该链接包含多个 P 视频，请使用支持多 P 的批量导入入口")
@@ -95,6 +97,7 @@ def prepare_link_imports(
     language: str | None,
     bilibili_cookie: str | None = None,
     asr_configured: bool = False,
+    vision_enabled: bool = False,
     page_number: int | None = None,
 ) -> list[PreparedSource]:
     """Prepare every independently summarizable video represented by one link."""
@@ -158,6 +161,7 @@ def prepare_link_imports(
             title=title,
             bilibili_cookie=bilibili_cookie,
             asr_configured=asr_configured,
+            vision_enabled=vision_enabled,
             page_number=page_number,
         )
 
@@ -186,14 +190,16 @@ def prepare_link_imports(
                 audio_is_temp = True
     if transcript is None and audio_path is None:
         if platform in _VIDEO_PLATFORMS and not is_bilibili_text:
-            raise LinkImportError(_video_recognition_failure(platform))
-        if len(text) < MIN_TEXT_CHARS:
-            raise LinkImportError(
-                "链接已识别，但网页没有返回足够的公开正文，未生成不完整总结"
+            if not vision_enabled:
+                raise LinkImportError(_video_recognition_failure(platform))
+        else:
+            if len(text) < MIN_TEXT_CHARS:
+                raise LinkImportError(
+                    "链接已识别，但网页没有返回足够的公开正文，未生成不完整总结"
+                )
+            transcript = transcript_from_text(
+                text, language=language, source_kind="public_page_text"
             )
-        transcript = transcript_from_text(
-            text, language=language, source_kind="public_page_text"
-        )
 
     resolved_title = (
         title or (material.title if material else None)
@@ -247,6 +253,8 @@ def prepare_link_imports(
         audio_path=audio_path,
         audio_is_temp=audio_is_temp,
         download_seconds=download_seconds,
+        source_bvid=material.bvid if material is not None else None,
+        source_cid=(material.pages[0].cid if material is not None and material.pages else None),
     )]
 
 
@@ -306,6 +314,7 @@ def preview_link_import(url: str) -> list[dict[str, object]]:
                     "title": f"{title} - {item.part or f'P{item.number}'}",
                     "source_url": _bilibili_page_url(canonical_url, item.number),
                     "platform": platform.value,
+                    "media_type": "video",
                     "author": author,
                     "thumbnail_url": thumbnail_url,
                     "duration_seconds": item.duration_seconds or duration,
@@ -321,6 +330,7 @@ def preview_link_import(url: str) -> list[dict[str, object]]:
                 "title": title,
                 "source_url": _bilibili_page_url(canonical_url, page.number),
                 "platform": platform.value,
+                "media_type": "video",
                 "author": author,
                 "thumbnail_url": thumbnail_url,
                 "duration_seconds": page.duration_seconds or duration,
@@ -331,6 +341,7 @@ def preview_link_import(url: str) -> list[dict[str, object]]:
             "title": title,
             "source_url": _bilibili_page_url(canonical_url, selected_page),
             "platform": platform.value,
+            "media_type": "video",
             "author": author,
             "thumbnail_url": thumbnail_url,
             "duration_seconds": duration,
@@ -340,6 +351,11 @@ def preview_link_import(url: str) -> list[dict[str, object]]:
         "title": title,
         "source_url": canonical_url,
         "platform": platform.value,
+        "media_type": (
+            "video" if platform in {SourcePlatform.YOUTUBE, SourcePlatform.DOUYIN}
+            else "article" if platform in {SourcePlatform.ZHIHU, SourcePlatform.WECHAT}
+            else "unknown"
+        ),
         "author": author,
         "thumbnail_url": thumbnail_url,
         "duration_seconds": duration,
@@ -357,6 +373,7 @@ def _prepare_bilibili_page_sources(
     title: str | None,
     bilibili_cookie: str | None,
     asr_configured: bool,
+    vision_enabled: bool = False,
     page_number: int | None = None,
 ) -> list[PreparedSource]:
     base_title = (
@@ -394,7 +411,7 @@ def _prepare_bilibili_page_sources(
                     audio_path, source_note, download_seconds = audio
                     audio_is_temp = True
                     source_note = f"第 {page.number} P：{source_note}"
-            if transcript is None and audio_path is None:
+            if transcript is None and audio_path is None and not vision_enabled:
                 raise LinkImportError(
                     f"无法识别视频内容：第 {page.number} P（{part_title}）没有可读取的字幕，"
                     "且没有可用的语音识别（ASR）"
@@ -421,6 +438,8 @@ def _prepare_bilibili_page_sources(
                     audio_path=audio_path,
                     audio_is_temp=audio_is_temp,
                     download_seconds=download_seconds,
+                    source_bvid=material.bvid or page.bvid,
+                    source_cid=page.cid,
                 )
             )
     except Exception:

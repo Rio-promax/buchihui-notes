@@ -28,7 +28,7 @@ def test_r1_collection_head_aligns_with_rows():
 def test_r2_stage_toggle_icon_and_queue_badge():
     """R2：阶段按钮是固定宽图标，排队「第X/共Y」只在展开态状态行。"""
     assert 'aria-label="${stageLabel}" title="${stageLabel}"' in JS
-    assert '<path d="M4 7h16M4 12h16M4 17h16"/>' in JS, "R2：三条横线图标"
+    assert '#i-${expanded ? "down" : "chev-right"}' in JS, "R2：图标跟随展开状态"
     assert "width: 28px; height: 28px" in CSS, "R2：阶段按钮各行同宽"
     assert "function jobQueueBadge(job)" in JS
     assert "排队 第${position}/共${total}" in JS
@@ -41,7 +41,7 @@ def test_r3_stage_track_centered():
     assert ".job-stages { flex-basis: 100%; padding: 10px 0 4px; }" in CSS
     assert ".job-stages > * { max-width: 720px; margin-left: auto; margin-right: auto; }" in CSS
     assert "max-width: 560px" not in CSS
-    assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in CSS, "R3：五段等分保留"
+    assert "grid-template-columns: repeat(6, minmax(0, 1fr))" in CSS, "R3：六段等分保留"
 
 
 def test_r4_quick_list_collection_dropdown():
@@ -70,4 +70,4 @@ def test_r5_source_card_neutral_blue():
 def test_scope_ai_ask_untouched():
     """范围外：AI 问答结构保持 11-12 的两态栅格，本轮不改。"""
     assert "220px minmax(0, 1fr) 220px" in CSS
-    assert 'id="ask-columns" data-ask-state="collapsed"' in HTML
+    assert 'id="ask-columns" data-ask-state="expanded"' in HTML

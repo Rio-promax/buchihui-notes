@@ -30,6 +30,20 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+
+
+def bilibili_session_headers(cookie: str | None = None, *, referer: str | None = None) -> dict[str, str]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": referer or "https://www.bilibili.com/",
+    }
+    if cookie and cookie.strip():
+        headers["Cookie"] = cookie.strip()
+    return headers
+
+
 logger = logging.getLogger(__name__)
 _TRANSIENT_RETRIES = 2
 MAX_VIDEOS_PER_PAGE = 30
@@ -1188,12 +1202,7 @@ def _http_json(url: str, *, referer: str | None = None, extra_headers: dict[str,
 def _http_json_with_headers(
     url: str, *, referer: str | None = None, extra_headers: dict[str, str] | None = None
 ) -> tuple[dict, object]:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Encoding": "gzip, deflate",
-        "Referer": referer or "https://www.bilibili.com/",
-    }
+    headers = bilibili_session_headers(referer=referer)
     if extra_headers:
         headers.update(extra_headers)
     client = get_shared_http_client()

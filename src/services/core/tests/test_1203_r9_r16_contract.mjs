@@ -58,7 +58,7 @@ test("R10 uses tokenized direct links and stops on risk or QR outcomes", () => {
   assert.match(read, /bool hasDirectLink = HasFavoriteDirectAccessUrl\(url\)/);
   assert.match(read, /statusCode == 401 \|\| statusCode == 403/);
   assert.match(read, /if \(candidateIndex < 40\)/);
-  const nativeOpen = section(shell, "private async Task<string> OpenFavoriteNoteAsync(", "private async Task<string> CaptureFavoriteListStateAsync(");
+  const nativeOpen = section(shell, "private async Task<(string ListState, bool? CardFound)> OpenFavoriteNoteAsync(", "private async Task<string> CaptureFavoriteListStateAsync(");
   assert.match(nativeOpen, /attempt < 8/);
   const riskCheck = read.indexOf('new XhsSessionResult("LOGIN_REQUIRED"');
   const verifyCheck = read.indexOf('new XhsSessionResult("VERIFY_REQUIRED"');
@@ -154,7 +154,7 @@ test("R13 resume and QR skip act on the active retry item", async () => {
   const batch = {
     items: [other, blocked], retryItems: [blocked], retryRun: true,
     nextIndex: 0, processed: 2, failures: [], phase: "needs_verification",
-    rateTier: "T1", interventionObservation: "phone_qr_prompt",
+    rateTier: "T1", interventionObservation: "phone_qr_prompt", operationId: "operation-resume",
   };
   const calls = [];
   const context = {
@@ -171,8 +171,8 @@ test("R13 resume and QR skip act on the active retry item", async () => {
     context,
   );
   await resume();
-  assert.deepEqual(calls.map(([action, payload]) => [action, payload.url]), [
-    ["check_session_current", undefined], ["read_note_link", "blocked"],
+  assert.deepEqual(calls.map(([action, payload]) => [action, payload.url, payload.operationId]), [
+    ["check_session_current", undefined, undefined], ["read_note_link", "blocked", "operation-resume"],
   ]);
   assert.equal(batch.recoveryPending, true);
 
@@ -181,8 +181,37 @@ test("R13 resume and QR skip act on the active retry item", async () => {
   vm.runInNewContext(`(() => { switch ("account-import-intervention-skip") { ${skip} } })()`, context);
   assert.equal(other.status, "queued");
   assert.equal(blocked.status, "failed");
+  assert.equal(blocked.importError.stage, "笔记读取失败");
+  assert.equal(blocked.importError.label, "仅限 App 查看");
   assert.equal(batch.nextIndex, 1);
   assert.equal(batch.processed, 2);
+});
+
+test("R13 skips a QR prompt for linkImport items without sourceItem", () => {
+  const item = {
+    key: "https://xhs.test/note", candidateId: "https://xhs.test/note", title: "单链接笔记",
+    url: "https://xhs.test/note", status: "pending", duplicate_status: "new",
+  };
+  const batch = {
+    items: [item], linkImport: true, nextIndex: 0, processed: 0, failures: [],
+    phase: "needs_verification", interventionObservation: "phone_qr_prompt",
+  };
+  const context = {
+    S: { accountImportBatches: new Map([["xiaohongshu", batch]]) },
+    xhsImportReminder: { batch, kind: batch.phase },
+    findXhsImportBatch: () => batch,
+    closeXhsImportReminder() {},
+    sendXhsShellCommand() {},
+    stateImportResume() {},
+  };
+  const skip = section(app, 'case "account-import-intervention-skip":', 'case "account-import-intervention-next":');
+
+  assert.doesNotThrow(() => {
+    vm.runInNewContext(`(() => { switch ("account-import-intervention-skip") { ${skip} } })()`, context);
+  });
+  assert.equal(item.importError.label, "仅限 App 查看");
+  assert.equal(item.duplicate_status, "failed");
+  assert.equal(batch.nextIndex, 1);
 });
 
 test("R11 stop during an in-flight risk response preserves stop and remainder states", async () => {
@@ -241,11 +270,11 @@ test("R13 rescan retries refreshed failures and pending notes without replaying 
     S: { accountImportBatches: taskMap }, clearInterval() {}, refreshXhsImportBatch() {}, renderAccountImportProgress() {},
   });
   const failedOne = { id: "note-1", candidateId: "note-1", url: "old-url-1", status: "failed", reason: "读取失败一",
-    importError: { stage: "笔记读取失败" }, history: [], originalDuplicateStatus: "new",
+    importError: { stage: "笔记读取失败", label: "未读到正文" }, history: [], originalDuplicateStatus: "new",
     sourceItem: { url: "old-url-1", duplicate_status: "failed" } };
   const completed = { id: "note-2", candidateId: "note-2", url: "completed-url", status: "queued", sourceItem: { url: "completed-url" } };
   const failedThree = { id: "note-3", candidateId: "note-3", url: "old-url-3", status: "failed", reason: "读取失败三",
-    importError: { stage: "笔记读取失败" }, history: [], originalDuplicateStatus: "new",
+    importError: { stage: "笔记读取失败", label: "未找到卡片" }, history: [], originalDuplicateStatus: "new",
     sourceItem: { url: "old-url-3", duplicate_status: "failed" } };
   const pending = { id: "note-4", candidateId: "note-4", url: "old-url-4", status: "pending", originalDuplicateStatus: "new",
     sourceItem: { url: "old-url-4", duplicate_status: "new" } };
@@ -273,10 +302,14 @@ test("R13 rescan retries refreshed failures and pending notes without replaying 
   assert.equal(failedOne.url, "fresh-url-1");
   assert.equal(failedOne.sourceItem.url, "fresh-url-1");
   assert.equal(failedOne.status, "pending");
+  assert.equal(failedOne.importError, null);
+  assert.equal(failedOne.sourceItem.importError, null);
   assert.equal(failedOne.history[0], "读取失败一");
   assert.equal(completed.url, "completed-url");
   assert.equal(failedThree.url, "fresh-url-3");
   assert.equal(failedThree.status, "pending");
+  assert.equal(failedThree.importError, null);
+  assert.equal(failedThree.sourceItem.importError, null);
   assert.equal(pending.url, "fresh-url-4");
   assert.deepEqual(batch.failures, []);
   assert.equal(batch.nextIndex, 0);

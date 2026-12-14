@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 
-from app.db.models import Base
+from app.db.models import Base, ContentFavoriteFolderRow, FavoriteFolderRow
 from app.db.store import SQLiteStore
 from app.domain.models import ContentKind, SourcePlatform
 
@@ -39,59 +41,95 @@ def test_r26_alembic_head_matches_orm_metadata_and_is_idempotent(tmp_path: Path)
         assert a_cols == o_cols, f"column mismatch on {table}: {a_cols ^ o_cols}"
 
 
-def test_r26_delete_parent_folder_nulls_children_on_legacy_table_and_cleans_dangling(tmp_path: Path) -> None:
+def test_r26_startup_clears_legacy_folder_rows_without_dropping_tables(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy_folders.db"
     db_url = f"sqlite:///{db_path.as_posix()}"
     store = SQLiteStore(db_url)
-
-    # Simulate a legacy favorite_folders table without ON DELETE SET NULL FK on parent_id
-    with store.engine.begin() as conn:
-        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        conn.exec_driver_sql("DROP TABLE content_favorite_folders")
-        conn.exec_driver_sql("DROP TABLE favorite_folders")
-        conn.exec_driver_sql(
-            "CREATE TABLE favorite_folders ("
-            "id VARCHAR(80) PRIMARY KEY, "
-            "name VARCHAR(120) NOT NULL UNIQUE, "
-            "created_at DATETIME NOT NULL, "
-            "updated_at DATETIME NOT NULL)"
-        )
-        conn.exec_driver_sql(
-            "CREATE TABLE content_favorite_folders ("
-            "content_id VARCHAR(80) NOT NULL, "
-            "folder_id VARCHAR(80) NOT NULL, "
-            "created_at DATETIME NOT NULL, "
-            "PRIMARY KEY (content_id, folder_id))"
-        )
-    store.engine.dispose()
-
-    reopened = SQLiteStore(db_url)
-    parent = reopened.create_favorite_folder("父目录")
-    child = reopened.create_favorite_folder("子目录", parent_id=parent.id)
-    grandchild = reopened.create_favorite_folder("孙目录", parent_id=child.id)
-    item = reopened.create_content(
+    content = store.create_content(
         kind=ContentKind.ARTICLE,
-        title="子目录内容",
+        title="旧收藏夹内容",
         platform=SourcePlatform.LOCAL,
         canonical_url=None,
         content_hash="h-r26",
+        favorite=True,
     )
-    reopened.update_content(item.id, favorite=True, favorite_folder_ids=[child.id, grandchild.id])
-
-    reopened.delete_favorite_folder(parent.id)
-    folders = {f.id: f for f in reopened.list_favorite_folders()}
-    assert parent.id not in folders
-    assert folders[child.id].parent_id is None
-    assert folders[grandchild.id].parent_id == child.id
-    assert set(reopened.favorite_folder_ids(item.id)) == {child.id, grandchild.id}
-
-    # Inject a dangling parent_id and verify startup _ensure_runtime_schema cleans it
-    with reopened.engine.begin() as conn:
+    now = datetime.now(UTC)
+    with store.session_factory.begin() as session:
+        session.add(FavoriteFolderRow(
+            id="legacy-folder", name="旧目录", parent_id=None,
+            created_at=now, updated_at=now,
+        ))
+        session.flush()
+        session.add(ContentFavoriteFolderRow(
+            content_id=content.id, folder_id="legacy-folder", created_at=now,
+        ))
+    with store.engine.begin() as conn:
         conn.exec_driver_sql(
-            "UPDATE favorite_folders SET parent_id = 'missing-parent' WHERE id = :cid",
-            {"cid": child.id},
+            "DELETE FROM app_settings WHERE key = 'migration_20261210_favorite_folders_cleared'"
         )
-    reopened.engine.dispose()
+    store.engine.dispose()
 
-    cleaned = SQLiteStore(db_url)
-    assert {f.id: f for f in cleaned.list_favorite_folders()}[child.id].parent_id is None
+    upgraded = SQLiteStore(db_url)
+    restored = upgraded.get_content(content.id)
+    assert restored.favorite is True
+    assert restored.starred is False
+    assert "favorite_folders" in inspect(upgraded.engine).get_table_names()
+    assert "content_favorite_folders" in inspect(upgraded.engine).get_table_names()
+    with upgraded.engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT COUNT(*) FROM favorite_folders").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT COUNT(*) FROM content_favorite_folders").scalar_one() == 0
+
+
+def test_submission_item_migration_backfills_existing_job_keys(tmp_path: Path) -> None:
+    core_root = Path(__file__).parents[1]
+    db_path = tmp_path / "legacy_submission_keys.db"
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    binding = {
+        "platform": "bilibili",
+        "canonical_identity": "https://www.bilibili.com/video/BVlegacy",
+        "settings": {"summary_style": "general"},
+    }
+    metadata = {
+        "submission_item_id": "00000000-0000-0000-0000-000000000021",
+        "submission_binding": binding,
+    }
+    created_at = datetime.now(UTC).isoformat()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO alembic_version (version_num) VALUES ('0021_submission_item_receipts')"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE submission_item_receipts ("
+            "submission_item_id VARCHAR(36) NOT NULL PRIMARY KEY, "
+            "binding_json JSON NOT NULL, response_json JSON NOT NULL, "
+            "created_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE jobs (id VARCHAR(80) PRIMARY KEY, metadata_json JSON NOT NULL, "
+            "created_at DATETIME NOT NULL)"
+        )
+        connection.execute(
+            text("INSERT INTO jobs (id, metadata_json, created_at) VALUES (:id, :metadata, :created_at)"),
+            {"id": "job-legacy", "metadata": json.dumps(metadata), "created_at": created_at},
+        )
+
+    config = Config(str(core_root / "alembic.ini"))
+    config.set_main_option("script_location", str(core_root / "migrations"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path.as_posix()}")
+    command.upgrade(config, "head")
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT binding_json, response_json, job_id "
+                "FROM submission_item_receipts "
+                "WHERE submission_item_id = :submission_item_id"
+            ),
+            {"submission_item_id": metadata["submission_item_id"]},
+        ).mappings().one()
+    assert json.loads(row["binding_json"]) == binding
+    assert json.loads(row["response_json"]) == {}
+    assert row["job_id"] == "job-legacy"

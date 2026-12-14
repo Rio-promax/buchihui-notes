@@ -218,3 +218,85 @@ def test_meta_contract_exposes_version_and_known_issues(tmp_path: Path) -> None:
     assert meta_payload["known_issues"]
     assert health_payload["api_contract_version"] == meta_payload["api_contract_version"]
     assert health_payload["api_contract_version"] == API_CONTRACT_VERSION
+
+
+def test_restore_backup_preserves_existing_file_and_db_on_write_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from app.workflows import governance as governance_module
+
+    source_client, source_root = make_client(tmp_path / "src")
+    content_id, job_id = create_job(source_client, "备份中的内容")
+    store = source_client.app.state.store
+    content = store.get_content(content_id)
+    archive_paths = write_archive(
+        source_root,
+        ArchiveBundle(
+            record=build_record(
+                content, model="test-model", prompt_version="summary-v1",
+                transcript_source="subtitle", analyzed_at=datetime.now(UTC),
+            ),
+            summary_markdown="备份版本正文",
+            transcript={"source_kind": "subtitle", "segments": [{"text": "片段"}]},
+        ),
+    )
+    job = store.get_job(job_id)
+    job.state = JobState.COMPLETED
+    job.completed_at = datetime.now(UTC)
+    job.metadata["archive_path"] = str(archive_paths.directory)
+    store.save_job(job)
+    store.upsert_summary(content_id, "备份版本正文")
+
+    backup = source_client.post("/api/v1/data-governance/backup")
+    assert backup.status_code == 201
+    backup_path = Path(backup.json()["path"])
+
+    target_client, target_root = make_client(tmp_path / "dst")
+    rel_index = archive_paths.index.relative_to(source_root)
+    existing_file = target_root / rel_index
+    existing_file.parent.mkdir(parents=True, exist_ok=True)
+    existing_file.write_text("原始完整正文不可丢失", encoding="utf-8")
+
+    # 1) Simulate disk write failure during staging extraction
+    def fail_copyfileobj(*_args, **_kwargs):
+        raise OSError("simulated_disk_full")
+
+    monkeypatch.setattr(governance_module.shutil, "copyfileobj", fail_copyfileobj)
+    try:
+        governance_module.restore_backup(target_client.app.state.store, target_root, backup_path)
+        assert False, "expected OSError"
+    except OSError:
+        pass
+    assert existing_file.read_text(encoding="utf-8") == "原始完整正文不可丢失"
+    assert target_client.app.state.store.list_history(archived_only=True) == []
+
+    # 2) Simulate DB snapshot failure after file swap -> must roll back original file
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        target_client.app.state.store,
+        "restore_snapshot",
+        lambda _snap: (_ for _ in ()).throw(RuntimeError("simulated_db_failure")),
+    )
+    try:
+        governance_module.restore_backup(target_client.app.state.store, target_root, backup_path)
+        assert False, "expected RuntimeError"
+    except RuntimeError:
+        pass
+    assert existing_file.read_text(encoding="utf-8") == "原始完整正文不可丢失"
+
+    # 3) Corrupt zip and stale staging cleanup
+    bad_zip = target_root / "backups" / "corrupt.zip"
+    bad_zip.parent.mkdir(parents=True, exist_ok=True)
+    bad_zip.write_bytes(b"not a zip")
+    try:
+        governance_module.restore_backup(target_client.app.state.store, target_root, bad_zip)
+        assert False, "expected ValueError"
+    except ValueError as err:
+        assert "backup_archive_invalid" in str(err)
+
+    stale = target_root / governance_module.RESTORE_STAGING_DIRECTORY / "restore-stale"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "leftover.tmp").write_text("x", encoding="utf-8")
+    assert governance_module.cleanup_stale_restore_staging(target_root) == 1
+    assert not stale.exists()

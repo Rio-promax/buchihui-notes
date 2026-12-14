@@ -22,6 +22,7 @@ from app.workflows.usage_telemetry import (
     MAX_OPEN_COUNT_ENTRIES,
     MAX_REUSED_CONTENT_HASHES,
     USAGE_TELEMETRY_SETTING_KEY,
+    build_usage_report,
     record_usage_telemetry,
 )
 
@@ -99,12 +100,14 @@ def _create_archived_content(
     canonical_url: str | None = None,
     created_at: datetime | None = None,
     version_count: int = 1,
+    acquisition_method: str = "adapter",
 ):
     content = store.create_content(
         kind=kind,
         title=title,
         platform=platform,
         canonical_url=canonical_url,
+        acquisition_method=acquisition_method,
     )
     if created_at is not None:
         with store.session_factory.begin() as session:
@@ -137,7 +140,7 @@ def test_telemetry_api_accumulates_and_rejects_invalid_inputs() -> None:
                 "summary_strength_deep": 1,
                 "ask_queries_total": 2,
                 "ask_followup_queries": 1,
-                "ask_scope_tag_count": 1,
+                "ask_scope_filtered_count": 1,
             }
         },
     )
@@ -182,7 +185,7 @@ def test_telemetry_api_accumulates_and_rejects_invalid_inputs() -> None:
     assert report["process_metrics"]["cross_day_retrieval"]["lib_search_count"] == 3
     assert report["process_metrics"]["ask_with_evidence"]["ask_queries_total"] == 2
     assert report["process_metrics"]["ask_with_evidence"]["ask_followup_queries"] == 1
-    assert report["process_metrics"]["ask_with_evidence"]["ask_scope_tag_count"] == 1
+    assert report["process_metrics"]["ask_with_evidence"]["ask_scope_filtered_count"] == 1
     assert report["north_star"]["north_star_achieved"] is False
 
 
@@ -283,6 +286,112 @@ def test_cross_day_reuse_north_star_and_multisource_metrics() -> None:
     assert report["repetition_signals"]["resummarize"]["multi_version_content_count"] == 1
 
 
+def test_seven_day_multisource_excludes_second_platform_added_on_day_eight() -> None:
+    store = create_app("sqlite:///:memory:").state.store
+    start = datetime(2026, 11, 26, 12, tzinfo=UTC)
+    record_usage_telemetry(store, now=start)
+    for day in (0, 3, 6):
+        _create_archived_content(
+            store, title=f"Bilibili day {day}", platform=SourcePlatform.BILIBILI,
+            created_at=start + timedelta(days=day),
+        )
+    _create_archived_content(
+        store, title="Day eight", platform=SourcePlatform.LOCAL,
+        created_at=start + timedelta(days=7),
+    )
+
+    metrics = build_usage_report(store)["process_metrics"]["seven_day_multisource"]
+    assert metrics["first_7d_archived_count"] == 3
+    assert metrics["first_7d_distinct_platform_count"] == 1
+    assert metrics["first_7d_archived_by_platform"] == {SourcePlatform.BILIBILI.value: 3}
+    assert metrics["distinct_platform_count"] == 2
+    assert metrics["seven_day_multisource_achieved"] is False
+
+
+def test_seven_day_multisource_counts_ai_authored_articles_separately() -> None:
+    store = create_app("sqlite:///:memory:").state.store
+    start = datetime(2026, 11, 26, 12, tzinfo=UTC)
+    record_usage_telemetry(store, now=start)
+    for platform in (SourcePlatform.BILIBILI, SourcePlatform.ZHIHU):
+        _create_archived_content(
+            store, title=platform.value, platform=platform, created_at=start,
+        )
+    _create_archived_content(
+        store, title="AI article", platform=SourcePlatform.LOCAL, kind=ContentKind.ARTICLE,
+        created_at=start, acquisition_method="ai_authored",
+    )
+
+    metrics = build_usage_report(store)["process_metrics"]["seven_day_multisource"]
+    external_platforms = {SourcePlatform.BILIBILI.value: 1, SourcePlatform.ZHIHU.value: 1}
+    assert metrics["archived_total_count"] == 3
+    assert metrics["ai_authored_archived_count"] == 1
+    assert metrics["archived_by_platform"] == external_platforms
+    assert metrics["distinct_platform_count"] == 2
+    assert metrics["first_7d_archived_by_platform"] == external_platforms
+    assert metrics["first_7d_distinct_platform_count"] == 2
+    assert metrics["first_7d_archived_count"] == 2
+    assert metrics["seven_day_multisource_achieved"] is False
+
+
+def test_first_14d_reuse_signal_preserves_legacy_state_and_excludes_day_fifteen() -> None:
+    store = create_app("sqlite:///:memory:").state.store
+    start = datetime(2026, 11, 26, 12, tzinfo=UTC)
+    day_fourteen = _create_archived_content(
+        store, title="Reused on day fourteen", platform=SourcePlatform.LOCAL, created_at=start,
+    )
+    day_fifteen = _create_archived_content(
+        store, title="Reused on day fifteen", platform=SourcePlatform.LOCAL, created_at=start,
+    )
+    store.set_setting(USAGE_TELEMETRY_SETTING_KEY, json.dumps({
+        "first_recorded_date": start.astimezone().date().isoformat(),
+        "reused_distinct_content_hashes": ["deadbeef"],
+    }))
+
+    legacy = build_usage_report(store)["north_star"]
+    assert legacy["reused_distinct_content_count"] == 1
+    assert legacy["north_star_achieved"] is True
+    assert legacy["first_14d_reused_distinct_content_count"] == 0
+    assert legacy["first_14d_reuse_signal_achieved"] is False
+
+    record_usage_telemetry(store, reused_content_id=day_fourteen.id, now=start)
+    assert build_usage_report(store)["north_star"]["first_14d_reused_distinct_content_count"] == 0
+    for _ in range(2):
+        record_usage_telemetry(
+            store, reused_content_id=day_fourteen.id, now=start + timedelta(days=13),
+        )
+    record_usage_telemetry(
+        store, reused_content_id=day_fifteen.id, now=start + timedelta(days=14),
+    )
+
+    north = build_usage_report(store)["north_star"]
+    assert north["reused_distinct_content_count"] == 3
+    assert north["first_14d_reused_distinct_content_count"] == 1
+    assert north["first_14d_reuse_signal_achieved"] is True
+
+
+def test_first_14d_reuse_hashes_are_validated_deduplicated_and_capped() -> None:
+    store = create_app("sqlite:///:memory:").state.store
+    start = datetime(2026, 11, 26, 12, tzinfo=UTC)
+    content = _create_archived_content(
+        store, title="Cross-day reuse", platform=SourcePlatform.LOCAL, created_at=start,
+    )
+    hashes = [f"{idx:08x}" for idx in range(MAX_REUSED_CONTENT_HASHES + 2)]
+    store.set_setting(USAGE_TELEMETRY_SETTING_KEY, json.dumps({
+        "first_recorded_date": start.astimezone().date().isoformat(),
+        "reused_first_14d_content_hashes": [*hashes, hashes[-1], "1234567", "xyz12345", 42],
+    }))
+
+    record_usage_telemetry(store, now=start)
+    state = json.loads(store.get_setting(USAGE_TELEMETRY_SETTING_KEY))
+    assert state["reused_first_14d_content_hashes"] == hashes[-200:]
+
+    record_usage_telemetry(store, reused_content_id=content.id, now=start + timedelta(days=1))
+    state = json.loads(store.get_setting(USAGE_TELEMETRY_SETTING_KEY))
+    assert state["reused_first_14d_content_hashes"] == [
+        *hashes[-199:], *state["reused_distinct_content_hashes"],
+    ]
+
+
 def test_open_count_histogram_buckets() -> None:
     app = create_app("sqlite:///:memory:")
     store = app.state.store
@@ -369,12 +478,18 @@ def test_diagnostic_bundle_includes_redacted_usage_report_and_chinese_overview(t
         usage_report_raw = zf.read("usage_report.json").decode("utf-8")
         overview_txt = zf.read("产品使用概览.txt").decode("utf-8")
 
-    assert json.loads(usage_report_raw) == expected_report
+    exported_report = json.loads(usage_report_raw)
+    assert exported_report["app_version"] == "test-version"
+    assert exported_report["experience_counts"]["app_version"] == "test-version"
+    expected_report["app_version"] = "test-version"
+    expected_report["experience_counts"]["app_version"] = "test-version"
+    assert exported_report == expected_report
     assert "【统计周期与活跃天数】" in overview_txt
     assert "【1. 北极星与核心过程指标】" in overview_txt
     assert "【2. 功能使用热度】" in overview_txt
     assert "【3. 重复行为与体验摩擦信号】" in overview_txt
     assert "北极星达标（隔日有效复用 >= 1 篇）：是" in overview_txt
+    assert "首14日跨日复用行为信号（不单独等同于真实任务价值达成）：是" in overview_txt
 
     for leaked in (secret_title, secret_url, "BV1SECRET999", "raw-secret-token", secret_key, old_item.id):
         assert leaked not in usage_report_raw
@@ -407,4 +522,5 @@ def test_telemetry_storage_stays_bounded_under_16kb() -> None:
     parsed = json.loads(raw)
     assert len(parsed["active_dates"]) <= MAX_ACTIVE_DATES
     assert len(parsed["reused_distinct_content_hashes"]) <= MAX_REUSED_CONTENT_HASHES
+    assert len(parsed["reused_first_14d_content_hashes"]) <= MAX_REUSED_CONTENT_HASHES
     assert len(parsed["content_open_counts"]) <= MAX_OPEN_COUNT_ENTRIES

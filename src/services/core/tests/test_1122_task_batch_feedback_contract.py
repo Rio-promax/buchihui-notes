@@ -63,8 +63,8 @@ def test_r1_batch_lock_covers_request_and_refresh():
     assert "jobsBatchBusy = false;" in action, "锁必须在 finally 释放，刷新异常也不能卡死"
     assert "if (jobsBatchBusy && JOB_MUTATING_ACTS.has(action.dataset.act)) {" in JS, \
         "行内与合集入口在锁期间不接新操作"
-    assert '$$("#jobs-list [data-act]", list).forEach((button) => {' in JS, \
-        "重绘出来的行内按钮要同步禁用"
+    assert "function syncJobsMutatingButtonsDisabled()" in JS
+    assert '$$("#jobs-list [data-act]")' in JS, "重绘出来的行内按钮要同步禁用"
     assert '"job-group-pause", "job-group-delete",' in JS
 
 
@@ -84,7 +84,9 @@ def test_all_task_routes_share_one_sync_helper():
     helper = helper.split("\n  }", 1)[0]
     assert 'refresh("jobs", { quiet: true })' in helper
     assert 'refresh("queue", { quiet: true })' in helper
-    assert "renderJobs();" in helper
+    assert "const before = jobsSignature();" in helper
+    assert "if (jobsSignature() !== before) renderJobs({ keepOrder: true });" in helper
+    assert "syncJobsMutatingButtonsDisabled();" in helper
     routes = ["job-group-pause", "job-group-delete", "job-pause", "job-start",
               "job-resume", "job-retry", "jobs-refresh", "queue/move"]
     for route in routes:

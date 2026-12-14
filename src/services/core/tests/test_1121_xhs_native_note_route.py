@@ -151,6 +151,7 @@ const document = {
 };
 const context = {
   document,
+  window: {__INITIAL_STATE__: {}},
   location: {pathname: '/explore/note42'},
   URL,
   decodeURIComponent,
@@ -177,7 +178,7 @@ def test_profile_route_is_validated_and_route_diagnostics_exclude_url_parameters
     dom_reader = SHELL.split("private async Task<List<XhsFavoriteCandidate>> ReadFavoriteNotesFromDomAsync(", 1)[1].split(
         "private void MergeFavoriteCandidates(", 1
     )[0]
-    open_note = SHELL.split("private async Task<string> OpenFavoriteNoteAsync(", 1)[1].split(
+    open_note = SHELL.split("private async Task<(string ListState, bool? CardFound)> OpenFavoriteNoteAsync(", 1)[1].split(
         "private async Task<string> CaptureFavoriteListStateAsync(", 1
     )[0]
 

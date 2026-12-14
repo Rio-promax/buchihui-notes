@@ -112,6 +112,7 @@ def test_r3_saved_siliconflow_key_reaches_the_reranker(tmp_path: Path, monkeypat
 
         assert response.status_code == 200
         assert app.state.rag_service is not stale_service, "只改 Key 时也要重建问答服务"
+        assert client.get("/api/v1/ask/index/status").status_code == 200
         service = RagService(app.state.store, app.state.ask_index)
         assert isinstance(service.reranker, cloud.SiliconFlowRetrieval)
 
@@ -155,6 +156,10 @@ def test_r5_preparation_failure_marks_query_failed(
     def fail(*_args, **_kwargs):
         raise RuntimeError("preparation failed")
 
+    if failing_step == "_recent_history":
+        scope = {**query["scope"], "content_ids": ["sample-content"]}
+        service.rag_store.update_query(query["id"], status="queued", scope=scope)
+        monkeypatch.setattr(service, "_changed_scope_source_ids", lambda *_args: [])
     monkeypatch.setattr(service, failing_step, fail)
 
     service.run_query(query["id"])
@@ -489,7 +494,7 @@ def test_r9_link_confirmation_preserves_audio_and_item_for_retry(tmp_path, monke
     monkeypatch.setattr(main, "_prepare_link_sources", lambda **_kwargs: [source])
     # 查询阶段已经会检查 ASR（未配置时条目直接标为失败），所以确认阶段的 ASR
     # 失败只发生在"查询通过后 ASR 配置失效"的情况：查询时可用，确认前不可用。
-    monkeypatch.setattr(main, "_asr_is_configured", lambda *_args: True)
+    monkeypatch.setattr(main, "_asr_is_configured", lambda *_args, **_kwargs: True)
     client = make_client(tmp_path)
     monkeypatch.setattr(client.app.state.job_queue, "submit", lambda *_args, **_kwargs: None)
     query = client.post("/api/v1/imports/query", json={"urls": [url]})
@@ -499,7 +504,7 @@ def test_r9_link_confirmation_preserves_audio_and_item_for_retry(tmp_path, monke
     payload = {"query_id": query_id, "item_ids": [item_id]}
     assert snapshot["items"][0]["status"] == "ready"
 
-    monkeypatch.setattr(main, "_asr_is_configured", lambda *_args: False)
+    monkeypatch.setattr(main, "_asr_is_configured", lambda *_args, **_kwargs: False)
     first = client.post("/api/v1/imports/query/confirm", json=payload)
     assert first.status_code == 201
     assert "未配置 ASR" in first.json()["failed"][0]["reason"]
@@ -508,7 +513,7 @@ def test_r9_link_confirmation_preserves_audio_and_item_for_retry(tmp_path, monke
     assert any(item["item_id"] == item_id for item in remaining.json()["items"])
     assert audio.exists()
 
-    monkeypatch.setattr(main, "_asr_is_configured", lambda *_args: True)
+    monkeypatch.setattr(main, "_asr_is_configured", lambda *_args, **_kwargs: True)
     retry = client.post("/api/v1/imports/query/confirm", json=payload)
     assert retry.status_code == 201
     assert len(retry.json()["accepted"]) == 1

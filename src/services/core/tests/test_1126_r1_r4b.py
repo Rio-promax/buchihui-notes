@@ -78,6 +78,9 @@ def test_r4_native_streaming_import(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("PRODUCT_DATA_DIR", str(tmp_path))
     
     app = create_app("sqlite:///:memory:")
+    app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    app.state.store.set_setting("summary_api_key", "test-key")
+    app.state.store.set_setting("summary_model", "test-model")
     import_endpoint = None
     for route in app.routes:
         if getattr(route, "path", None) == "/api/v1/imports/local-file":
@@ -96,9 +99,10 @@ def test_r4_native_streaming_import(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         return {"type": "http.request", "body": b"", "more_body": False}
 
     req = Request(scope, receive=dummy_receive)
-    async def mock_body():
-        return b"hello markdown content"
-    req.body = mock_body  # type: ignore
+    async def mock_stream():
+        yield b"hello "
+        yield b"markdown content"
+    req.stream = mock_stream  # type: ignore
 
     response = asyncio.run(
         import_endpoint(
@@ -109,6 +113,7 @@ def test_r4_native_streaming_import(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             strength="standard",
             extra_instruction=None,
             duplicate_action="regenerate",
+            vision_enabled=False,
         )
     )
     assert response is not None

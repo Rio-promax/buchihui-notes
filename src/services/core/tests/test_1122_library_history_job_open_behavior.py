@@ -63,7 +63,7 @@ def test_entering_library_refreshes_history_before_rendering_fresh_entries():
         {_go_function()}
         go("library");
         await new Promise((resolve) => setImmediate(resolve));
-        assert.deepEqual(refreshed, ["history", "tags", "folders"]);
+        assert.deepEqual(refreshed, ["history", "tags", "catalog"]);
         assert.deepEqual(rendered.at(-1), ["fresh"]);
         """
     )

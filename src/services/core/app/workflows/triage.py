@@ -15,7 +15,6 @@ from app.adapters.summary.openai_compatible import (
     SummaryProviderError,
 )
 from app.db.models import (
-    ContentFavoriteFolderRow,
     ContentRow,
     ContentSummaryRow,
     ContentTagRow,
@@ -23,6 +22,7 @@ from app.db.models import (
 )
 from app.db.store import _SQLITE_ID_CHUNK_SIZE, SQLiteStore
 from app.domain.models import ContentItem
+from app.knowledge.rag_catalog import TOPIC_BY_ID, TOPICS
 from app.knowledge.prompts import TRIAGE_PREVIEW_PROMPT, TRIAGE_SUGGEST_PROMPT
 
 
@@ -42,22 +42,26 @@ _CARD_LONG_SUMMARY_MIN_CHARS = 600
 _CARD_MAX_HEADINGS = 4
 _CARD_HEADING_MAX_CHARS = 24
 _CONTAINER_GRANULARITY_RULES = {
-    "folder": (
-        "收藏夹：按“主题域、项目或长期使用场景”划分的中粗粒度主归属集合；"
-        "各组应尽量互斥，让大多数内容都能落入 1 个明确的主收藏夹。"
+    "domain": (
+        "领域（固定词表）：只能从下方“库内其他未选同类型已有分组”（T01–T32）中挑选与样本实质匹配的既有领域，"
+        "必须填写其 existing_group_id 并严格保持原组名，严禁自创新领域或改写组名；"
+        "优先挑选覆盖样本主体的核心领域（结合各领域的 scope 边界），不要为了凑数拉入仅顺带提及或占比极低的领域。"
     ),
     "tag": (
-        "标签：按“内容形态、方法维度或横切属性”划分的细分标记；"
-        "所有提议标签应保持同一维度风格，不与宽泛大类混层。"
+        "标签：按“内容形态、方法维度或横切属性”划分的细分标记（开放词表，优先复用已有标签，确有缺口时可提议新建）；"
+        "所有提议标签应保持相近的横切粒度与维度风格，不与宽泛大类混层，"
+        "避免新建与常见主题领域（如“人工智能”“科技数码”“美食”等）同名且无方法或属性切分的笼统大类（除非用户分拣方向明确要求）。"
     ),
 }
 _PREVIEW_CARDINALITY_RULES = {
-    "folder": (
-        "收藏夹：每条内容优先匹配 1 个最贴合的主收藏夹（仅当核心内容同时跨两个并列主题时给 2 个）；"
-        "若已有一个明确的 high 主归属，不要再给仅边缘相关的其他收藏夹追加 maybe。"
+    "domain": (
+        "领域：只匹配固定领域词表中的领域；每条内容通常实质属于 1–3 个核心主题领域（单条总数不得超过 5 个）。"
+        "仅当内容实质讨论或明确属于该领域的 scope 时给 high；只是顺带提及行业词、工具名，"
+        "或仅因表现形式（如通用记录即泛打 Vlog）而偏离主题实质时，不得给 high（边界交叉才给 maybe）。"
     ),
     "tag": (
-        "标签：每条内容通常匹配 0–3 个适用标签；仅在内容明确体现该标签对应属性时输出。"
+        "标签：每条内容通常匹配 0–3 个适用标签；仅在内容实质体现或围绕该标签对应属性、方法或形态展开时给 high，"
+        "只是顺带提及关键词或边缘相关时给 maybe 或不输出。"
     ),
 }
 
@@ -199,9 +203,11 @@ def suggest_groups(
     if target_kind == "tag":
         library_groups = store.list_tags()
         label = "标签"
+    elif target_kind == "domain":
+        library_groups = TOPICS
+        label = "领域"
     else:
-        library_groups = store.list_favorite_folders()
-        label = "收藏夹"
+        raise ValueError("unsupported_triage_target_kind")
     selected_ids = {str(group.get("id")) for group in selected_groups if group.get("id")}
     selected_existing_groups = [
         {
@@ -230,6 +236,7 @@ def suggest_groups(
         {
             "id": group.id,
             "name": group.name,
+            **({"scope": group.description} if getattr(group, "description", "") else {}),
             "total_count": int(getattr(group, "content_count", 0) or 0),
         }
         for group in library_groups
@@ -237,9 +244,7 @@ def suggest_groups(
     ]
     prompt = _replace_prompt(TRIAGE_SUGGEST_PROMPT, {
         "target_kind_label": label,
-        "container_granularity_rule": _CONTAINER_GRANULARITY_RULES.get(
-            target_kind, _CONTAINER_GRANULARITY_RULES["folder"],
-        ),
+        "container_granularity_rule": _CONTAINER_GRANULARITY_RULES[target_kind],
         "scope_label_or_default": scope_label or "全部内容",
         "user_goal_or_none": goal or "无",
         "selected_groups_json": json.dumps(selected_groups_for_prompt, ensure_ascii=False),
@@ -263,6 +268,8 @@ def suggest_groups(
         ))[:3] if isinstance(item.get("rep_ids"), list) else []
         existing_id = item.get("existing_group_id")
         existing_id_str = str(existing_id) if existing_id is not None else None
+        if target_kind == "domain" and existing_id_str is None:
+            continue
         if existing_id_str is not None:
             existing_group = existing_group_by_id.get(existing_id_str)
             if existing_group is None or existing_id_str in seen_existing_ids:
@@ -326,10 +333,8 @@ def preview_matches(
         for card in cards
     ]
     prompt = _replace_prompt(TRIAGE_PREVIEW_PROMPT, {
-        "target_kind_label": "收藏夹" if target_kind == "folder" else "标签",
-        "kind_cardinality_rule": _PREVIEW_CARDINALITY_RULES.get(
-            target_kind, _PREVIEW_CARDINALITY_RULES["folder"],
-        ),
+        "target_kind_label": "领域" if target_kind == "domain" else "标签",
+        "kind_cardinality_rule": _PREVIEW_CARDINALITY_RULES[target_kind],
         "target_groups_json": json.dumps(target_groups, ensure_ascii=False),
         "batch_items_json": json.dumps(prompt_cards, ensure_ascii=False),
     })
@@ -424,10 +429,8 @@ def refine_maybe(
         return {"updates": []}
 
     prompt = _replace_prompt(TRIAGE_PREVIEW_PROMPT, {
-        "target_kind_label": "收藏夹" if target_kind == "folder" else "标签",
-        "kind_cardinality_rule": _PREVIEW_CARDINALITY_RULES.get(
-            target_kind, _PREVIEW_CARDINALITY_RULES["folder"],
-        ),
+        "target_kind_label": "领域" if target_kind == "domain" else "标签",
+        "kind_cardinality_rule": _PREVIEW_CARDINALITY_RULES[target_kind],
         "target_groups_json": json.dumps(target_groups, ensure_ascii=False),
         "batch_items_json": json.dumps(items, ensure_ascii=False),
     }) + "\n\n【全文复核】只复核 prior_maybe 中的候选关系；每篇全文最多 3000 字。无充分证据返回 tier=none。\n" + json.dumps(
@@ -548,33 +551,24 @@ def _target_group_context(
     already_in_pairs: set[tuple[str, str]] = set()
     already_in_by_content: dict[str, list[str]] = {}
     if existing_by_client:
-        with store.session_factory() as session:
+        if target_kind == "domain":
+            entries = store.list_history(archived_only=True, include_deleted=False)
             for client_id, existing_id in existing_by_client.items():
-                if target_kind == "tag":
-                    membership = ContentTagRow
-                    group_column = ContentTagRow.tag_id
-                else:
-                    membership = ContentFavoriteFolderRow
-                    group_column = ContentFavoriteFolderRow.folder_id
-                query = (
-                    select(ContentRow.id, ContentRow.title, ContentRow.introduction, ContentRow.created_at)
-                    .join(membership, membership.content_id == ContentRow.id)
-                    .where(
-                        group_column == existing_id,
-                        ContentRow.deleted_at.is_(None),
-                    )
-                    .order_by(ContentRow.created_at.asc(), ContentRow.id.asc())
-                )
-                all_rows = session.execute(query).all()
+                all_rows = [
+                    entry.content for entry in entries
+                    if existing_id in entry.content.domain_ids
+                ]
                 available = [row for row in all_rows if row.id not in excluded]
                 samples = _sample_evenly(available, 5)
                 for row in all_rows:
                     if row.id in excluded:
                         already_in_pairs.add((client_id, row.id))
                         already_in_by_content.setdefault(row.id, []).append(client_id)
+                topic = TOPIC_BY_ID.get(existing_id)
                 rows.append({
                     "id": client_id,
                     "name": next((str(group["name"]) for group in groups if str(group["id"]) == client_id), ""),
+                    **({"scope": topic.description} if topic else {}),
                     "criterion": next((str(group.get("criterion") or "") for group in groups if str(group["id"]) == client_id), ""),
                     "sample_items": [
                         {"title": item.title, "introduction": item.introduction or ""}
@@ -582,6 +576,35 @@ def _target_group_context(
                     ],
                     "total_count": len(all_rows),
                 })
+        else:
+            with store.session_factory() as session:
+                for client_id, existing_id in existing_by_client.items():
+                    query = (
+                        select(ContentRow.id, ContentRow.title, ContentRow.introduction, ContentRow.created_at)
+                        .join(ContentTagRow, ContentTagRow.content_id == ContentRow.id)
+                        .where(
+                            ContentTagRow.tag_id == existing_id,
+                            ContentRow.deleted_at.is_(None),
+                        )
+                        .order_by(ContentRow.created_at.asc(), ContentRow.id.asc())
+                    )
+                    all_rows = session.execute(query).all()
+                    available = [row for row in all_rows if row.id not in excluded]
+                    samples = _sample_evenly(available, 5)
+                    for row in all_rows:
+                        if row.id in excluded:
+                            already_in_pairs.add((client_id, row.id))
+                            already_in_by_content.setdefault(row.id, []).append(client_id)
+                    rows.append({
+                        "id": client_id,
+                        "name": next((str(group["name"]) for group in groups if str(group["id"]) == client_id), ""),
+                        "criterion": next((str(group.get("criterion") or "") for group in groups if str(group["id"]) == client_id), ""),
+                        "sample_items": [
+                            {"title": item.title, "introduction": item.introduction or ""}
+                            for item in samples
+                        ],
+                        "total_count": len(all_rows),
+                    })
     existing_client_ids = set(existing_by_client)
     for group in groups:
         client_id = str(group["id"])

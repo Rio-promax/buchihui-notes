@@ -9,7 +9,7 @@ from app.knowledge.rag import RagStore
 def test_list_sessions_returns_all_active_sessions_over_50_and_decrements_on_archive(tmp_path: Path) -> None:
     store = SQLiteStore(f"sqlite:///{(tmp_path / 'ask_sessions.db').as_posix()}")
     rag = RagStore(store)
-    scope = {"kind": "all", "content_ids": [], "favorite_folder_ids": [], "tag_ids": []}
+    scope = {"kind": "all", "content_ids": [], "tag_ids": []}
 
     created = [rag.create_session(f"会话 {i}", scope) for i in range(55)]
 
@@ -30,7 +30,7 @@ def test_list_sessions_returns_all_active_sessions_over_50_and_decrements_on_arc
 def test_delete_archived_sessions_only_deletes_archived(tmp_path: Path) -> None:
     store = SQLiteStore(f"sqlite:///{(tmp_path / 'ask_sessions_delete_all.db').as_posix()}")
     rag = RagStore(store)
-    scope = {"kind": "all", "content_ids": [], "favorite_folder_ids": [], "tag_ids": []}
+    scope = {"kind": "all", "content_ids": [], "tag_ids": []}
 
     s1 = rag.create_session("归档1", scope)
     s2 = rag.create_session("归档2", scope)

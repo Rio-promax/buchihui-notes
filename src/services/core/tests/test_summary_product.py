@@ -74,11 +74,13 @@ def test_result_exposes_evidence_versions_and_feedback(
 ) -> None:
     calls = install_fake_summary(monkeypatch)
     client = make_client(tmp_path)
+    client.app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    client.app.state.store.set_setting("summary_api_key", "test-key")
+    client.app.state.store.set_setting("summary_model", "test-model")
 
     created = client.post(
         "/api/v1/imports/local",
         json={
-            "title": "证据版本测试",
             "text": "第一段事实。\n\n第二段结论。",
             "summary_template": "meeting_minutes",
             "summary_style": "general",
@@ -103,10 +105,15 @@ def test_partial_summary_edit_compare_and_feedback(
 ) -> None:
     install_fake_summary(monkeypatch)
     client = make_client(tmp_path)
+    store = client.app.state.store
+    store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    store.set_setting("summary_api_key", "test-key")
+    store.set_setting("summary_model", "test-model")
     created = client.post(
         "/api/v1/imports/local",
-        json={"title": "局部生成测试", "text": "第一段。\n\n第二段。"},
+        json={"text": "第一段。\n\n第二段。"},
     )
+    assert created.status_code == 201, created.text
     content_id = created.json()["content"]["id"]
     original = client.get(f"/api/v1/contents/{content_id}/result").json()["versions"][0]
 

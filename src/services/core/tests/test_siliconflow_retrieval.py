@@ -63,5 +63,6 @@ def test_cloud_key_is_saved_without_echo_and_selects_new_profile(tmp_path):
         assert response.status_code == 200
         assert response.json()["ai_ask_cloud_configured"] is True
         assert "synthetic-test-key" not in response.text
+        assert client.get("/api/v1/ask/index/status").status_code == 200
         assert app.state.ask_index.vector_profile_id is not None
         assert app.state.ask_index._embedding_backend.config["model_id"] == cloud.EMBEDDING_MODEL

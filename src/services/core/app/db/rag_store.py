@@ -9,10 +9,8 @@ from sqlalchemy import func, or_, select, union
 from app.db.models import (
     ContentRagDetailTagRow,
     ContentTopicRow,
-    ContentFavoriteFolderRow,
     ContentRow,
     ContentTagRow,
-    FavoriteFolderRow,
     RagCoverageRow,
     RagAnswerFeedbackRow,
     RagDetailTagRow,
@@ -85,9 +83,6 @@ class RagStore:
                             "related_content_ids": [], "page": {"offset": offset, "limit": limit,
                             "count": 0, "total_count": 0, "has_more": False, "truncated": False},
                             "relation_coverage": {}}
-                folder_ids = session.execute(select(ContentFavoriteFolderRow.folder_id).where(
-                    ContentFavoriteFolderRow.content_id == seed.id,
-                )).scalars().all()
                 user_tag_ids = session.execute(select(ContentTagRow.tag_id).where(
                     ContentTagRow.content_id == seed.id,
                 )).scalars().all()
@@ -106,11 +101,6 @@ class RagStore:
                     RagDetailTagRow.status == "active",
                 )).scalars().all()
                 related_queries = []
-                if folder_ids:
-                    related_queries.append(select(ContentFavoriteFolderRow.content_id.label("content_id")).join(
-                        ContentRow, ContentRow.id == ContentFavoriteFolderRow.content_id,
-                    ).where(ContentFavoriteFolderRow.folder_id.in_(folder_ids),
-                            ContentRow.deleted_at.is_(None)))
                 if user_tag_ids:
                     related_queries.append(select(ContentTagRow.content_id.label("content_id")).join(
                         ContentRow, ContentRow.id == ContentTagRow.content_id,
@@ -141,9 +131,9 @@ class RagStore:
                     related_queries.append(select(ContentRow.id.label("content_id")).where(
                         ContentRow.author == seed.author, ContentRow.deleted_at.is_(None),
                     ))
-                if seed.favorite:
+                if seed.starred:
                     related_queries.append(select(ContentRow.id.label("content_id")).where(
-                        ContentRow.favorite.is_(True), ContentRow.deleted_at.is_(None),
+                        ContentRow.starred.is_(True), ContentRow.deleted_at.is_(None),
                     ))
                 related_content = union(*related_queries).subquery()
                 total_count = session.scalar(select(func.count()).select_from(related_content).where(
@@ -165,12 +155,8 @@ class RagStore:
                     matched = select(ContentRow.id).where(ContentRow.kind == key)
                 elif kind == "author":
                     matched = select(ContentRow.id).where(ContentRow.author == key)
-                elif kind == "favorite":
-                    matched = select(ContentRow.id).where(ContentRow.favorite.is_(True))
-                elif kind == "favorite_folder":
-                    matched = select(ContentFavoriteFolderRow.content_id).where(
-                        ContentFavoriteFolderRow.folder_id == key,
-                    )
+                elif kind == "starred":
+                    matched = select(ContentRow.id).where(ContentRow.starred.is_(True))
                 elif kind == "user_tag":
                     matched = select(ContentTagRow.content_id).join(
                         TagRow, TagRow.id == ContentTagRow.tag_id,
@@ -206,11 +192,6 @@ class RagStore:
                         or_(ContentRow.title.ilike(pattern), ContentRow.platform.ilike(pattern),
                             ContentRow.author.ilike(pattern), ContentRow.kind.ilike(pattern)),
                     )]
-                    query_sets.append(select(ContentFavoriteFolderRow.content_id.label("content_id")).join(
-                        FavoriteFolderRow, FavoriteFolderRow.id == ContentFavoriteFolderRow.folder_id,
-                    ).join(ContentRow, ContentRow.id == ContentFavoriteFolderRow.content_id).where(
-                        ContentRow.deleted_at.is_(None), FavoriteFolderRow.name.ilike(pattern),
-                    ))
                     query_sets.append(select(ContentTagRow.content_id.label("content_id")).join(
                         TagRow, TagRow.id == ContentTagRow.tag_id,
                     ).join(ContentRow, ContentRow.id == ContentTagRow.content_id).where(
@@ -264,22 +245,16 @@ class RagStore:
                 nodes[f"content:{content.id}"] = {
                     "id": f"content:{content.id}", "kind": "content", "content_id": content.id,
                     "label": content.title, "platform": content.platform, "author": content.author,
-                    "media_type": content.kind, "favorite": bool(content.favorite),
+                    "media_type": content.kind, "starred": bool(content.starred),
                 }
                 add_facet(content, "platform", content.platform, content.platform)
                 add_facet(content, "media_type", content.kind, content.kind)
                 if content.author:
                     add_facet(content, "author", content.author, content.author)
-                if content.favorite:
-                    add_facet(content, "favorite", "yes", "已收藏")
+                if content.starred:
+                    add_facet(content, "starred", "yes", "★ 星标")
 
             if selected_ids:
-                for row_content_id, folder_id, name in session.execute(select(
-                    ContentFavoriteFolderRow.content_id, FavoriteFolderRow.id, FavoriteFolderRow.name,
-                ).join(FavoriteFolderRow, FavoriteFolderRow.id == ContentFavoriteFolderRow.folder_id).where(
-                    ContentFavoriteFolderRow.content_id.in_(selected_ids),
-                )).all():
-                    add_facet(rows_by_id[row_content_id], "favorite_folder", folder_id, name)
                 for row_content_id, tag_id, name in session.execute(select(
                     ContentTagRow.content_id, TagRow.id, TagRow.name,
                 ).join(TagRow, TagRow.id == ContentTagRow.tag_id).where(
@@ -310,7 +285,7 @@ class RagStore:
             ))[:limit]
         content_nodes = [node for node in nodes.values() if node["kind"] == "content"]
         facet_nodes = [node for node in nodes.values() if node["kind"] != "content"]
-        relation_kinds = ("favorite", "favorite_folder", "user_tag", "platform", "author",
+        relation_kinds = ("starred", "user_tag", "platform", "author",
                           "media_type", "topic", "detail_tag")
         coverage_sources = {kind: {edge["source"] for edge in edges if edge["relation"] == kind}
                             for kind in relation_kinds}
@@ -809,6 +784,7 @@ class RagStore:
             if parent is None or parent.deleted_at is not None or parent.archived_at is not None:
                 raise LookupError(session_id)
             session.add(row)
+            parent.scope = dict(scope)
             parent.updated_at = now
             if parent.title == "新会话":
                 parent.title = question[:80]

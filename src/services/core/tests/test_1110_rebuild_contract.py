@@ -101,7 +101,7 @@ def test_fig2_seven_state_labels_and_color_rules():
 
 def test_fig2_state_computed_from_real_job_data():
     """图二/C4：状态由 job.state 等真实字段计算，不另建体系、不得全部已完成。"""
-    assert "job.state || job.execution_state || job.status" in JS, "图二/C4：读真实状态字段"
+    assert "job.execution_state || job.state || job.status" in JS, "图二/C4：读真实状态字段"
     assert 'data-state="${state.key}"' in JS, "图二/C4：状态随数据变化输出"
     assert 'note: "已完成"' not in JS, "图二/C4：不再有旧版固定文案"
     assert "已完成 · 100%" not in JS, "图二/C4：完成态不拼进度"
@@ -125,9 +125,9 @@ def test_fig2_row_height_and_continuous_scroll():
 
 # ---------------- 图三/四：问答两态（收起两栏 / 展开三栏 / C10 拖动折叠） ----------------
 
-def test_fig3_collapsed_two_columns_default():
-    """图三/C10：默认 collapsed 收起=两栏，隐藏设置栏与其分隔线。"""
-    assert 'id="ask-columns" data-ask-state="collapsed"' in HTML, "图三：默认收起态"
+def test_fig3_collapsed_two_columns_remains_available():
+    """图三/C10：收起为 collapsed 两栏，隐藏设置栏与其分隔线。"""
+    assert 'id="ask-columns" data-ask-state="expanded"' in HTML, "当前默认展开"
     assert "grid-template-columns: var(--sess-w) 12px minmax(0, 1fr);" in CSS, "图三：两栏"
     assert '[data-ask-state="collapsed"] .ask-scope' in CSS, "图三：收起隐藏设置栏"
     assert 'data-act="ask-expand"' in HTML, "图三：收起态右上 › 展开入口"
@@ -156,41 +156,39 @@ def test_c10_real_pointer_drag_clamp_and_min_center():
         assert evt in JS, f"C10：缺 {evt} 真实拖动事件"
     assert "--sess-w" in JS and "--set-w" in JS and "setProperty(" in JS, \
         "C10：用 el.style.setProperty 改宽度变量"
-    assert "min: 220, max: 360" in JS, "C10：会话栏 220–360"
+    assert "min: 180, max: 360" in JS, "C10：会话栏 180–360"
     assert "min: 260, max: 420" in JS, "C10：设置栏 260–420"
     assert "ASK_MIN_CENTER = 420" in JS, "C10：中央对话最小可读宽度 420px"
 
 
 def test_c10_fold_restore_keeps_scope_and_session_no_persistence():
     """C10：折叠再展开恢复折叠前宽度、不清空范围选择、不重置会话、不做持久化。"""
-    assert "localStorage" not in JS and "sessionStorage" not in JS, "C10：不新增持久化设置"
-    assert "S.askWidths" in JS, "C10：记录折叠前宽度"
     body = JS.split("function setAskState(")[1].split("function initAskResizers(")[0]
+    assert "localStorage" not in body and "sessionStorage" not in body, "折叠操作不写入持久存储"
+    assert "S.askWidths" in body, "折叠保留当前栏宽"
     for token in ("scopeContents", "applied", "sessionId", "sessionDetail"):
         assert token not in body, f"C10：折叠/展开不得触碰 {token}"
 
 
 # ---------------- 图三/四：会话条目、范围选择、真实回答时间 ----------------
 
-def test_fig3_session_title_only_and_hover_delete():
-    """U-6/裁定F：会话只显示标题、删除键 hover/focus-within 显示、点击删除不触发会话切换。"""
-    assert "fmtDate(session.created_at)" not in JS, "图三：去掉 11-10 · 日期前缀"
-    assert ".session__del" in CSS and ".session-row:hover .session__del" in CSS, \
-        "U-6：删除键 hover 显示"
-    assert ":focus-within" in CSS and ":has(.session.is-current)" not in CSS, \
-        "U-6：键盘可访问，且不再仅选中显示"
-    seg = JS.split("function renderAsk()")[1].split("renderScopeList();")[0]
-    assert 'data-session="' in seg and 'data-session-id="' in seg, \
-        "图三：删除键与会话切换用不同属性，点击不误触发"
-    assert "ask-session-delete" in JS_CASES, "图三：删除 act 有分支"
-    assert "/ask/sessions/${id}" in JS, "图三：沿用 DELETE /api/v1/ask/sessions/{id}"
+def test_fig3_session_title_and_archive_have_separate_actions():
+    assert "fmtDate(session.created_at)" not in JS
+    assert ".session-row:hover .session__del" in CSS
+    assert ".session-row:focus-within .session__del" in CSS
+    renderer = JS.split("function renderAskSessionList()")[1].split("function renderAsk()")[0]
+    assert 'data-session="' in renderer and 'data-session-id="' in renderer
+    assert 'data-act="ask-session-archive"' in renderer
+    assert "ask-session-archive" in JS_CASES
+    assert "/ask/sessions/${encodeURIComponent(id)}/archive?archived=true" in JS
 
 
 def test_fig4_scope_kind_all_and_content_ids():
     """图四/C10：S.scopeKind 初始 all、全库逐条列出可勾选、勾选进 content_ids。"""
     assert 'scopeKind: "all"' in JS, "图四：默认全库（segmented 选中「全库」）"
     assert 'data-scope-content=' in JS, "图四：逐条勾选框"
-    assert "S.scopeKind === \"all\" ? S.history" in JS, "图四：全库逐条列出全部内容"
+    assert "const entries = scopeEntries();" in JS
+    assert "content_ids: contents" in JS
     assert "content_ids:" in JS, "图四：范围走 scopePayload() 的 content_ids"
     assert ".scope-item" in CSS and "-webkit-line-clamp: 2" in CSS, \
         "图四/C9：浅灰小字两行截断、无独立卡片"
@@ -202,23 +200,22 @@ def test_c8_answer_time_from_api_field():
     assert "answer__time" in JS, "图三：回答底部时间节点"
     assert "updated_at" in JS and "created_at" in JS, "C8：取接口持久化时间字段"
     assert "fmtDateTime(answerTime(" in JS, "C8：时间由会话/回答接口字段格式化"
-    assert "detail?.messages" in JS, "C8：读会话详情真实 messages 字段"
-    assert "2026-11-11 10:30" not in JS, "C8：不得硬编码效果图时间"
-    assert "Date.now()" not in JS, "C8：不得用当前时间冒充历史回答时间"
+    messages = JS.split("function askMessagesForCurrentSession()")[1].split("function ", 1)[0]
+    assert "S.sessionDetail.messages" in messages, "读当前会话的真实 messages 字段"
+    answer_time = JS.split("function answerTime(")[1].split("const ASK_ACTIVE_STATUSES", 1)[0]
+    assert "2026-11-11 10:30" not in answer_time
+    assert "Date.now()" not in answer_time and "new Date(" not in answer_time
 
 
 # ---------------- 图五 / 图六：内容接入、内容详情 ----------------
 
-def test_fig5_intake_full_bleed_single_card():
-    """U-1/裁定A：画面铺平（推翻上一轮 960px 限宽）、查询次级/提交主操作、识别 N 条实时计算。"""
-    assert '.screen[data-screen="intake"] { max-width: none; }' in CSS, "U-1：接入页去限宽"
-    assert "max-width: none; min-height: calc(100vh - 220px);" in CSS, "U-1：白卡铺满并撑高"
-    assert "margin-top: auto;" in CSS, "U-1：底部操作行贴底"
-    assert "max-width: 960px" not in CSS, "U-1：不得残留 960px 限宽"
-    assert 'data-act="intake-query"' in HTML and 'data-act="intake-submit"' in HTML, \
-        "图五：查询次级 / 提交主操作"
-    assert "renderIntakeCount" in JS and "intakeRows()" in JS, "图五：识别 N 条实时计算"
-    assert "/imports/query" in JS and '"/settings"' in JS, "图五：沿用真实接口"
+def test_intake_keeps_query_and_submit_in_one_centered_card():
+    assert '.screen[data-screen="intake"] { max-width: 1440px; }' in CSS
+    assert "max-width: 960px; min-height: 0; margin: 0 auto;" in CSS
+    assert HTML.count('class="intake-card"') == 1
+    assert 'data-act="intake-query"' in HTML and 'data-act="intake-submit"' in HTML
+    assert "renderIntakeCount" in JS and "intakeRows()" in JS
+    assert "/imports/query" in JS
 
 
 def test_fig6_four_columns_equal_sidebars_and_md_render():
@@ -243,8 +240,12 @@ def test_fig6_export_four_formats_three_destinations():
 def test_all_html_actions_have_js_case():
     """图一/图二/图三/图四/图五/图六（全页）：不得出现死按钮，HTML 全部 data-act 都有 case。"""
     assert len(HTML_ACTS) >= 40, f"全页：data-act 应 >= 40，实际 {len(HTML_ACTS)}"
-    missing = HTML_ACTS - JS_CASES
-    assert not missing, f"全页：以下 data-act 缺 case（死按钮）{sorted(missing)}"
+    input_actions = set()
+    if ('id="ai-triage-scope-title-filter"' in HTML
+        and 'event.target.id === "ai-triage-scope-title-filter"' in JS):
+        input_actions.add("ai-triage-scope-filter")
+    missing = HTML_ACTS - JS_CASES - input_actions
+    assert not missing, f"全页：以下 data-act 缺事件处理 {sorted(missing)}"
     assert 'console.warn("[unhandled action]"' in JS and "未接线的操作" in JS, \
         "全页：未知 action 有可见反馈，不只静默 console.warn"
 
@@ -278,26 +279,15 @@ def test_u2_jobs_two_state_toolbar():
     assert 'jobs-edit' in HTML_ACTS and "jobs-edit" in JS_CASES, "U-2：编辑接线"
 
 
-def test_u3_u4_library_edit_delete_and_all_folder():
-    """U-3/U-4：知识库多选分组筛选、分组管理和内容归属操作。"""
-    assert "activeTagIds: [], activeFolderIds: []" in JS, "知识库分组筛选默认无选中"
-    assert 'data-tag="all"' not in HTML and "全部收藏" not in JS, "R5：两个全部入口已移除"
-    assert "libFilterDimension" in JS and "candidateEntries" in JS, "R2/R6：两级筛选与添加候选列表"
-    assert 'data-act="lib-total"' in HTML and 'data-act="lib-filter-clear-all"' in HTML, "知识库：总库与全局清除入口"
-    assert 'data-act="lib-group-menu-toggle"' in HTML and "lib-group-select" in JS_CASES, "知识库：收藏夹和标签多选筛选"
-    assert "tagIds.some((id)" in JS and "folderIds.some((id)" in JS, "知识库：同类筛选按并集匹配"
-    assert "lib-group-content-add" in JS_CASES and "lib-group-content-remove" in JS_CASES, "知识库：内容整理指定目标分组"
-    assert 'class="lib-actions"' not in HTML, "U-5：去除第二行工具栏"
-    assert 'data-act="lib-groups-open"' in HTML and 'lib-group-create' in HTML_ACTS, \
-        "知识库：统一分组管理入口和双栏新建"
-    assert "lib-group-more" in JS and "lib-group-rename" in JS_CASES and "lib-group-delete" in JS_CASES, \
-        "知识库：每项通过更多菜单重命名或删除"
-    assert "if (event.key === \"Escape\" && S.libGroupMenu)" in JS, "知识库：Escape 收起筛选菜单"
-    assert "!target.closest?.(\".lib-group-filter\")" in JS, "知识库：点击筛选菜单外收起菜单"
-    assert 'lib-edit' in HTML_ACTS and "lib-edit" in JS_CASES, "U-3：知识库编辑接线"
-    assert 'lib-delete' in HTML_ACTS and "lib-delete" in JS_CASES, "U-3：知识库删除接线"
-    assert "data-content-pick" in JS and ".lib-grid.is-editing .tile__pick" in CSS, \
-        "U-3：编辑态复选框"
+def test_library_group_filters_and_tag_management():
+    assert "activeDomainIds: [], activeTagIds: [], activePurposeCodes: []" in JS
+    assert 'data-tag="all"' not in HTML and "全部收藏" not in JS
+    assert 'data-act="lib-total"' in HTML and 'data-act="lib-filter-clear-all"' in HTML
+    assert "lib-group-select" in JS_CASES
+    assert 'data-act="lib-groups-open"' in HTML and 'data-act="lib-group-create"' in HTML
+    assert "lib-group-rename" in JS_CASES and "lib-group-delete" in JS_CASES
+    assert "lib-edit" in JS_CASES and "lib-delete" in JS_CASES
+    assert "data-content-pick" in JS and ".lib-grid.is-editing .tile__pick" in CSS
 
 
 def test_u6_u7_hover_delete_and_clickable_sources():

@@ -49,32 +49,33 @@ def _attach_portable_archive(client: TestClient, content_id: str, archive_dir: P
     store.save_job(job)
 
 
-def test_batch_groups_append_sync_and_remove_preserve_contract(tmp_path: Path) -> None:
+def test_batch_organize_tags_sync_archive_metadata_and_report_idempotently(tmp_path: Path) -> None:
     client = TestClient(create_app("sqlite:///:memory:", tmp_path / "archive"))
     first = _create_content(client, "批量整理一")
     second = _create_content(client, "批量整理二")
     old_tag = client.post("/api/v1/tags", json={"name": "旧标签"}).json()["id"]
     new_tag = client.post("/api/v1/tags", json={"name": "新标签"}).json()["id"]
-    folder = client.post("/api/v1/favorite-folders", json={"name": "收藏夹"}).json()["id"]
     assert client.patch(f"/api/v1/contents/{first}", json={"tag_ids": [old_tag]}).status_code == 200
 
     appended = client.post(
-        "/api/v1/contents/batch-groups",
-        json={"content_ids": [first, second], "mode": "append", "folder_ids": [folder], "tag_ids": [new_tag]},
+        "/api/v1/contents/batch-organize",
+        json={"ids": [first, second], "operation": "add_tags", "tag_ids": [new_tag]},
     )
     assert appended.status_code == 200
+    assert appended.json()["succeeded"] == [first, second]
     first_row = client.get(f"/api/v1/contents/{first}").json()
     second_row = client.get(f"/api/v1/contents/{second}").json()
     assert set(first_row["tag_ids"]) == {old_tag, new_tag}
-    assert first_row["favorite_folder_ids"] == [folder]
-    assert first_row["favorite"] is True
-    assert second_row["favorite"] is True
+    assert first_row["starred"] is False
+    assert second_row["starred"] is False
+    assert "favorite_folder_ids" not in first_row
 
     repeated = client.post(
-        "/api/v1/contents/batch-groups",
-        json={"content_ids": [first, second], "mode": "append", "folder_ids": [folder], "tag_ids": [new_tag]},
+        "/api/v1/contents/batch-organize",
+        json={"ids": [first, second], "operation": "add_tags", "tag_ids": [new_tag]},
     )
     assert repeated.status_code == 200
+    assert repeated.json()["skipped"] == [first, second]
     assert set(client.get(f"/api/v1/contents/{first}").json()["tag_ids"]) == {old_tag, new_tag}
 
     store = client.app.state.store
@@ -98,31 +99,31 @@ def test_batch_groups_append_sync_and_remove_preserve_contract(tmp_path: Path) -
     store.save_job(job)
     archive_tag = client.post("/api/v1/tags", json={"name": "归档标签"}).json()["id"]
     synced = client.post(
-        "/api/v1/contents/batch-groups",
-        json={"content_ids": [first], "mode": "append", "tag_ids": [archive_tag]},
+        "/api/v1/contents/batch-organize",
+        json={"ids": [first], "operation": "add_tags", "tag_ids": [archive_tag]},
     )
     assert synced.status_code == 200
     stored_record = json.loads((archive_dir / "record.json").read_text(encoding="utf-8"))
-    assert stored_record["tags"] == ["旧标签", "新标签", "归档标签"]
-    assert "- 标签：旧标签、新标签、归档标签" in (archive_dir / "index.md").read_text(encoding="utf-8")
+    expected_tags = store.tag_names(first)
+    assert set(expected_tags) == {"旧标签", "新标签", "归档标签"}
+    assert stored_record["tags"] == expected_tags
+    assert f"- 标签：{'、'.join(expected_tags)}" in (archive_dir / "index.md").read_text(encoding="utf-8")
 
     synchronized = client.post(
-        "/api/v1/contents/batch-groups",
-        json={"content_ids": [first], "mode": "sync", "folder_ids": [], "tag_ids": [old_tag]},
+        "/api/v1/contents/batch-organize",
+        json={"ids": [first], "operation": "replace_tags", "tag_ids": [old_tag]},
     )
     assert synchronized.status_code == 200
     first_row = client.get(f"/api/v1/contents/{first}").json()
     assert first_row["tag_ids"] == [old_tag]
-    assert first_row["favorite_folder_ids"] == []
 
     removed = client.post(
-        "/api/v1/contents/batch-groups",
-        json={"content_ids": [second], "mode": "remove", "folder_ids": [folder], "tag_ids": [new_tag]},
+        "/api/v1/contents/batch-organize",
+        json={"ids": [second], "operation": "remove_tags", "tag_ids": [new_tag]},
     )
     assert removed.status_code == 200
     second_row = client.get(f"/api/v1/contents/{second}").json()
     assert second_row["tag_ids"] == []
-    assert second_row["favorite_folder_ids"] == []
 
 
 def test_triage_preview_short_circuits_content_without_summary() -> None:
@@ -472,10 +473,8 @@ def test_triage_suggest_and_refine_maybe_use_valid_ids_and_capped_full_text(
 def test_triage_apply_token_is_idempotent_and_preserves_side_effects(tmp_path: Path) -> None:
     client = TestClient(create_app("sqlite:///:memory:", tmp_path / "archive"))
     tag_content = _create_content(client, "归档标签应用")
-    folder_content = _create_content(client, "收藏夹应用")
     store = client.app.state.store
     tag = store.create_tag("目标标签")
-    folder = store.create_favorite_folder("目标收藏夹")
     archive_dir = tmp_path / "archive" / "tag-content"
     _attach_portable_archive(client, tag_content, archive_dir)
     payload = {
@@ -488,18 +487,18 @@ def test_triage_apply_token_is_idempotent_and_preserves_side_effects(tmp_path: P
     applied = client.post("/api/v1/triage/apply", json=payload)
     repeated = client.post("/api/v1/triage/apply", json=payload)
     receipt = client.get("/api/v1/triage/apply/apply-token-1")
-    folder_applied = client.post("/api/v1/triage/apply", json={
+    removed_target = client.post("/api/v1/triage/apply", json={
         "apply_token": "apply-token-2", "target_kind": "folder",
-        "groups": [{"client_id": "g2", "existing_id": folder.id, "name": folder.name, "kind": "folder"}],
-        "assignments": [{"group_client_id": "g2", "content_id": folder_content}],
+        "groups": [{"client_id": "g2", "name": "旧收藏夹", "kind": "folder"}],
+        "assignments": [{"group_client_id": "g2", "content_id": tag_content}],
     })
 
-    assert applied.status_code == repeated.status_code == receipt.status_code == folder_applied.status_code == 200
+    assert applied.status_code == repeated.status_code == receipt.status_code == 200
+    assert removed_target.status_code == 422
     assert applied.json() == repeated.json() == receipt.json()
     assert applied.json()["assigned_count"] == 1
     assert store.tag_ids(tag_content) == [tag.id]
     assert json.loads((archive_dir / "record.json").read_text(encoding="utf-8"))["tags"] == [tag.name]
-    assert client.get(f"/api/v1/contents/{folder_content}").json()["favorite"] is True
 
 
 def test_triage_apply_reuses_casefolded_group_name_and_skips_deleted_content() -> None:
@@ -788,7 +787,7 @@ def test_suggest_groups_accepts_relaxed_lengths_and_compact_cards(
                 {
                     "temp_id": "g-long-criterion",
                     "name": "川西自驾与美食攻略",
-                    "kind": "folder",
+                    "kind": "tag",
                     "criterion": "包含川西、康定、鱼子西、新都桥等地的自驾路线、天气实况、日照金山观赏与当地美食推荐，排除纯抽象风景感慨",
                     "existing_group_id": None,
                     "rep_ids": content_ids,
@@ -796,7 +795,7 @@ def test_suggest_groups_accepts_relaxed_lengths_and_compact_cards(
                 {
                     "temp_id": "g-single-rep",
                     "name": "独立开发复盘",
-                    "kind": "folder",
+                    "kind": "tag",
                     "criterion": "包含个人软件项目开源与产品复盘内容",
                     "existing_group_id": None,
                     "rep_ids": [content_ids[0]],
@@ -807,7 +806,7 @@ def test_suggest_groups_accepts_relaxed_lengths_and_compact_cards(
     monkeypatch.setattr(OpenAICompatibleSummarizer, "complete_json", suggest_relaxed)
     response = client.post(
         "/api/v1/triage/suggest",
-        json={"content_ids": content_ids, "target_kind": "folder"},
+        json={"content_ids": content_ids, "target_kind": "tag"},
     )
 
     assert response.status_code == 200
@@ -833,7 +832,7 @@ def test_suggest_prompt_is_domain_neutral_isolates_kind_and_preserves_existing_n
 
     client = TestClient(create_app("sqlite:///:memory:"))
     store = client.app.state.store
-    folder = store.create_favorite_folder("原名分组")
+    existing_tag = store.create_tag("原名分组")
     content_id = _create_content(client, "系统设计笔记")
     store.upsert_summary(content_id, "围绕高并发系统的队列与缓存设计进行拆解。")
     _configure_summary_model(client)
@@ -847,17 +846,17 @@ def test_suggest_prompt_is_domain_neutral_isolates_kind_and_preserves_existing_n
                 {
                     "temp_id": "g-existing",
                     "name": "模型擅自改写名",
-                    "kind": "folder",
+                    "kind": "tag",
                     "criterion": "包含系统架构设计与工程实践拆解内容",
-                    "existing_group_id": folder.id,
+                    "existing_group_id": existing_tag.id,
                     "rep_ids": [content_id],
                 },
                 {
                     "temp_id": "g-existing-dup",
                     "name": "重复推荐同组",
-                    "kind": "folder",
+                    "kind": "tag",
                     "criterion": "包含系统架构设计与工程实践拆解内容",
-                    "existing_group_id": folder.id,
+                    "existing_group_id": existing_tag.id,
                     "rep_ids": [content_id],
                 },
             ]
@@ -866,20 +865,78 @@ def test_suggest_prompt_is_domain_neutral_isolates_kind_and_preserves_existing_n
     monkeypatch.setattr(OpenAICompatibleSummarizer, "complete_json", suggest_existing)
     response = client.post(
         "/api/v1/triage/suggest",
-        json={"content_ids": [content_id], "target_kind": "folder", "scope_label": "收藏夹：总库"},
+        json={"content_ids": [content_id], "target_kind": "tag", "scope_label": "标签：总库"},
     )
     assert response.status_code == 200
     groups = response.json()["groups"]
     assert len(groups) == 1
-    assert groups[0]["existing_group_id"] == folder.id
+    assert groups[0]["existing_group_id"] == existing_tag.id
     assert groups[0]["name"] == "原名分组"
-    assert "各组应尽量互斥" in captured_prompts[0]
-    assert "按“内容形态、方法维度或横切属性”" not in captured_prompts[0]
+    assert "组间低重叠自检" in captured_prompts[0]
+    assert "标签：按“内容形态、方法维度或横切属性”" in captured_prompts[0]
+    assert "固定的 T01–T32" not in captured_prompts[0]
     assert '"total_count": 0' in captured_prompts[0]
-    assert "收藏夹：总库" in captured_prompts[0]
+    assert "标签：总库" in captured_prompts[0]
 
     assert triage._should_downgrade_high("大厂产品求职复盘", "大厂产品求职复盘记") is False
     assert triage._should_downgrade_high("番茄炒蛋家常做法", "番茄炒蛋家常做法") is True
     assert triage._should_downgrade_high("超长标题复读超过百分之八十五文本内容", "超长标题复读超过百分之八十五文本内容啊") is True
 
 
+
+def test_domain_triage_suggest_and_preview_include_official_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.knowledge.rag_catalog import TOPIC_BY_ID
+
+    client = TestClient(create_app("sqlite:///:memory:"))
+    store = client.app.state.store
+    content_id = _create_content(client, "大模型推理优化实测")
+    store.upsert_summary(content_id, "对比 KV Cache 量化与吞吐变化。")
+    _configure_summary_model(client)
+    captured: list[str] = []
+
+    def fake_complete(_self, prompt, _schema, **_kwargs):
+        captured.append(prompt)
+        if "【待分拣内容列表" in prompt:
+            return {
+                "groups": [{
+                    "temp_id": "d-1",
+                    "name": "忽略改写",
+                    "kind": "domain",
+                    "criterion": "讨论大模型算法原理、推理优化及工程应用的内容",
+                    "existing_group_id": "T15",
+                    "rep_ids": [content_id],
+                }]
+            }, {}
+        return {"matches": []}, {}
+
+    monkeypatch.setattr(OpenAICompatibleSummarizer, "complete_json", fake_complete)
+
+    suggest_res = client.post(
+        "/api/v1/triage/suggest",
+        json={
+            "content_ids": [content_id],
+            "target_kind": "domain",
+            "selected_groups": [{"id": "T16", "name": "科技数码", "criterion": ""}],
+        },
+    )
+    assert suggest_res.status_code == 200
+    assert suggest_res.json()["groups"][0]["name"] == "人工智能"
+    suggest_prompt = captured[0]
+    assert TOPIC_BY_ID["T16"].description in suggest_prompt
+    assert TOPIC_BY_ID["T15"].description in suggest_prompt
+    assert "严格保持原组名，严禁自创新领域或改写组名" in suggest_prompt
+
+    preview_res = client.post(
+        "/api/v1/triage/preview",
+        json={
+            "batch_content_ids": [content_id],
+            "target_kind": "domain",
+            "groups": [{"id": "existing-T15", "existing_id": "T15", "name": "人工智能"}],
+        },
+    )
+    assert preview_res.status_code == 200
+    preview_prompt = captured[1]
+    assert TOPIC_BY_ID["T15"].description in preview_prompt
+    assert "实质属于 1–3 个核心主题领域" in preview_prompt

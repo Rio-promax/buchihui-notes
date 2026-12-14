@@ -14,6 +14,9 @@ from app.workflows import analyze
 from app.workflows.analyze import AnalysisWorkflow
 from app.workflows.queue import LocalJobQueue
 
+# Windows spawn imports the worker before the HTTP request can reach the fixture.
+_TEST_ASR_BUDGET_SECONDS = 6.0
+
 
 @pytest.fixture
 def blocking_asr_endpoint():
@@ -25,7 +28,7 @@ def blocking_asr_endpoint():
             length = int(self.headers.get("Content-Length", "0"))
             self.rfile.read(length)
             entered.set()
-            release.wait(5)
+            release.wait(20)
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -107,7 +110,9 @@ def _run_queue_with_blocked_asr(
     action: str | None,
 ):
     store, workflow, first, second = _workflow_with_two_jobs(tmp_path, endpoint)
-    monkeypatch.setattr(analyze, "ASR_CALL_DEADLINE_SECONDS", 1.0)
+    # Pause and cancel must reach the live worker before the production timeout path.
+    budget = _TEST_ASR_BUDGET_SECONDS if action is None else 15.0
+    monkeypatch.setattr(analyze, "ASR_CALL_DEADLINE_SECONDS", budget)
     stopped = Event()
     next_started = Event()
     original_stop = analyze._stop_asr_process
@@ -130,7 +135,7 @@ def _run_queue_with_blocked_asr(
     queue = LocalJobQueue(store)
     worker = Thread(target=lambda: queue.submit(first.id, None, runner), daemon=True)
     worker.start()
-    assert entered.wait(5)
+    assert entered.wait(10)
     queue.submit(second.id, None, runner)
     assert queue.active_job_id() == first.id
     assert not next_started.wait(0.15)
@@ -146,7 +151,7 @@ def _run_queue_with_blocked_asr(
         store.save_job(first_job)
         queue.remove(first.id)
 
-    assert worker.join(6) is None
+    worker.join(12)
     assert not worker.is_alive()
     assert stopped.is_set()
     assert next_started.is_set()
@@ -186,14 +191,14 @@ def test_r2_isolated_asr_returns_transcript_after_child_completion(
     endpoint, entered, release = blocking_asr_endpoint
     release.set()
     _store, workflow, first, _second = _workflow_with_two_jobs(tmp_path, endpoint)
-    monkeypatch.setattr(analyze, "ASR_CALL_DEADLINE_SECONDS", 1.0)
+    monkeypatch.setattr(analyze, "ASR_CALL_DEADLINE_SECONDS", _TEST_ASR_BUDGET_SECONDS)
 
     job = _store.get_job(first.id)
     job.claim("test-worker")
     _store.save_job(job)
     transcript = workflow._transcribe(job)
 
-    assert entered.wait(5)
+    assert entered.wait(10)
     assert transcript.segments[0].text == "ok"
 
 

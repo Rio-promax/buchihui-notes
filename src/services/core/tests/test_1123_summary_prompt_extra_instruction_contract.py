@@ -25,7 +25,11 @@ def _between(script: str, start: str, end: str) -> str:
 
 
 def _client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app("sqlite:///:memory:", tmp_path / "knowledge-root"))
+    app = create_app("sqlite:///:memory:", tmp_path / "knowledge-root")
+    app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    app.state.store.set_setting("summary_api_key", "test-key")
+    app.state.store.set_setting("summary_model", "test-model")
+    return TestClient(app)
 
 
 def _install_capturing_summary(monkeypatch: pytest.MonkeyPatch, captured: list[str]) -> None:
@@ -55,9 +59,9 @@ def test_r1_settings_prompt_editor_in_model_pane() -> None:
 
 
 def test_r2_intake_extra_instruction_input() -> None:
-    assert 'id="intake-extra-instruction"' in HTML, "R2：导入页有补充要求输入框"
+    assert 'id="import-settings-extra-instruction"' in HTML, "R2：导入设置弹窗有补充要求输入框"
     cfg = _between(JS, "function summaryConfig()", "async function intakeSubmit()")
-    assert 'extra_instruction: $("#intake-extra-instruction").value' in cfg, "R2：导入提交带字段"
+    assert 'extra_instruction: $("#import-settings-extra-instruction").value' in cfg, "R2：导入提交带字段"
 
 
 def test_r3_restyle_extra_instruction_input() -> None:
@@ -87,6 +91,9 @@ def test_r5_snapshot_carries_extra_instruction(tmp_path: Path) -> None:
     from app.db.store import SQLiteStore
 
     store = SQLiteStore("sqlite:///:memory:")
+    store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    store.set_setting("summary_api_key", "test-key")
+    store.set_setting("summary_model", "test-model")
     settings = _analysis_settings_from_store(
         store,
         tmp_path / "skills",
@@ -109,7 +116,6 @@ def test_r6_extra_instruction_appended_to_prompt(tmp_path: Path, monkeypatch: py
     response = client.post(
         "/api/v1/imports/local",
         json={
-            "title": "补充要求生效",
             "text": "原始转写内容一段。",
             "max_chunk_tokens": 32,
             "extra_instruction": "请用英文，只讲方法论，不要复述原文",
@@ -127,7 +133,7 @@ def test_r6_blank_extra_instruction_does_not_change_prompt(tmp_path: Path, monke
     client = _client(tmp_path)
     response = client.post(
         "/api/v1/imports/local",
-        json={"title": "留空", "text": "原始转写内容一段。", "max_chunk_tokens": 32},
+        json={"text": "原始转写内容一段。", "max_chunk_tokens": 32},
     )
     assert response.status_code == 201
     assert captured and all("本次补充要求" not in p for p in captured), \
@@ -136,7 +142,7 @@ def test_r6_blank_extra_instruction_does_not_change_prompt(tmp_path: Path, monke
 
 def test_r7_backend_wires_four_call_sites() -> None:
     main_src = (ROOT / "app" / "api" / "main.py").read_text(encoding="utf-8")
-    assert main_src.count("extra_instruction=request.extra_instruction,") == 4, \
-        "R7：四类导入/重总结调用点都传字段"
+    assert main_src.count("extra_instruction=request.extra_instruction,") == 5, \
+        "R7：五类导入/重总结调用点都传字段"
     analyze_src = (ROOT / "app" / "workflows" / "analyze.py").read_text(encoding="utf-8")
     assert 'snapshot.get("extra_instruction")' in analyze_src, "R7：生成时读取快照字段"

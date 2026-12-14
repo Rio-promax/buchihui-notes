@@ -40,10 +40,10 @@ def test_note_read_waits_for_nonempty_body_matching_requested_id():
     """壳只在正文非空且笔记 ID 与所请求链接一致时返回成功。"""
     parser = _section(
         SHELL,
-        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+        "private async Task<(\n            XhsNoteDetail Note,",
         "private const string FavoriteNoteDomScript =",
     )
-    assert 'if (!bodyPresent) return (null, "detail_visible");' in parser
+    assert 'return (null, "body_empty", titleValuePresent, false,' in parser
     assert "string.Equals(id, noteId, StringComparison.Ordinal)" in parser
     assert "if (string.IsNullOrWhiteSpace(id)) id = noteId;" not in parser
     script = _section(
@@ -57,7 +57,7 @@ def test_note_read_waits_for_nonempty_body_matching_requested_id():
     read = _section(
         SHELL,
         "public async Task<XhsSessionResult> ReadNoteAsync(",
-        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+        "private async Task<(\n            XhsNoteDetail Note,",
     )
     assert "attempt < 10" in read
     assert "ReadNoteFromPageAsync(noteId, url, trace)" in read
@@ -69,13 +69,12 @@ def test_note_read_uses_the_scanned_favorite_scope_and_native_card():
     assert "albumId: state.activeAlbumId || null" in submit
 
     assert (
-        "ReadNoteAsync(requestId, noteUrl, noteScope, noteAlbumId)" in SHELL
-        or "ReadNoteAsync(xhsOperationId, noteUrl, noteScope, noteAlbumId)" in SHELL
+        "xhsOperationId, requestId, noteUrl, noteScope, noteAlbumId" in SHELL
     )
     read = _section(
         SHELL,
         "public async Task<XhsSessionResult> ReadNoteAsync(",
-        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+        "private async Task<(\n            XhsNoteDetail Note,",
     )
     assert "_favoriteScanScope" in read
     assert "_favoriteScanAlbumId" in read
@@ -116,13 +115,26 @@ def test_native_card_read_restores_the_pre_search_list_position_if_card_is_missi
 def test_note_body_is_read_only_from_a_visible_detail_card():
     parser = _section(
         SHELL,
-        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+        "private async Task<(\n            XhsNoteDetail Note,",
         "private const string FavoriteNoteDomScript =",
     )
     assert "ExecuteScriptAsync(FavoriteNoteDetailVisibleScript)" in parser
     assert "if (!detailVisible)" in parser
-    assert 'return (null, "detail_not_observed");' in parser
+    assert 'return (null, "detail_not_observed", null, null, null, null);' in parser
     assert parser.index("FavoriteNoteDetailVisibleScript") < parser.index("ExecuteScriptAsync(script)")
+
+
+def test_empty_body_note_returns_media_only_after_matching_target_identity():
+    parser = _section(
+        SHELL,
+        "private async Task<(\n            XhsNoteDetail Note,",
+        "private const string FavoriteNoteDomScript =",
+    )
+    media_gate = "if (!bodyPresent && !imagesValuePresent && !videoValuePresent)"
+    assert parser.index("if (!idMatches)") < parser.index(media_gate)
+    assert 'return (null, "body_empty"' in parser
+    assert parser.index(media_gate) < parser.index("return (new XhsNoteDetail")
+    assert "Text = text," in parser
 
 
 def test_album_collection_can_be_reopened_without_a_scan_request():
@@ -156,7 +168,7 @@ def test_note_read_diagnostics_report_route_identity_and_body_status_only():
 
     parser = _section(
         SHELL,
-        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+        "private async Task<(\n            XhsNoteDetail Note,",
         "private const string FavoriteNoteDomScript =",
     )
     assert "route=" in parser and "id_match=" in parser and "body_present=" in parser
@@ -170,15 +182,87 @@ def test_note_read_diagnostics_report_route_identity_and_body_status_only():
     assert "Trace.XhsId(noteId)" not in read and "Trace.XhsId(albumId)" not in read
 
 
+def test_read_failures_expose_only_confirmed_short_label_observations():
+    link = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ReadNoteLinkAsync(",
+        "public async Task<XhsSessionResult> ReadNoteAsync(",
+    )
+    read = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ReadNoteAsync(",
+        "private async Task<bool> EnsureFavoriteCollectionAsync(",
+    )
+    parser_name = SHELL.index(
+        "ReadNoteFromPageAsync(", SHELL.index("private async Task<XhsSessionResult> FavoriteReadInterventionAsync(")
+    )
+    parser_start = SHELL.rfind("private async Task<", 0, parser_name)
+    parser_end = SHELL.index("private const string FavoriteNoteDomScript =", parser_start)
+    parser = SHELL[parser_start:parser_end]
+    opener_name = SHELL.index(
+        "OpenFavoriteNoteAsync(", SHELL.index("private async Task<bool> EnsureFavoriteCollectionAsync(")
+    )
+    opener_start = SHELL.rfind("private async Task<", 0, opener_name)
+    opener_end = SHELL.index("private async Task<string> CaptureFavoriteListStateAsync(", opener_name)
+    opener = SHELL[opener_start:opener_end]
+
+    assert 'observation = "scope_invalid";' in read
+    assert 'observation = useCardNotFound ? "card_not_found"' in read
+    assert ': "note_open_failed";' in read
+    assert "cardSearch.CardFound == false" in read
+    assert "confirmedCardNotFound && listRestored" in read
+    assert 'return (null, "identity_mismatch"' in parser
+    assert 'return (null, "body_empty"' in parser
+    assert 'if (!bodyPresent && !imagesValuePresent && !videoValuePresent)' in parser
+    assert "return (null, false)" in opener
+    assert "targetHttpStatus" in link
+    assert "statusCode == 403 || statusCode == 404" in link
+    assert "&& noteLink" in link
+    assert "TryGetXhsNoteRoute(failedTarget" in link
+
+
+def test_body_empty_observation_is_preserved_for_link_and_deep_favorite_reads():
+    link = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ReadNoteLinkAsync(",
+        "public async Task<XhsSessionResult> ReadNoteAsync(",
+    )
+    favorite = _section(
+        SHELL,
+        "public async Task<XhsSessionResult> ReadNoteAsync(",
+        "private async Task<bool> EnsureFavoriteCollectionAsync(",
+    )
+
+    assert 'observation == "body_empty"' in link
+    assert "已打开目标笔记，但未读到正文" in link
+    assert "已打开目标笔记，但读取失败" in link
+    assert 'detailObservation == "body_empty"' in favorite
+    assert 'observation: bodyEmpty ? "body_empty" : "direct_link_unobserved"' in favorite
+    assert "深处笔记未读到正文" in favorite
+
+
+def test_media_only_xhs_detail_reports_actual_body_presence():
+    parser = _section(
+        SHELL,
+        "private async Task<(\n            XhsNoteDetail Note,",
+        "private const string FavoriteNoteDomScript",
+    )
+    media_success = parser.split("return (new XhsNoteDetail", 1)[1]
+
+    assert '"body_verified", titleValuePresent, bodyPresent,' in media_success
+
+
 def test_xhs_import_errors_are_separate_and_failed_items_remain_retryable():
     """壳读取与后端建单错误分别标记；失败项保留勾选，成功项可退出。"""
-    renderer = _section(JS, "function renderAccountImport()", "function closeAccountImport()")
+    renderer = _section(JS, "function renderAccountImport(", "function closeAccountImport()")
     assert "item.importError" in renderer
     assert "item.importError.stage" in renderer
     submit = _section(JS, "async function importXhsCandidate(", "/* ------------------------- 图二：任务")
+    row_lock = _section(JS, "function lockAccountImportCandidateRow(", "function renderAccountImport(")
     assert "笔记读取失败" in submit
     assert "本地导入失败" in submit
-    assert "state.selected.delete(" in submit
+    assert "lockAccountImportCandidateRow(state, sourceItem)" in submit
+    assert "state.selected.delete(id)" in row_lock
     assert "if (batch.failures.length)" in submit
     assert "await post(\"/imports/bilibili/scans/confirm\"" in submit
 
@@ -213,7 +297,7 @@ def test_empty_favorite_page_does_not_close_the_scan_before_real_pages():
 
 def test_favorite_scan_renders_candidates_while_still_reading():
     """读取中就把已拿到的候选画出来，并且只追加新条目，避免整体重绘清掉滚动位置。"""
-    renderer = _section(JS, "function renderAccountImport()", "function closeAccountImport()")
+    renderer = _section(JS, "function renderAccountImport(", "function closeAccountImport()")
     assert 'state.step === "candidates" || (state.step === "scanning" && allCandidates.length)' in renderer
     assert 'body.querySelector(".account-import__list")' in renderer
     assert 'insertAdjacentHTML("beforeend"' in renderer
@@ -271,9 +355,9 @@ def test_fallback_reads_map_http_login_and_risk_status_for_notes_and_albums():
     read = _section(
         SHELL,
         "public async Task<XhsSessionResult> ReadNoteAsync(",
-        "private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(",
+        "private async Task<(\n            XhsNoteDetail Note,",
     )
-    assert "statusCode == 401 || statusCode == 403" in read
+    assert "statusCode == 401 || statusCode == 403 && !targetRouteMatches" in read
     assert "collectionStatusCode" in read
     assert "httpStatus: collectionStatusCode" in read
 

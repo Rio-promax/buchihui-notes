@@ -291,7 +291,7 @@ function renderGraph(data) {
   graphPrevious.disabled = page.offset <= 0;
   graphNext.disabled = !page.has_more;
   const relationNames = {
-    favorite: "收藏", favorite_folder: "收藏夹", user_tag: "用户标签", platform: "平台",
+    starred: "星标", user_tag: "用户标签", platform: "平台",
     author: "作者", media_type: "媒体类型", topic: "主题", detail_tag: "细标签",
   };
   graphCoverage.textContent = `关系覆盖：${Object.entries(data.relation_coverage || {})
@@ -311,7 +311,7 @@ function renderGraph(data) {
     facets.set(edge.source, values);
   }
   const table = element("table", "graph-table");
-  const headings = ["内容", "平台", "作者", "媒体类型", "收藏", "收藏夹", "用户标签", "主题", "细标签", "关系"];
+  const headings = ["内容", "平台", "作者", "媒体类型", "星标", "用户标签", "主题", "细标签", "关系"];
   const head = element("tr");
   for (const heading of headings) head.append(element("th", "", heading));
   const thead = element("thead");
@@ -328,14 +328,12 @@ function renderGraph(data) {
     detailLink.rel = "noreferrer";
     titleCell.append(detailLink, element("div", "graph-content-id", content.content_id));
     row.append(titleCell);
-    for (const kind of ["platform", "author", "media_type", "favorite", "favorite_folder",
-      "user_tag", "topic", "detail_tag"]) {
+    for (const kind of ["platform", "author", "media_type", "starred", "user_tag", "topic", "detail_tag"]) {
       const cell = element("td", "graph-relation-cell");
       const values = kind === "platform" ? relation.platform
         : kind === "author" ? relation.author
           : kind === "media_type" ? relation.media_type
-            : kind === "favorite" ? relation.favorite
-              : relation[kind];
+            : relation[kind];
       for (const node of values || []) {
         const button = element("button", "graph-relation", node.label);
         button.type = "button";

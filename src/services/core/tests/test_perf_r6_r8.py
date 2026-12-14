@@ -195,43 +195,55 @@ def test_r6_duplicate_check_queries_only_target_content_ids(
     assert checked_ids == [{content.id}]
 
 
-def test_r6_batch_groups_reads_existing_links_in_batches(tmp_path: Path) -> None:
-    store = SQLiteStore(f"sqlite:///{(tmp_path / 'batch-groups.db').as_posix()}")
+def test_batch_organize_reads_existing_tag_links_in_one_batch(tmp_path: Path) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'batch-organize.db').as_posix()}")
     tag_a = store.create_tag("现有标签")
     tag_b = store.create_tag("新增标签")
-    folder_a = store.create_favorite_folder("现有收藏夹")
-    folder_b = store.create_favorite_folder("新增收藏夹")
     content_ids = []
     for index in range(4):
         content = store.create_content(
             kind=ContentKind.ARTICLE,
             title=f"批量整理{index}",
             platform=SourcePlatform.WEB,
-            canonical_url=f"https://example.test/batch-groups/{index}",
+            canonical_url=f"https://example.test/batch-organize/{index}",
             tag_ids=[tag_a.id],
-            favorite_folder_ids=[folder_a.id],
         )
         content_ids.append(content.id)
     read_statements: list[str] = []
 
     def capture_reads(_connection, _cursor, statement, _parameters, _context, _many):
         if statement.lstrip().upper().startswith("SELECT") and (
-            "content_tags" in statement or "content_favorite_folders" in statement
+            "content_tags" in statement
         ):
             read_statements.append(statement)
 
     event.listen(store.engine, "before_cursor_execute", capture_reads)
     try:
-        result = store.batch_groups(
+        result = store.batch_organize(
             content_ids,
-            mode="append",
+            operation="add_tags",
             tag_ids=[tag_b.id],
-            folder_ids=[folder_b.id],
         )
     finally:
         event.remove(store.engine, "before_cursor_execute", capture_reads)
-    assert set(result["changed_content_ids"]) == set(content_ids)
-    assert len(read_statements) == 2
+    assert set(result["succeeded"]) == set(content_ids)
+    assert len(read_statements) == 1
+    assert all(set(store.tag_ids(content_id)) == {tag_a.id, tag_b.id} for content_id in content_ids)
+
+    store.soft_delete_content(content_ids[0])
+    result = store.batch_organize(
+        [content_ids[0], content_ids[1], "missing"],
+        operation="replace_tags",
+        tag_ids=[tag_a.id],
+    )
+    assert result == {
+        "operation": "replace_tags",
+        "succeeded": [content_ids[1]],
+        "skipped": [content_ids[0]],
+        "failed": [{"id": "missing", "reason": "content_not_found"}],
+    }
+    assert set(store.tag_ids(content_ids[0])) == {tag_a.id, tag_b.id}
+    assert store.tag_ids(content_ids[1]) == [tag_a.id]
 
 
 def test_r6_triage_receipt_is_readable_while_archive_sync_is_slow(
@@ -253,15 +265,15 @@ def test_r6_triage_receipt_is_readable_while_archive_sync_is_slow(
     }
     entered_sync = Event()
     release_sync = Event()
-    original_sync = api_main._sync_content_tags
+    original_sync = api_main._sync_content_organization_metadata
 
-    def slow_sync(database, content_id, tag_names):
+    def slow_sync(database, content_id, tag_names=None):
         entered_sync.set()
         if not release_sync.wait(5):
             raise TimeoutError("triage archive sync test timed out")
         return original_sync(database, content_id, tag_names)
 
-    monkeypatch.setattr(api_main, "_sync_content_tags", slow_sync)
+    monkeypatch.setattr(api_main, "_sync_content_organization_metadata", slow_sync)
     client = TestClient(app)
     with ThreadPoolExecutor(max_workers=2) as executor:
         apply_future = executor.submit(

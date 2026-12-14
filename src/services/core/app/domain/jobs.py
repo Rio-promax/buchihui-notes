@@ -75,6 +75,8 @@ def checkpoint_config_fingerprint(
     prompt_hash: str,
     max_chunk_tokens: int,
     language: str | None,
+    vision_enabled: bool = False,
+    algo_ver: str | None = None,
 ) -> str:
     """R8：续跑产物所依赖的配置身份；模型或提示词变化时旧摘要失效。"""
     import hashlib
@@ -85,6 +87,8 @@ def checkpoint_config_fingerprint(
         "prompt_hash": prompt_hash,
         "max_chunk_tokens": max_chunk_tokens,
         "language": language,
+        "vision_enabled": vision_enabled,
+        "algo_ver": algo_ver if vision_enabled else None,
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")

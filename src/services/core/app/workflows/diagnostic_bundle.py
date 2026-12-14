@@ -22,7 +22,7 @@ from app.workflows.diagnostics import build_diagnostic_report
 from app.workflows.usage_telemetry import build_usage_report, format_usage_overview_text
 
 
-LOG_WINDOW = timedelta(hours=2)
+LOG_WINDOW = timedelta(days=1)
 MAX_LOG_BYTES = 1024 * 1024
 MAX_SOURCE_SCAN_BYTES = 8 * 1024 * 1024
 MAX_SHELL_LOG_BYTES = 128 * 1024

@@ -130,8 +130,8 @@ test("R4 bulk restore and item actions are mutually exclusive", async () => {
   assert.equal(context.S.trashBusyAction, null);
 });
 
-test("R7 save handlers snapshot the content target before awaiting tag creation", () => {
-  const tagsStart = source.indexOf('      case "doc-save-tags": {');
+test("detail property save snapshots its content target before awaiting tag creation", () => {
+  const tagsStart = source.indexOf('      case "doc-save-properties": {');
   const tagsEnd = source.indexOf('      case "doc-edit": {', tagsStart);
   const introStart = source.indexOf('      case "doc-save": {', tagsEnd);
   const introEnd = source.indexOf('      case "doc-intro-regen": {', introStart);
@@ -139,11 +139,10 @@ test("R7 save handlers snapshot the content target before awaiting tag creation"
   for (const branch of [source.slice(tagsStart, tagsEnd), source.slice(introStart, introEnd)]) {
     assert.match(branch, /const targetContentId = S\.contentId;/);
     assert.match(branch, /S\.contentId === targetContentId/);
-    assert.match(branch, /S\.history\.find\(\(item\) => idOf\(item\) === targetContentId\)/);
   }
 });
 
-test("R7 delayed tag creation patches A and leaves the newly selected B untouched", async () => {
+test("delayed detail property save patches A and leaves the newly selected B untouched", async () => {
   const request = deferred();
   const { context } = fixture({ post: () => request.promise });
   const contentA = { id: "a", category: "旧A", tag_ids: [], tag_names: [], introduction: "A简介" };
@@ -158,19 +157,28 @@ test("R7 delayed tag creation patches A and leaves the newly selected B untouche
     assert.equal(path, "/contents/a");
     assert.equal(body.tag_ids.length, 1);
     assert.equal(body.tag_ids[0], "tag-a");
-    return { category: "新A", tag_ids: ["tag-a"], tag_names: ["新标签"] };
+    assert.equal(Object.hasOwn(body, "category"), false);
+    return { tag_ids: ["tag-a"], tag_names: ["新标签"], purposes: [], domain_ids: [], domain_names: [], domain_override_state: "cleared" };
   };
   context.api = async () => [{ id: "tag-a", name: "新标签" }];
   context.renderLibrary = () => {};
+  context.patchContentInMemory = (id, partial) => {
+    const content = id === "a" ? contentA : contentB;
+    Object.assign(content, partial);
+    return content;
+  };
   context.humanizeApiError = (message) => String(message);
   context.toast = () => {};
   const input = { value: "新标签" };
-  const editor = { hidden: false };
+  const editor = { hidden: false, querySelectorAll: () => [] };
+  const autoDomain = { checked: false };
   context.$ = (selector) => selector === "#doc-tag-input" ? input
-    : selector === "#doc-tag-editor" ? editor : undefined;
+    : selector === "#doc-property-editor" ? editor
+      : selector === "#doc-domain-auto" ? autoDomain : undefined;
+  context.$$ = () => [];
   const button = { textContent: "保存", disabled: false, isConnected: true };
 
-  const pending = context.onAction("doc-save-tags", button);
+  const pending = context.onAction("doc-save-properties", button);
   await Promise.resolve();
   assert.equal(button.disabled, true);
   assert.equal(button.textContent, "保存中…");
@@ -265,6 +273,7 @@ test("R5 queue reorder renders cards as non-draggable while the move is pending"
       JOB_CHECKPOINT_STAGE: {},
       JOB_STAGE_LABEL: {},
       jobState: () => ({ key: "waiting", label: "等待中", act: "job-resume", action: "继续" }),
+      jobVisionBadge: () => "",
       humanizeFailure: () => null,
       esc: (value) => String(value ?? ""),
       jobTitle: (job) => job.title,

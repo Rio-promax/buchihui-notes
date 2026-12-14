@@ -24,7 +24,6 @@ from app.db.models import (
     ContentRagDetailTagRow,
     ContentRow,
     ContentSummaryRow,
-    ContentTopicRow,
     RagCoverageRow,
     RagDetailTagRow,
     SummaryVersionRow,
@@ -34,7 +33,6 @@ from app.domain.models import ContentKind, SourcePlatform
 from app.knowledge.ask_index import AskIndex, AskIndexHit, _summary_paragraphs
 from app.knowledge.rag_catalog import (
     CATALOG_VERSION, TOPIC_BY_ID, TOPICS, lexical_candidates,
-    validate_detail_tag, validate_topic_ids,
 )
 from app.knowledge.siliconflow_retrieval import (
     AskEmbeddingUnavailableError,
@@ -90,7 +88,7 @@ SCAN_SCHEMA: dict[str, object] = {
 
 TAG_SCHEMA: dict[str, object] = {
     "type": "object", "additionalProperties": False,
-    "required": ["topics", "detail_tags"],
+    "required": ["topics"],
     "properties": {
         "topics": {"type": "array", "maxItems": 5, "items": {
             "type": "object", "additionalProperties": False,
@@ -98,15 +96,6 @@ TAG_SCHEMA: dict[str, object] = {
             "properties": {"topic_id": {"type": "string", "enum": [topic.id for topic in TOPICS]},
                 "role": {"type": "string", "enum": ["primary", "secondary"]},
                 "discussion": {"type": "string", "enum": ["substantive", "mention"]},
-                "evidence_ids": {"type": "array", "minItems": 1, "maxItems": 5,
-                                 "items": {"type": "string", "maxLength": 80}}}}},
-        "detail_tags": {"type": "array", "maxItems": 5, "items": {
-            "type": "object", "additionalProperties": False,
-            "required": ["name", "definition", "topic_ids", "evidence_ids"],
-            "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 16},
-                "definition": {"type": "string", "maxLength": 40},
-                "topic_ids": {"type": "array", "maxItems": 5,
-                               "items": {"type": "string", "enum": [topic.id for topic in TOPICS]}},
                 "evidence_ids": {"type": "array", "minItems": 1, "maxItems": 5,
                                  "items": {"type": "string", "maxLength": 80}}}}},
     },
@@ -134,6 +123,7 @@ _ROUTE_RULES = (
 )
 _TOOL_NAMES = "inspect_scope, resolve_catalog, query_contents, expand_content_links, search_summaries, search_original, read_chunks, scan_contents_semantically, compute_result"
 logger = logging.getLogger(__name__)
+_RERANKER_UNSET = object()
 
 
 def _retrieval_query_aliases(query: str) -> tuple[str, ...]:
@@ -162,60 +152,111 @@ class _EvidenceSourceVersionChanged(ValueError):
 
 
 class RagService:
-    def __init__(self, store, index: AskIndex, *, rag_store: RagStore | None = None) -> None:
+    def __init__(
+        self, store, index: AskIndex, *, rag_store: RagStore | None = None,
+        reranker=_RERANKER_UNSET,
+    ) -> None:
         self.store = store
         self.index = index
         self.rag_store = rag_store or RagStore(store)
         self.answer_previews: dict[str, str] = {}
         # 11-25 R3：精排与向量检索使用同一份已配置的后端（设置页保存的 Key，
         # 无设置时 AskIndex 才回退环境变量），不再单独只读环境变量。
-        self.reranker = index.rerank_backend
+        self.reranker = index.rerank_backend if reranker is _RERANKER_UNSET else reranker
         # 11-25 R4：中断问答的恢复只在服务启动时执行一次（见 create_app），
         # 运行中重建本服务不能把正在执行的问答标成暂停。
 
-    def freeze_scope(self, request: dict[str, Any]) -> dict[str, Any]:
-        kind = request.get("kind", "all")
-        if kind not in {"all", "favorites", "selected"}:
-            raise ValueError("问答范围无效")
+    def freeze_scope(self, request: dict[str, Any], *, persisted: bool = False) -> dict[str, Any]:
+        raw_kind = request.get("kind", "all")
         entries = self.store.list_history(archived_only=True, include_deleted=False)
         by_id = {entry.content.id: entry for entry in entries}
         requested = list(dict.fromkeys(request.get("content_ids") or []))
-        if kind == "selected":
+        folder_ids = request.get("favorite_folder_ids")
+        legacy_favorites = raw_kind == "favorites" or bool(folder_ids)
+
+        if legacy_favorites:
+            if "content_ids" not in request or not isinstance(request.get("content_ids"), list):
+                raise ValueError("旧收藏夹范围缺少冻结内容，请重新选择范围")
+            ids = [content_id for content_id in requested if content_id in by_id]
+            kind = "selected"
+            domain_ids: list[str] = []
+            tag_ids: list[str] = []
+            purposes: list[str] = []
+            unassigned_domain = untagged = unassigned_purpose = False
+        elif raw_kind == "selected":
             unknown = set(requested) - set(by_id)
-            if unknown:
+            if unknown and not persisted:
                 raise ValueError("所选内容中包含不可用项目")
-            ids = requested
-        elif kind == "favorites":
-            ids = [content_id for content_id, entry in by_id.items() if entry.content.favorite]
-        else:
-            ids = list(by_id)
-        folder_ids = set(request.get("favorite_folder_ids") or [])
-        if folder_ids:
-            ids = [content_id for content_id in ids if folder_ids.intersection(self.store.favorite_folder_ids(content_id))]
-        untagged = bool(request.get("untagged"))
-        tag_ids = list(dict.fromkeys(request.get("tag_ids") or []))
-        if tag_ids:
-            existing_tags = {tag.id for tag in self.store.list_tags()}
-            if set(tag_ids) - existing_tags:
+            ids = [content_id for content_id in requested if content_id in by_id]
+            kind = "selected"
+            domain_ids = []
+            tag_ids = []
+            purposes = []
+            unassigned_domain = untagged = unassigned_purpose = False
+        elif raw_kind in {"all", "filtered"}:
+            domain_ids = list(dict.fromkeys(request.get("domain_ids") or []))
+            tag_ids = list(dict.fromkeys(request.get("tag_ids") or []))
+            purposes = list(dict.fromkeys(request.get("purposes") or []))
+            unassigned_domain = bool(request.get("unassigned_domain"))
+            untagged = bool(request.get("untagged"))
+            unassigned_purpose = bool(request.get("unassigned_purpose"))
+            legacy_filtered_all = raw_kind == "all" and bool(tag_ids or untagged)
+            has_filters = bool(
+                domain_ids or tag_ids or purposes
+                or unassigned_domain or untagged or unassigned_purpose
+            )
+            kind = "filtered" if raw_kind == "filtered" or legacy_filtered_all else "all"
+            if raw_kind == "all" and has_filters and not legacy_filtered_all:
+                raise ValueError("旧问答范围条件无法识别，请重新选择范围")
+            if kind == "filtered" and not has_filters:
+                raise ValueError("筛选范围缺少条件")
+            valid_tag_ids = {tag.id for tag in self.store.list_tags()}
+            if set(tag_ids) - valid_tag_ids:
                 raise ValueError("问答范围包含不可用标签")
-            tag_set = set(tag_ids)
-            ids = [
-                content_id
-                for content_id in ids
-                if (untagged and not self.store.tag_ids(content_id))
-                or bool(tag_set.intersection(self.store.tag_ids(content_id)))
-            ]
-        elif untagged:
-            ids = [content_id for content_id in ids if not self.store.tag_ids(content_id)]
-        ids = sorted(set(ids))
+            if domain_ids and any(item not in {f"T{number:02d}" for number in range(1, 33)} for item in domain_ids):
+                raise ValueError("问答范围包含无效领域")
+            if purposes and any(item not in {"inspiration", "knowledge", "tool", "temporary"} for item in purposes):
+                raise ValueError("问答范围包含无效用处")
+            if kind == "all":
+                ids = list(by_id)
+            else:
+                associations = self.store.get_content_associations(list(by_id))
+                domain_set = set(domain_ids)
+                tag_set = set(tag_ids)
+                purpose_set = set(purposes)
+                ids = []
+                for content_id, entry in by_id.items():
+                    content = entry.content
+                    content_tags = set(associations[content_id]["tag_ids"])
+                    content_domains = set(content.domain_ids)
+                    content_purposes = set(content.purposes)
+                    if domain_set or unassigned_domain:
+                        if not (domain_set.intersection(content_domains) or (unassigned_domain and not content_domains)):
+                            continue
+                    if tag_set or untagged:
+                        if not (tag_set.intersection(content_tags) or (untagged and not content_tags)):
+                            continue
+                    if purpose_set or unassigned_purpose:
+                        if not (purpose_set.intersection(content_purposes) or (unassigned_purpose and not content_purposes)):
+                            continue
+                    ids.append(content_id)
+        else:
+            raise ValueError("问答范围无效")
+
+        material_scope = request.get("material_scope", "full")
+        if material_scope not in {"full", "summaries"}:
+            raise ValueError("问答材料范围无效")
         scope = {
             "kind": kind,
-            "material_scope": request.get("material_scope", "full"),
+            "material_scope": material_scope,
             "content_ids": ids,
             "count": len(ids),
+            "domain_ids": domain_ids,
             "tag_ids": tag_ids,
-            "favorite_folder_ids": sorted(folder_ids),
+            "purposes": purposes,
+            "unassigned_domain": unassigned_domain,
             "untagged": untagged,
+            "unassigned_purpose": unassigned_purpose,
             "frozen_at": datetime.now(UTC).isoformat(),
             "catalog_version": CATALOG_VERSION,
             "index_profile": self.index.profile_id,
@@ -227,6 +268,16 @@ class RagService:
 
         refreshed = dict(scope)
         content_ids = list(dict.fromkeys(scope.get("content_ids") or []))
+        if scope.get("kind") == "favorites" or scope.get("favorite_folder_ids"):
+            if "content_ids" not in scope or not isinstance(scope.get("content_ids"), list):
+                raise ValueError("旧收藏夹范围缺少冻结内容，请重新选择范围")
+            refreshed["kind"] = "selected"
+            refreshed.pop("favorite_folder_ids", None)
+        available_ids = {
+            entry.content.id
+            for entry in self.store.list_history(archived_only=True, include_deleted=False)
+        }
+        content_ids = [content_id for content_id in content_ids if content_id in available_ids]
         current = self.index.content_source_versions(content_ids)
         refreshed["content_ids"] = content_ids
         refreshed["source_versions"] = {
@@ -324,14 +375,14 @@ class RagService:
             4400,
         )
         prompt = json.dumps({
-            "rules": "只按材料实质讨论关联规范主题；主题与细标签是内部分类，不改用户标签。有依据时每篇提取 1～5 个细标签，不凑数；M0 或没有有效概念时可为 0 个。证据 ID 必须来自输入。",
+            "rules": "只按材料实质讨论关联规范主题；主题是内部领域分类，不改用户标签。不确定时可为空。证据 ID 必须来自输入。",
             "catalog_version": CATALOG_VERSION,
             "topics": [{"id": topic.id, "name": topic.name, "scope": topic.description} for topic in TOPICS],
             "source": {"content_id": content_id, "title": content.title,
                        "summary_strength": version.summary_strength if version else None,
                        "material_level": material_level},
             "evidence": evidence,
-            "output": "topics: 最多5项；detail_tags: 最多5项。每项给 evidence_ids。",
+            "output": "topics: 最多5项；每项给 evidence_ids。",
         }, ensure_ascii=False, separators=(",", ":"))
         try:
             generator = self.summary_summarizer()
@@ -346,9 +397,8 @@ class RagService:
             output, meta = generator.complete_json(
                 prompt, TAG_SCHEMA, timeout=20, max_output_tokens=1000, max_input_bytes=16000
             )
-            _strict_keys(output, {"topics", "detail_tags"})
-            if (not isinstance(output["topics"], list) or len(output["topics"]) > 5
-                    or not isinstance(output["detail_tags"], list) or len(output["detail_tags"]) > 5):
+            _strict_keys(output, {"topics"})
+            if not isinstance(output["topics"], list) or len(output["topics"]) > 5:
                 raise ValueError("P-TAG 超过单篇容量")
             source_ids = {item["id"] for item in evidence}
             topics = []
@@ -364,38 +414,18 @@ class RagService:
                     raise ValueError("P-TAG 主题依据无效")
                 topics.append({"topic_id": item["topic_id"], "role": item["role"],
                                "discussion": item["discussion"], "source_refs": refs})
-            detail_tags = []
-            for item in output["detail_tags"]:
-                _strict_keys(item, {"name", "definition", "topic_ids", "evidence_ids"})
-                if (not isinstance(item["name"], str) or not isinstance(item["definition"], str)
-                        or not isinstance(item["topic_ids"], list) or not isinstance(item["evidence_ids"], list)
-                        or not 1 <= len(item["evidence_ids"]) <= 5
-                        or any(not isinstance(ref, str) or len(ref) > 80 for ref in item["evidence_ids"])
-                        or set(item["evidence_ids"]) - source_ids):
-                    raise ValueError("P-TAG 细标签依据无效")
-                validate_detail_tag(item["name"], item["definition"])
-                validate_topic_ids(item["topic_ids"])
-                detail_tags.append(item)
             self.rag_store.reset_content_classification(content_id, source_version)
             coverage_status = "complete" if material_level == "M2" else "partial"
             all_refs = list(dict.fromkeys(ref for item in topics for ref in item["source_refs"]))
             self.rag_store.replace_topics(content_id, source_version=source_version,
                 material_level=material_level, topics=topics, source_refs=all_refs,
                 coverage_status=coverage_status)
-            for item in detail_tags:
-                self.rag_store.upsert_detail_tag(
-                    name=item["name"], definition=item["definition"], content_id=content_id,
-                    topic_ids=item["topic_ids"], source_refs=item["evidence_ids"],
-                    source_version=source_version, extractor_model=generator.settings.model,
-                    prompt_version="rag-tag-v1",
-                )
             trace.update({"input_bytes": payload_bytes, "model": generator.settings.model,
                           "output_limit": 1000, "usage": meta.get("usage", {})})
             result_status = coverage_status if topics else "no_topics"
             self.rag_store.set_coverage(content_id, source_version=source_version,
                 material_level=material_level, status=result_status, trace=trace)
-            return {"status": result_status, "topics": len(topics),
-                    "detail_tags": len(detail_tags), "trace": trace}
+            return {"status": result_status, "topics": len(topics), "trace": trace}
         except Exception as error:
             trace["error_type"] = type(error).__name__
             logger.exception("RAG P-TAG failed for %s", content_id)
@@ -1550,11 +1580,14 @@ class RagService:
             )][:20]
             tag_ids = {item["id"] for item in matched_tags}
             candidate_ids = set()
+            if topic_ids:
+                domains_by_content = self.store.domain_ids_for_contents(ids)
+                selected_topics = set(topic_ids)
+                candidate_ids.update(
+                    content_id for content_id, domain_ids in domains_by_content.items()
+                    if selected_topics.intersection(domain_ids)
+                )
             with self.store.session_factory() as session:
-                if topic_ids:
-                    candidate_ids.update(session.execute(select(ContentTopicRow.content_id).where(
-                        ContentTopicRow.content_id.in_(ids), ContentTopicRow.topic_id.in_(topic_ids),
-                        ContentTopicRow.status == "confirmed")).scalars().all())
                 if tag_ids:
                     candidate_ids.update(session.execute(select(ContentRagDetailTagRow.content_id).where(
                         ContentRagDetailTagRow.content_id.in_(ids), ContentRagDetailTagRow.tag_id.in_(tag_ids),
@@ -1715,10 +1748,12 @@ class RagService:
             with self.store.session_factory() as session:
                 titles = dict(session.execute(select(ContentRow.id, ContentRow.title).where(
                     ContentRow.id.in_(content_ids))).all())
-                topics = session.execute(select(ContentTopicRow.content_id, ContentTopicRow.topic_id).where(
-                    ContentTopicRow.content_id.in_(content_ids),
-                    ContentTopicRow.status == "confirmed",
-                ).order_by(ContentTopicRow.topic_id)).all()
+                domain_by_content = self.store.domain_ids_for_contents(content_ids)
+                topics = [
+                    (content_id, topic_id)
+                    for content_id, domain_ids in domain_by_content.items()
+                    for topic_id in domain_ids
+                ]
             sections = {}
             for content_id in {hit.content_id for hit in hits if hit.source_kind == "summary"}:
                 headings = {}
@@ -1805,22 +1840,17 @@ class RagService:
             raise ValueError("platform_ids 包含未知平台 ID")
         date_bounds = {key: _datetime_bounds(filters[key]) for key in ("published_at", "collected_at")
                        if key in filters}
-        classification_states = self._classification_states(list(ids)) if topic_ids else {}
+        domain_by_content = self.store.domain_ids_for_contents(list(ids)) if topic_ids else {}
         with self.store.session_factory() as session:
             rows = session.execute(select(ContentRow).where(ContentRow.id.in_(ids) if ids else False,
                                                              ContentRow.deleted_at.is_(None))).scalars().all()
             contents = {row.id: row for row in rows}
             if topic_ids:
-                topic_rows = session.execute(select(ContentTopicRow).where(
-                    ContentTopicRow.content_id.in_(ids), ContentTopicRow.topic_id.in_(topic_ids),
-                    ContentTopicRow.status == "confirmed")).scalars().all()
-                by_content: dict[str, set[str]] = {}
-                for row in topic_rows:
-                    current = classification_states.get(row.content_id, {})
-                    if current.get("source_version") == row.source_version:
-                        by_content.setdefault(row.content_id, set()).add(row.topic_id)
-                ids.intersection_update(content_id for content_id, found in by_content.items()
-                                        if (set(topic_ids) <= found if logic == "all" else bool(set(topic_ids) & found)))
+                ids.intersection_update(
+                    content_id for content_id, found in domain_by_content.items()
+                    if (set(topic_ids) <= set(found) if logic == "all"
+                        else bool(set(topic_ids) & set(found)))
+                )
             if tag_ids:
                 tag_rows = session.execute(select(ContentRagDetailTagRow).where(
                     ContentRagDetailTagRow.content_id.in_(ids), ContentRagDetailTagRow.tag_id.in_(tag_ids),

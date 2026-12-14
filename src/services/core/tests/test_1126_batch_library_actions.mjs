@@ -40,7 +40,7 @@ test("library batches cap requests at 200 and continue after a failed batch", as
   assert.equal(report.succeeded.at(-1), "content-400");
 });
 
-test("library classify and delete actions use batch endpoints and refresh the recycle bin", () => {
+test("library star and delete actions use batch endpoints and refresh the recycle bin", () => {
   assert.match(source, /post\("\/contents\/batch-organize"/);
   assert.match(source, /post\("\/contents\/batch-delete"/);
   const start = source.indexOf('case "lib-delete":');
@@ -64,12 +64,97 @@ test("group rename/delete and single-item delete keep history, selection, and de
   assert.match(tileDeleteBlock, /const deletedId = target\.dataset\.arg/);
   assert.match(tileDeleteBlock, /del\(`\/contents\/\$\{deletedId\}`\)/);
   assert.match(tileDeleteBlock, /S\.selectedContents\.delete\(deletedId\)/);
-  assert.match(tileDeleteBlock, /S\.pickedContents\.delete\(deletedId\)/);
 
   const docDeleteBlock = source.slice(source.indexOf('case "doc-delete":'), source.indexOf('case "doc-more":'));
   assert.match(docDeleteBlock, /S\.selectedContents\.delete\(deletedId\)/);
-  assert.match(docDeleteBlock, /S\.pickedContents\.delete\(deletedId\)/);
   assert.match(docDeleteBlock, /S\.contentId\s*=\s*null/);
   assert.match(docDeleteBlock, /S\.content\s*=\s*null/);
   assert.match(docDeleteBlock, /url\.searchParams\.delete\("content_id"\)/);
+});
+
+
+test("group checklist reflects saved values and applies only explicit changes to each item", async () => {
+  const history = new Map([
+    ["one", { domain_ids: ["T01"], tag_ids: ["private"], purposes: ["knowledge"] }],
+    ["two", { domain_ids: ["T15"], tag_ids: [], purposes: ["knowledge", "tool"] }],
+  ]);
+  const nodes = new Map();
+  const inputs = ["T01", "T15"].map((id) => ({ dataset: { groupPickId: id } }));
+  const tabButtons = ["purpose", "tag", "domain"].map((kind) => ({
+    dataset: { kind },
+    hidden: false,
+    classList: { toggle() {} },
+    setAttribute() {},
+  }));
+  const requests = [];
+  const context = vm.createContext({
+    S: {
+      historyById: history,
+      topics: [{ id: "T01", name: "领域一" }, { id: "T15", name: "领域二" }],
+      tags: [{ id: "private", name: "私有标签" }],
+    },
+    PURPOSE_OPTIONS: [
+      { id: "knowledge", name: "知识" },
+      { id: "tool", name: "工具" },
+    ],
+    contentOf: (entry) => entry,
+    esc: String,
+    $: (selector) => {
+      if (!nodes.has(selector)) nodes.set(selector, { setAttribute() {} });
+      return nodes.get(selector);
+    },
+    $$: (selector) => {
+      if (selector === "[data-group-pick-id]") return inputs;
+      if (selector === "[data-act='group-pick-kind']") return tabButtons;
+      return [];
+    },
+    renderLibrary() {},
+    toast() {},
+    runLibraryBatches: (ids, submit) => submit(ids),
+    patch: async (path, payload) => {
+      const id = path.split("/").at(-1);
+      requests.push([id, JSON.parse(JSON.stringify(payload))]);
+      if (id === "two" && requests.length === 2) throw new Error("offline");
+      return { ...history.get(id), ...payload };
+    },
+    patchContentInMemory: (id, content) => history.set(id, content),
+  });
+  const start = source.indexOf("  const GROUP_PICK_FIELDS");
+  const end = source.indexOf("  function libraryCoverOrientation", start);
+  vm.runInContext(source.slice(start, end), context);
+
+  context.openGroupPick(["one", "two"], { kind: "domain" });
+  assert.equal(inputs[0].indeterminate, true);
+  assert.equal(inputs[1].indeterminate, true);
+
+  context.S.groupPick.changes.domain.set("T01", true);
+  context.S.groupPick.changes.purpose.set("knowledge", false);
+  await context.submitGroupPick();
+  assert.deepEqual(requests, [
+    ["one", { purposes: [] }],
+    ["two", { domain_ids: ["T15", "T01"], purposes: ["tool"] }],
+  ]);
+  assert.equal(context.S.groupPick.failures.length, 1);
+  assert.deepEqual(history.get("one").tag_ids, ["private"]);
+  await context.submitGroupPick();
+  assert.deepEqual(requests[2], requests[1]);
+  assert.equal(context.S.groupPick, null);
+
+  context.openGroupPick(["two"], { scope: "group" });
+  assert.equal(context.S.groupPick.kind, "tag");
+  assert.deepEqual(Array.from(context.S.groupPick.allowedKinds), ["tag", "domain"]);
+  assert.equal(nodes.get("#group-pick-tabs").hidden, false);
+  assert.equal(tabButtons[0].hidden, true);
+  assert.equal(tabButtons[1].hidden, false);
+  assert.equal(tabButtons[2].hidden, false);
+  context.S.groupPick.kind = "domain";
+  context.renderGroupPickModal();
+  assert.equal(inputs[0].indeterminate, false);
+  assert.match(nodes.get("#group-pick-list").innerHTML, /data-group-pick-id="T01"\s+checked/);
+
+  context.openGroupPick(["two"], { scope: "purpose" });
+  assert.equal(context.S.groupPick.kind, "purpose");
+  assert.equal(nodes.get("#group-pick-title").textContent, "选择用处");
+  assert.equal(nodes.get("#group-pick-tabs").hidden, true);
+  assert.match(nodes.get("#group-pick-list").innerHTML, /data-group-pick-id="tool"\s+checked/);
 });

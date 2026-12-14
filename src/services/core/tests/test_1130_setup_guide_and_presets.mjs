@@ -138,6 +138,8 @@ test("settings-preset action updates input, highlights preset, resets model cach
     S: {
       settings: { summary_api_key_configured: false },
       summaryModels: ["old-model"],
+      modelDrafts: { llm: {}, speech: {}, rerank: {}, embedding: {} },
+      modelTab: "speech", retrievalSettings: { rerank: {}, embedding: {} },
       summaryValidation: { token: "stale" },
       asrModels: ["old-asr"],
       setupGuideDismissed: false,
@@ -151,6 +153,7 @@ test("settings-preset action updates input, highlights preset, resets model cach
       return null;
     },
     syncPresetHighlight: (_pane, targetKey, value) => highlighted.push({ targetKey, value }),
+    modelProvider: () => "", retrievalConfig: () => ({}), captureModelTabDraft() {},
     syncSetupGuide: () => {},
     go: () => {},
   };

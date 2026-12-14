@@ -63,10 +63,11 @@ def test_r8_fingerprint_changes_with_model_and_prompt():
 def test_r8_retry_uses_four_checks_and_degrades(tmp_path: Path):
     source = Path(__file__).resolve().parents[1] / "app" / "api" / "main.py"
     main_js = source.read_text(encoding="utf-8")
-    assert "within_24h and fingerprint_ok" in main_js
-    assert "for candidate in resumable_checkpoints[start:]" in main_js
+    assert "if within_24h:" in main_js
+    assert 'if not fingerprint_ok and resume_checkpoint == "summary_ready":' in main_js
+    assert "for candidate in reversed(resumable_checkpoints[:start + 1]):" in main_js
     assert "_checkpoint_files_readable(resume_checkpoint_dir, candidate)" in main_js
-    assert 'fingerprint is None  # 老任务无指纹，沿用其历史行为' in main_js
+    assert 'fingerprint is None and not settings.vision_enabled' in main_js
 
 
 def test_r8_failed_cleanup_keeps_stable_checkpoint():
@@ -79,8 +80,8 @@ def test_r8_failed_cleanup_keeps_stable_checkpoint():
 
 
 def test_r9_library_paginates_archived_history_for_old_and_new_backends():
-    assert 'const pageSize = 50;' in JS
-    assert 'archived_only=true&limit=${pageSize}&offset=${offset}' in JS
+    assert 'const pageSize = 2000;' in JS
+    assert 'archived_only=true&limit=${pageSize}&offset=${offset}&compact=true' in JS
     assert '["history", loadArchivedHistory()]' in JS
     assert 'key === "history" ? await loadArchivedHistory()' in JS
     assert '知识库加载失败，请点击「刷新」重试' in JS

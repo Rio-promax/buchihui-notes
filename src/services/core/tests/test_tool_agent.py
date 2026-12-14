@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.adapters.summary.openai_compatible import OpenAICompatibleSummarizer, SummarySettings
 from app.db.store import SQLiteStore
+from app.domain.models import ContentKind, SourcePlatform
 from app.knowledge.ask_index import AskIndex
 from app.knowledge.rag import RagService, _search_facets
 from app.knowledge.tool_agent import ACT_SCHEMA, FINAL_SCHEMA, Decision, _bounded_agent_prompt, _limit_search_lanes, _overview_target
@@ -23,7 +24,7 @@ def mock_request_bytes(prompt, schema=None, system_instructions=None):
 def setup_agent(tmp_path, monkeypatch, responses):
     store = SQLiteStore("sqlite:///:memory:")
     service = RagService(store, AskIndex(store, tmp_path / "archive"))
-    scope = {"kind": "all", "content_ids": [], "content_set_id": "SET_A", "source_versions": {}}
+    scope = {"kind": "all", "content_ids": ["C1"], "content_set_id": "SET_A", "source_versions": {}}
     session = service.rag_store.create_session("test", scope)
     query = service.rag_store.create_query(session["id"], "请解释刚才回答", scope)
     prompts = []
@@ -39,6 +40,42 @@ def setup_agent(tmp_path, monkeypatch, responses):
     monkeypatch.setattr(service, "refresh_scope_material_versions", lambda value: value)
     monkeypatch.setattr(service, "_changed_scope_source_ids", lambda *args: [])
     return store, service, query, prompts
+
+
+def test_save_previous_answer_remaps_inline_sources_to_archive_order(tmp_path, monkeypatch):
+    store, service, initial_query, _ = setup_agent(tmp_path, monkeypatch, [
+        {"actions": [{"tool": "create_article", "args": {
+            "title": "Saved answer", "tags": [], "cover_source_id": None, "use_previous": True,
+        }}], "answer": "", "citations": []},
+        {"actions": [], "answer": "Ready to save.", "citations": []},
+    ])
+    first, second = [
+        store.create_content(kind=ContentKind.ARTICLE, platform=SourcePlatform.LOCAL, title=title)
+        for title in ("First source", "Second source")
+    ]
+    scope = {**initial_query["scope"], "content_ids": [second.id, first.id]}
+    query = service.rag_store.create_query(initial_query["session_id"], "把上一轮的文章保存下来", scope)
+    monkeypatch.setattr(service, "_recent_history", lambda *_: [{"scope": scope, "result": {
+        "answer": "First[[source:2]][[source:2]] [[source:2]]. "
+                  "Second[[source:3]]. Outside[[source:1]]. Missing[[source:4]].",
+        "citations": [
+            {"content_id": content_id}
+            for content_id in ("outside-scope", first.id, first.id, second.id)
+        ],
+    }}])
+
+    service.run_query(query["id"])
+
+    completed = service.rag_store.get_query(query["id"])
+    assert completed["status"] == "completed", completed["trace"]
+    saved = completed["result"].get("saved_article")
+    assert saved, completed["result"]
+    record_path = next(service.index.archive_root.rglob("record.json"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert [source["content_id"] for source in record["source_contents"]] == [first.id, second.id]
+    summary = store.get_summary(saved["content_id"])
+    assert summary.split("\n\n", 1)[0] == "First[[source:1]]. Second[[source:2]]. Outside. Missing."
+    store.engine.dispose()
 
 
 
@@ -172,12 +209,14 @@ def test_composite_search_uses_both_layers_with_or_without_reranking(tmp_path, m
 def test_model_selects_tool_and_receives_real_result(tmp_path, monkeypatch):
     store, service, query, prompts = setup_agent(tmp_path, monkeypatch, [
         {"actions": [{"tool": "compute_result", "args": {}}], "answer": "", "citations": []},
-        {"actions": [], "answer": "范围内有0条内容。", "citations": []}])
+        {"actions": [], "answer": "范围内有1条内容。", "citations": []}])
     service.run_query(query["id"])
     result = service.rag_store.get_query(query["id"])
     assert result["status"] == "completed"
     assert result["trace"]["tool_results"][0]["tool"] == "compute_result"
-    assert '"count":0' in prompts[1]
+    result_payload = json.loads(prompts[1])["results"][0]["result"]
+    assert result_payload["count"] == 1
+    assert result_payload["content_ids"] == ["C1"]
     store.engine.dispose()
 
 
@@ -535,6 +574,42 @@ def test_feedback_can_answer_without_search_with_prior_answer(tmp_path, monkeypa
     assert "请告诉我关注点" in prompts[-1]
     assert "我的意思是费用" in prompts[-1]
     assert service.rag_store.get_query(followup["id"])["status"] == "completed"
+    store.engine.dispose()
+
+
+def test_narrowed_scope_excludes_previous_outside_answer_and_citations(tmp_path, monkeypatch):
+    store, service, query, prompts = setup_agent(tmp_path, monkeypatch, [
+        {"actions": [], "answer": "clarification", "citations": []},
+    ])
+    common = {"kind": "selected", "index_profile": "test-profile"}
+    broad = {**common, "content_ids": ["inside", "outside"],
+             "source_versions": {"inside": "v1", "outside": "v2"}}
+    narrow = {**common, "content_ids": ["inside"], "source_versions": {"inside": "v1"}}
+    service.rag_store.update_query(query["id"], scope=broad, status="completed", result={
+        "answer": "OUTSIDE_ANSWER_SENTINEL",
+        "citations": [
+            {"id": "in", "content_id": "inside", "title": "inside", "source_kind": "summary",
+             "text": "INSIDE_EVIDENCE_SENTINEL"},
+            {"id": "out", "content_id": "outside", "title": "outside", "source_kind": "summary",
+             "text": "OUTSIDE_EVIDENCE_SENTINEL"},
+        ],
+    }, trace={"tool_results": [{"tool": "search", "args": {"query": "OUTSIDE_TOOL_SENTINEL"}}]})
+    followup = service.rag_store.create_query(query["session_id"], "continue", narrow)
+    service.run_query(followup["id"])
+    assert prompts
+    actual_input = "\n".join(prompts)
+    assert "INSIDE_EVIDENCE_SENTINEL" in actual_input
+    assert "OUTSIDE_ANSWER_SENTINEL" not in actual_input
+    assert "OUTSIDE_EVIDENCE_SENTINEL" not in actual_input
+    assert "OUTSIDE_TOOL_SENTINEL" not in actual_input
+
+    empty = service.rag_store.create_query(
+        query["session_id"], "continue", {**narrow, "content_ids": [], "source_versions": {}},
+    )
+    count = len(prompts)
+    service.run_query(empty["id"])
+    assert len(prompts) == count
+    assert service.rag_store.get_query(empty["id"])["status"] == "completed"
     store.engine.dispose()
 
 

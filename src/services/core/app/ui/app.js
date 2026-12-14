@@ -97,25 +97,52 @@
   const S = {
     route: "intake", previous: "intake",
     settingsReturnRoute: null, contentReturn: { route: "library" },
-    history: [], historyLoadFailed: false, jobs: [], queue: null, tags: [], folders: [], sessions: [],
+    history: [], historyById: new Map(), historyVersion: 0,
+    historyLoadFailed: false, jobs: [], queue: null, tags: [], topics: [], sessions: [],
+    starBusyIds: new Set(), purposeBusyIds: new Set(), libraryBatchRetry: null,
     settings: {}, connections: [], connectionChecks: new Set(), trash: null, summaryValidation: null,
     askArchivedSessions: [],
     accessInfo: null, accessHost: null, accessToken: null, accessTokenVersion: 0,
-    activeTagIds: [], activeFolderIds: [], libQuery: "",
+    activeDomainIds: [], activeTagIds: [], activePurposeCodes: [], starredOnly: false, libQuery: "",
+    libSearchRemoteQuery: "", libSearchRemoteIds: null,
     libFilters: { platform: null, kind: null, duration: null, introduction: null },
     libFilterOpen: false, libFilterDimension: null,
-    libMode: null, libModeKind: null, libModeTargetId: null, pickedContents: new Set(),
+    libMoreOpen: false, libCardDisplayOpen: false, libDomainShowOthers: false,
+    libCardMetaOrder: (() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem("kb.libCardMetaOrder") || "null");
+        const valid = ["purpose", "tag", "domain"];
+        if (Array.isArray(saved) && valid.every((k) => saved.includes(k)) && saved.length === valid.length) return saved;
+      } catch {}
+      return ["purpose", "tag", "domain"];
+    })(),
+    libCardMetaVisible: (() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem("kb.libCardMetaVisible") || "null");
+        if (saved && typeof saved === "object") {
+          return { domain: Boolean(saved.domain), purpose: Boolean(saved.purpose), tag: Boolean(saved.tag) };
+        }
+      } catch {}
+      return { domain: false, purpose: false, tag: true };
+    })(),
     libEditMode: false, selectedContents: new Set(), libCollection: null,
     aiTriage: null,
     libView: localStorage.getItem("kb.libView") === "intro" ? "intro" : "cover",
-    uiSkin: localStorage.getItem("kb.uiSkin") === "warm-blue" ? "warm-blue" : "default",
+    libCoverLayout: readCoverLayout(localStorage.getItem("kb.libCoverLayout")),
+    libCoverSizes: {
+      masonry: readCoverSize(localStorage.getItem("kb.libMasonryColWidth"), 254),
+      justified: readCoverSize(localStorage.getItem("kb.libJustifiedRowHeight"), 214),
+    },
+    libCoverResetPending: false,
+    uiSkin: ["warm-blue", "sky-magazine"].includes(localStorage.getItem("kb.uiSkin")) ? localStorage.getItem("kb.uiSkin") : "default",
     uiTheme: localStorage.getItem("kb.theme") === "night" ? "night" : "light",
     groupPick: null,
-    libGroupMenu: null, libManageOpen: false, libManageScrollTop: 0, libGridScrollTop: 0,
+    libGroupMenu: null, libGroupSearch: { domain: "", tag: "" },
+    libManageOpen: false, libManageScrollTop: 0, libGridScrollTop: 0,
     jobFilter: "all", jobEditMode: false, selectedJobs: new Set(),
-    scopeKind: "all", scopeTags: new Set(), scopeFolders: new Set(),
-    scopeContents: new Set(), scopeLevel: null,
-    applied: { kind: "all", tags: new Set(), folders: new Set(), contents: new Set() },
+    scopeKind: "all", scopeDomains: new Set(), scopeTags: new Set(), scopePurposes: new Set(),
+    scopeContents: new Set(), scopeSelectingContents: false, askScopeOverrides: new Map(),
+    applied: { kind: "all", domains: new Set(), tags: new Set(), purposes: new Set(), contents: new Set() },
     sessionId: null, sessionDetail: null, lastQueryId: null,
     askPending: null, askSubmitting: false, askQueries: new Map(),
     askState: "expanded", askWidths: { sessions: null, settings: null },
@@ -125,6 +152,10 @@
     diagnosticExportClickSecond: null, diagnosticExportQueue: Promise.resolve(),
     jobsRefreshing: false, libraryRefreshing: false,
     settingsSection: "platform",
+    modelTab: "speech",
+    modelDrafts: { speech: {}, llm: {}, rerank: {}, embedding: {} },
+    retrievalSettings: null, retrievalSettingsLoading: false, retrievalSettingsError: null,
+    retrievalModels: { rerank: [], embedding: [] }, retrievalTests: {}, asrTestResult: null,
     settingsFormSnapshot: null,
     setupGuideDismissed: false, setupGuideOrigin: false,
     intakeTab: "link", intakeQuery: null,
@@ -143,10 +174,11 @@
     trashBusyItem: null,
     settingsBusyActions: new Set(), contentRefreshing: false,
     uiActionBusy: new Set(), localUploading: false, localUploadIndex: 0, localUploadTotal: 0,
-    groupPickCreating: false, groupPickSubmitting: false, libraryModeBusy: false, currentGroupRemoving: false,
+    groupPickSubmitting: false, libraryModeBusy: false, currentGroupRemoving: false,
     exportSubmitting: false, askCreating: false, askSessionBusy: new Map(), asrRemoving: false,
     platformConnectionBusy: new Set(),
-    quickQuery: "", quickOpen: null, quickContext: null, editing: false, exportSubdir: "",
+    quickQuery: "", quickOpen: null, quickContext: null, editing: false,
+    docPropertiesEditing: false, exportSubdir: "",
     confirmReturnFocus: null,
   };
   diagnosticPage = S.route;
@@ -155,19 +187,27 @@
   let sourceSeq = 0;
   let shellRequestSeq = 0;
   let contentLoadSequence = 0;
+  let globalCacheEpoch = 0;
+  const contentMutationEpoch = new Map();
   let aiTriageRunSeq = 0;
   let trashLoadSequence = 0;
   let askSessionLoadSeq = 0;
+  let askIndexStatusLoadedAt = 0;
+  let askIndexConfigSignature = "";
   let intakeProbeTimer = null;
   let jobsSyncPromise = null;
+  let jobsSyncDirty = false;
   let librarySyncPromise = null;
   const USAGE_FLUSH_DEBOUNCE_MS = 1500;
   const pendingUsageCounters = Object.create(null);
   const pendingUsageEvents = [];
   let usageFlushTimer = null;
   let libSearchTrackTimer = null;
+  let libSearchFetchTimer = null;
+  let libSearchSeq = 0;
   let lastDuplicatePreviewSnapshot = null;
   let xhsImportReminder = null;
+  let pendingCurrentNoteRequestId = null;
 
   function flushUsageTelemetry({ keepalive = false } = {}) {
     if (usageFlushTimer) {
@@ -341,6 +381,16 @@
     const s = String(value).slice(0, 10);
     return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : "—";
   }
+  function fmtShortDate(value) {
+    if (!value) return "";
+    const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!match) return "";
+    const year = Number(match[1]);
+    const month = match[2];
+    const day = match[3];
+    const nowYear = new Date().getFullYear();
+    return year === nowYear ? `${month}.${day}` : `${year}.${month}.${day}`;
+  }
   function platformLabel(p) {
     return ({ bilibili: "B站", xiaohongshu: "小红书", douyin: "抖音",
       zhihu: "知乎", wechat: "微信", youtube: "YouTube", web: "网页", local: "本地" })[p] || (p || "来源");
@@ -430,7 +480,15 @@
       init.body = JSON.stringify(init.body);
       init.headers["Content-Type"] = "application/json";
     }
-    const response = await fetch(options.absolute ? path : (path.startsWith("/api") ? path : API + path), init);
+    let response;
+    try {
+      response = await fetch(options.absolute ? path : (path.startsWith("/api") ? path : API + path), init);
+    } catch (error) {
+      if (error instanceof TypeError) {
+        throw new Error("本地服务连接已断开，请重启应用后重试");
+      }
+      throw error;
+    }
     // 11-25 R15：远程设备没有访问令牌时转到令牌页；其他 401（如平台未登录）照常报错。
     if (response.status === 401) {
       const body = await response.clone().json().catch(() => ({}));
@@ -470,7 +528,104 @@
   const del = (path) => api(path, { method: "DELETE" });
   const contentOf = (entry) => entry?.content || entry || {};
   const idOf = (entry) => contentOf(entry).id;
+  const CONTENT_CACHE_MAX_ENTRIES = 20;
+  const CONTENT_CACHE_TTL_MS = 5 * 60 * 1000;
+  const contentSnapshotCache = new Map();
+  function getContentEpoch(contentId) {
+    return contentMutationEpoch.get(contentId) || 0;
+  }
+  function contentHistoryRevision(contentId) {
+    const content = contentOf(S.historyById.get(contentId));
+    return JSON.stringify([
+      content.updated_at, content.title, content.introduction, content.active_version_id,
+      content.favorite, content.starred,
+      content.tag_ids, content.domain_ids, content.use_case_ids,
+    ]);
+  }
+  function replaceHistory(entries) {
+    S.history = Array.isArray(entries) ? entries : [];
+    S.historyById = new Map(S.history.filter((entry) => idOf(entry)).map((entry) => [idOf(entry), entry]));
+    S.historyVersion += 1;
+  }
+  function getValidContentSnapshot(contentId) {
+    const snapshot = contentSnapshotCache.get(contentId);
+    if (!snapshot) return null;
+    const stale = Date.now() - snapshot.fetchedAt > CONTENT_CACHE_TTL_MS
+      || snapshot.mutationEpoch !== getContentEpoch(contentId)
+      || snapshot.globalEpoch !== globalCacheEpoch
+      || snapshot.historyRevision !== contentHistoryRevision(contentId);
+    if (stale) {
+      contentSnapshotCache.delete(contentId);
+      return null;
+    }
+    contentSnapshotCache.delete(contentId);
+    contentSnapshotCache.set(contentId, snapshot);
+    return snapshot;
+  }
+  function putContentSnapshot(contentId, payload, expectedEpochs) {
+    if (!expectedEpochs || getContentEpoch(contentId) !== expectedEpochs.content
+      || globalCacheEpoch !== expectedEpochs.global) return null;
+    const snapshot = {
+      contentId,
+      content: payload.content,
+      versions: Array.isArray(payload.versions) ? payload.versions : [],
+      markdown: payload.markdown || "",
+      articleSources: Array.isArray(payload.articleSources) ? payload.articleSources : [],
+      activeVersionId: payload.activeVersionId || null,
+      historyRevision: contentHistoryRevision(contentId),
+      mutationEpoch: expectedEpochs.content,
+      globalEpoch: expectedEpochs.global,
+      fetchedAt: Date.now(),
+    };
+    contentSnapshotCache.delete(contentId);
+    contentSnapshotCache.set(contentId, snapshot);
+    while (contentSnapshotCache.size > CONTENT_CACHE_MAX_ENTRIES) {
+      contentSnapshotCache.delete(contentSnapshotCache.keys().next().value);
+    }
+    return snapshot;
+  }
+  function patchContentInMemory(contentId, partialContent, { invalidateSnapshot = false } = {}) {
+    const previousEntry = S.historyById.get(contentId);
+    const content = { ...contentOf(previousEntry), ...partialContent, id: contentId };
+    const entry = previousEntry?.content ? { ...previousEntry, content } : content;
+    S.historyById.set(contentId, entry);
+    const index = S.history.findIndex((item) => idOf(item) === contentId);
+    if (index >= 0) S.history[index] = entry;
+    S.historyVersion += 1;
+    const mutationEpoch = getContentEpoch(contentId) + 1;
+    contentMutationEpoch.set(contentId, mutationEpoch);
+    const snapshot = contentSnapshotCache.get(contentId);
+    if (invalidateSnapshot) {
+      contentSnapshotCache.delete(contentId);
+    } else if (snapshot) {
+      contentSnapshotCache.delete(contentId);
+      contentSnapshotCache.set(contentId, {
+        ...snapshot,
+        content: { ...(snapshot.content || {}), ...partialContent, id: contentId },
+        historyRevision: contentHistoryRevision(contentId),
+        mutationEpoch,
+      });
+    }
+    return content;
+  }
+  function invalidateContentSnapshots(idsOrAll, _reason = "") {
+    if (idsOrAll === "all") {
+      globalCacheEpoch += 1;
+      contentSnapshotCache.clear();
+      loadedThumbIds.clear();
+      return;
+    }
+    for (const contentId of Array.isArray(idsOrAll) ? idsOrAll : [idsOrAll]) {
+      if (!contentId) continue;
+      contentMutationEpoch.set(contentId, getContentEpoch(contentId) + 1);
+      contentSnapshotCache.delete(contentId);
+    }
+  }
   const thumbSrc = (id) => id ? `/api/v1/contents/${encodeURIComponent(id)}/thumbnail` : "";
+  const loadedThumbIds = new Set();
+  const markThumbLoaded = (id) => { if (id) loadedThumbIds.add(String(id)); };
+  if (typeof window !== "undefined") window.__kbThumbLoaded = markThumbLoaded;
+  const thumbnailLoadClass = "this.classList.add(performance.getEntriesByName(this.currentSrc).at(-1)?.transferSize === 0 ? 'is-cached' : 'is-loaded');window.__kbThumbLoaded?.(this.dataset.thumbId)";
   function categoryOf(content) {
     const tags = (content?.tag_names || []).filter(Boolean);
     if (tags.length) return tags[0];
@@ -478,8 +633,9 @@
     return value && value !== "未分类" ? value : "";
   }
   function thumbImg(id, cls) {
+    const cached = id && typeof loadedThumbIds !== "undefined" && loadedThumbIds.has(String(id));
     return id
-      ? `<img class="${cls}" src="${thumbSrc(id)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'" />`
+      ? `<img class="${cls}${cached ? " is-cached" : ""}" src="${thumbSrc(id)}" data-thumb-id="${esc(id)}" alt="" loading="lazy" referrerpolicy="no-referrer" onload="${thumbnailLoadClass}" onerror="this.style.visibility='hidden'" />`
       : `<span class="${cls}"></span>`;
   }
 
@@ -506,6 +662,23 @@
      圆角与平台标志由外层 .cover 提供。 */
   function placeholderThumb(title) {
     const text = String(title || "").replace(/\s+/g, " ").trim();
+    if (S.uiTheme === "night") {
+      const chars = Array.from(text || "未命名内容").slice(0, 12);
+      const lines = [chars.slice(0, 6).join(""), chars.slice(6, 12).join("")].filter(Boolean);
+      const label = lines.map((line, i) =>
+        `<text x="160" y="${98 + i * 26}" text-anchor="middle" font-family="Microsoft YaHei,PingFang SC,sans-serif" `
+        + `font-size="16" font-weight="500" fill="#a2a7b4">${esc(line)}</text>`).join("");
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180">`
+        + `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">`
+        + `<stop offset="0" stop-color="#272932"/><stop offset="1" stop-color="#1c1e25"/></linearGradient></defs>`
+        + `<rect width="320" height="180" fill="url(#g)"/>`
+        + `<g fill="none" stroke="#484d5d" stroke-width="2">`
+        + `<rect x="143" y="34" width="34" height="26" rx="4"/>`
+        + `<path d="M149 42h22M149 48h16"/></g>`
+        + label
+        + `<path d="M84 148h152" stroke="#313540" stroke-width="1.5"/></svg>`;
+      return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    }
     const chars = Array.from(text).slice(0, 14);
     const lines = [chars.slice(0, 7).join(""), chars.slice(7, 14).join("")].filter(Boolean);
     const label = lines.map((line, i) =>
@@ -526,14 +699,15 @@
   function coverHtml(content, withDuration, cornerText) {
     const id = content?.id;
     // 任务页只传 {id, platform}：按 id 从真实 history 记录补齐 thumbnail_url/title/duration（不伪造）。
-    const ref = id ? contentOf(S.history.find((e) => idOf(e) === id) || {}) : {};
+    const ref = id ? contentOf(S.historyById.get(id) || {}) : {};
     const thumbUrl = content?.thumbnail_url || ref.thumbnail_url || "";
     const title = content?.title || ref.title || "";
     const dur = Math.round(Number(content?.duration_seconds ?? ref.duration_seconds) || 0);
     const ph = placeholderThumb(title);
+    const cached = id && typeof loadedThumbIds !== "undefined" && loadedThumbIds.has(String(id));
     const img = thumbUrl
-      ? `<img class="cover__img" src="${thumbSrc(id)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-fallback="${ph}" onerror="this.onerror=null;this.src=this.dataset.fallback" />`
-      : `<img class="cover__img" src="${ph}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
+      ? `<img class="cover__img${cached ? " is-cached" : ""}" src="${thumbSrc(id)}" data-thumb-id="${esc(id)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-fallback="${ph}" onload="${thumbnailLoadClass}" onerror="this.onerror=null;this.src=this.dataset.fallback;this.classList.add('is-loaded')" />`
+      : `<img class="cover__img is-loaded" src="${ph}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
     const badge = platformBadgeHtml(content?.platform || ref.platform);
     // 1-12：仅当存在真实时长才输出右下时长胶囊（空/0 不再显示「00:00」）。
     const duration = withDuration && dur > 0 && !isTextLikeContent({ kind: content?.kind ?? ref.kind })
@@ -562,7 +736,7 @@
   async function loadBase() {
     const jobs = [
       ["history", loadArchivedHistory()], ["jobs", api("/jobs?compact=true")], ["queue", api("/queue")],
-      ["tags", api("/tags")], ["folders", api("/favorite-folders")],
+      ["tags", api("/tags")], ["catalog", api("/ask/catalog")],
       ["sessions", api("/ask/sessions")], ["settings", api("/settings")],
       ["connections", api("/platform-connections")],
     ];
@@ -572,22 +746,23 @@
       if (key === "history") S.historyLoadFailed = item.status !== "fulfilled";
       if (item.status === "fulfilled") {
         if (key === "connections") S.connections = item.value.connections || [];
+        else if (key === "catalog") S.topics = item.value.topics || [];
         else S[key] = item.value;
       } else {
         console.warn(`[loadBase] ${key}`, item.reason);
       }
     });
     S.tags = Array.isArray(S.tags) ? S.tags : [];
-    S.folders = Array.isArray(S.folders) ? S.folders : [];
+    S.topics = Array.isArray(S.topics) ? S.topics : [];
     S.sessions = Array.isArray(S.sessions) ? S.sessions : [];
-    S.history = Array.isArray(S.history) ? S.history : [];
+    replaceHistory(S.history);
     S.jobs = Array.isArray(S.jobs) ? S.jobs : [];
     S.queue = S.queue && typeof S.queue === "object" ? S.queue : null;
   }
   async function refresh(key, options = {}) {
     const map = {
       jobs: "/jobs?limit=2000&compact=true", queue: "/queue", tags: "/tags",
-      folders: "/favorite-folders", sessions: "/ask/sessions", settings: "/settings",
+      catalog: "/ask/catalog", sessions: "/ask/sessions", settings: "/settings",
       trash: "/trash",
       connections: "/platform-connections",
     };
@@ -596,7 +771,9 @@
       const value = key === "history" ? await loadArchivedHistory() : await api(map[key]);
       if (key === "history") {
         S.historyLoadFailed = false;
-        S.history = value;
+        replaceHistory(value);
+      } else if (key === "catalog") {
+        S.topics = value.topics || [];
       } else if (key === "settings") {
         const previousSummaryIdentity = summaryValidationIdentity("", "", "");
         S.settings = value;
@@ -618,18 +795,32 @@
     }
     return false;
   }
-  /* 11-22：任务变更后统一刷新 jobs + queue 并重绘。编辑态下轮询被 !S.jobEditMode
-     挡住，所有改状态的入口都要走这里，不能只刷 jobs——队列位次同样会变。 */
+  /* 任务变更后合并 jobs + queue 刷新；只有可见数据变化才重绘列表。 */
   async function syncJobsAfterMutation(options = {}) {
     if (jobsSyncPromise) {
-      await jobsSyncPromise;
-      return syncJobsAfterMutation(options);
+      jobsSyncDirty = true;
+      const refreshed = await jobsSyncPromise;
+      if (refreshed && options.feedback) toast("任务列表已刷新");
+      return refreshed;
     }
     S.jobsRefreshing = true;
-    if (S.route === "tasks") renderJobs();
-    jobsSyncPromise = Promise.all([
-      refresh("jobs", { quiet: true }), refresh("queue", { quiet: true }),
-    ]).then(([jobsRefreshed, queueRefreshed]) => jobsRefreshed && queueRefreshed);
+    syncJobsMutatingButtonsDisabled();
+    jobsSyncPromise = (async () => {
+      let allRefreshed = true;
+      do {
+        jobsSyncDirty = false;
+        const before = jobsSignature();
+        const [jobsRefreshed, queueRefreshed] = await Promise.all([
+          refresh("jobs", { quiet: true }), refresh("queue", { quiet: true }),
+        ]);
+        allRefreshed = jobsRefreshed && queueRefreshed && allRefreshed;
+        if (S.route === "tasks") {
+          if (jobsSignature() !== before) renderJobs({ keepOrder: true });
+          else syncJobsMutatingButtonsDisabled();
+        }
+      } while (jobsSyncDirty);
+      return allRefreshed;
+    })();
     try {
       const refreshed = await jobsSyncPromise;
       if (!refreshed && !options.quiet) toast("任务列表刷新失败，保留现有数据");
@@ -638,7 +829,8 @@
     } finally {
       jobsSyncPromise = null;
       S.jobsRefreshing = false;
-      if (S.route === "tasks") renderJobs();
+      syncJobsMutatingButtonsDisabled();
+      if (S.route === "tasks") renderJobsToolbar();
     }
   }
   async function syncLibraryData(options = {}) {
@@ -647,7 +839,7 @@
     renderLibraryToolbar();
     librarySyncPromise = Promise.all([
       refresh("history", { quiet: true }), refresh("tags", { quiet: true }),
-      refresh("folders", { quiet: true }),
+      refresh("catalog", { quiet: true }),
     ]).then((results) => results.every(Boolean));
     try {
       const refreshed = await librarySyncPromise;
@@ -667,10 +859,12 @@
     if (!["intake", "tasks", "library", "ask", "settings", "content", "trash"].includes(route)) return;
     if (S.route === "settings" && route !== "settings" && settingsFormIsDirty()) {
       return requestSettingsDiscard(() => {
+        if (S.settingsSection === "model") resetModelDrafts();
         S.settingsFormSnapshot = currentSettingsFormSnapshot();
         go(route, options);
       });
     }
+    if (S.route === "settings" && route !== "settings" && S.settingsSection === "model") resetModelDrafts();
     if (route === "settings" && S.route !== "settings") S.settingsReturnRoute = S.route;
     if (route !== "settings") S.setupGuideOrigin = false;
     if (route !== "content") S.previous = route;
@@ -752,24 +946,29 @@
     const count = intakeRows().length;
     $("#intake-count").textContent = `识别${count}条`;
   }
+  function isVideoFile(file) {
+    return Boolean(file?.type?.startsWith("video/"))
+      || /\.(mp4|mkv|mov|avi|webm|m4v|flv|ts|mpeg|mpg)$/i.test(file?.name || "");
+  }
   function renderIntakeControls() {
     const query = $('[data-act="intake-query"]');
     const submit = $('[data-act="intake-submit"]');
     const clear = $('[data-act="intake-clear"]');
     if (query) {
-      query.disabled = S.intakeTab !== "link" || S.intakeQuerying || S.intakeSubmitting;
+      query.disabled = S.intakeTab !== "link" || S.intakeQuerying || S.intakeSubmitting || S.intakeConfirming;
       query.textContent = S.intakeQuerying && !S.intakeSubmitting ? "查询中…" : "查询";
     }
     if (submit) {
-      submit.disabled = S.intakeQuerying || S.intakeSubmitting
+      submit.disabled = S.intakeQuerying || S.intakeSubmitting || S.intakeConfirming
         || (S.intakeTab === "local" && S.localUploading);
       submit.textContent = S.localUploading
         ? `上传中 ${S.localUploadIndex}/${S.localUploadTotal}…`
-        : S.intakeSubmitting ? (S.intakePhase === "query" ? "正在查询…" : "提交中…") : "提交";
+        : S.intakeSubmitting ? (S.intakePhase === "query" ? "正在查询…" : "提交中…")
+          : S.intakeConfirming ? "确认中…" : "提交";
     }
-    if (clear) clear.disabled = S.intakeQuerying || S.intakeSubmitting;
+    if (clear) clear.disabled = S.intakeQuerying || S.intakeSubmitting || S.intakeConfirming;
     const localFile = $("#intake-file");
-    if (localFile) localFile.disabled = S.localUploading;
+    if (localFile) localFile.disabled = S.localUploading || S.intakeConfirming;
   }
   async function withButtonBusy(key, button, pendingLabel, operation) {
     if (S.uiActionBusy.has(key)) return;
@@ -848,6 +1047,7 @@
     }).join("")}${message && state === "ready" ? `<div class="intake-preview__error">${esc(message)}</div>` : ""}`;
   }
   function invalidateIntakePreview() {
+    S.xhsIntakePreRead = null;
     S.intakeSeq += 1;
     S.intakeQuery = null;
     S.intakePreviewSnapshot = null;
@@ -926,24 +1126,78 @@
     $("#intake-links").disabled = locked;
     renderIntakeControls();
   }
-  /* R8：界面选项直接用后端合法枚举，导入与重新总结共用同一组值。 */
   function summaryConfig() {
     return {
-      summary_style: $("#intake-style").value,
-      strength: $("#intake-strength").value,
-      extra_instruction: $("#intake-extra-instruction").value,
+      summary_style: $("#import-settings-style").value,
+      strength: $("#import-settings-strength").value,
+      extra_instruction: $("#import-settings-extra-instruction").value.slice(0, 2000),
+      vision_enabled: !$("#import-settings-vision-row").hidden
+        && $("#import-settings-vision-enabled").checked === true,
     };
   }
+  function requestImportSettings({ showVision = false } = {}) {
+    if (S.importSettingsResolve) return Promise.resolve(null);
+    const visionRow = $("#import-settings-vision-row");
+    visionRow.hidden = !showVision;
+    $("#import-settings-vision-enabled").checked = false;
+    $("#import-settings-dialog").hidden = false;
+    $("[data-act='import-settings-cancel']", $("#import-settings-dialog")).focus();
+    return new Promise((resolve) => { S.importSettingsResolve = resolve; });
+  }
+  function finishImportSettings(confirmed) {
+    const resolve = S.importSettingsResolve;
+    if (!resolve) return;
+    const settings = confirmed ? Object.freeze({ ...summaryConfig() }) : null;
+    S.importSettingsResolve = null;
+    $("#import-settings-dialog").hidden = true;
+    resolve(settings);
+  }
+  function localFilesSnapshot(files) {
+    return JSON.stringify(Array.from(files || [], (file) => [
+      file.name, file.size, file.lastModified, file.type,
+    ]));
+  }
+  /* R8：界面选项直接用后端合法枚举，导入与重新总结共用同一组值。 */
   async function intakeSubmit() {
     if (S.intakeTab === "local") return submitLocalFiles();
-    let urls = intakeRows();
-    if (S.intakeSubmitting) return;
+    const urls = intakeRows();
+    if (S.intakeSubmitting || S.intakeConfirming) return;
     if (!urls.length) return toast("请先粘贴链接");
+    const inputSnapshot = JSON.stringify(urls);
+    S.intakeConfirming = true;
+    renderIntakeControls();
+    let settings;
+    let xhsNotes;
+    try {
+      const probeSnapshot = intakeSnapshot(urls);
+      while (S.intakeQuerying) await new Promise((resolve) => setTimeout(resolve, 50));
+      if (JSON.stringify(intakeRows()) !== inputSnapshot) return toast("链接已更改，请重新确认");
+      if (S.intakePreviewSnapshot !== probeSnapshot) await intakeQuery();
+      const xhsUrls = urls.filter(isXhsIntakeLink);
+      if (xhsUrls.length) xhsNotes = await readXhsIntakeNotes(xhsUrls, inputSnapshot);
+      if (JSON.stringify(intakeRows()) !== inputSnapshot) return toast("链接已更改，请重新确认");
+      if (xhsNotes && urls.every(isXhsIntakeLink) && [...xhsNotes.values()].every((entry) => entry.error)) {
+        return toast(xhsNotes.values().next().value.error.message);
+      }
+      settings = await requestImportSettings({ showVision: linksMayContainVideo(urls, xhsNotes) });
+    } catch (error) {
+      return toast(error.message);
+    } finally {
+      S.intakeConfirming = false;
+      renderIntakeControls();
+    }
+    if (!settings) return;
+    if (JSON.stringify(intakeRows()) !== inputSnapshot) return toast("链接已更改，请重新确认");
+    return submitIntakeLinks(urls, settings, xhsNotes);
+  }
+  async function submitIntakeLinks(urls, settings, xhsNotes) {
     const xhsUrls = urls.filter(isXhsIntakeLink);
+    let xhsFailure = null;
     if (xhsUrls.length) {
-      try { startXhsLinkImport(xhsUrls, { settings: summaryConfig() }); }
-      catch (error) { return toast(error.message); }
+      try { startXhsLinkImport(xhsUrls, { settings, notes: xhsNotes }); }
+      catch (error) { xhsFailure = error; }
       urls = urls.filter((url) => !isXhsIntakeLink(url));
+      if (xhsFailure && !urls.length) return toast(xhsFailure.message);
       $("#intake-links").value = urls.join("\n");
       invalidateIntakePreview();
       renderIntakeCount();
@@ -1006,7 +1260,7 @@
         query_id: query.query_id,
         item_ids: itemIds,
         duplicate_action: "reuse",
-        ...summaryConfig(),
+        ...settings,
       });
       if (!intakeIsCurrent(submitSeq, snapshot)) return toast("链接内容已更改，提交结果未应用到当前输入");
       const accepted = confirmation.accepted || [];
@@ -1014,7 +1268,7 @@
       const failed = confirmation.failed || [];
       const createdItems = accepted.filter((item) => !item.reused);
       const reusedCount = skipped.length + accepted.filter((item) => item.reused).length;
-      const cfg = summaryConfig();
+      const cfg = settings;
       const submitCounters = {
         [urls.length === 1 ? "intake_single_link_submit" : "intake_multi_link_submit"]: 1,
       };
@@ -1052,8 +1306,17 @@
           $("#intake-links").value = "";
           invalidateIntakePreview();
           renderIntakeCount();
-          toast(`复用 ${reusedCount} 项，未新建任务`);
-          go("tasks");
+          const firstReusedId = accepted.find((item) => item.reused && item.content_id)?.content_id
+            || skipped.find((item) => item.content_id)?.content_id
+            || null;
+          if (reusedCount === 1 && firstReusedId) {
+            S.contentReturn = { route: "library", scrollTop: S.libGridScrollTop };
+            S.quickContext = null;
+            toast("内容已存在，已打开已有笔记");
+            go("content", { contentId: firstReusedId });
+            return;
+          }
+          toast(`已复用 ${reusedCount} 项已有内容，未新建任务`);
           return;
         }
         return toast("没有创建新任务");
@@ -1089,21 +1352,45 @@
       S.intakePhase = null;
       lockIntake(false);
       renderIntakeControls();
+      if (xhsFailure) {
+        const input = $("#intake-links");
+        const currentUrls = intakeRows();
+        if (!currentUrls.length) input.value = xhsUrls.join("\n");
+        else if (JSON.stringify(currentUrls) === JSON.stringify(urls)) {
+          input.value = [...xhsUrls, ...currentUrls].join("\n");
+        }
+        invalidateIntakePreview();
+        renderIntakeCount();
+        toast(xhsFailure.message);
+      }
     }
   }
   async function submitLocalFiles() {
-    if (S.localUploading) return;
+    if (S.localUploading || S.intakeConfirming) return;
     const input = $("#intake-file");
     if (!input?.files?.length) return toast("请先选择本地文件");
+    const files = Array.from(input.files);
+    const snapshot = localFilesSnapshot(files);
+    S.intakeConfirming = true;
+    renderIntakeControls();
+    let settings;
+    try {
+      settings = await requestImportSettings({ showVision: files.some(isVideoFile) });
+    } finally {
+      S.intakeConfirming = false;
+      renderIntakeControls();
+    }
+    if (!settings) return;
+    if (localFilesSnapshot(input.files) !== snapshot) return toast("文件已更改，请重新确认");
     S.localUploading = true;
     S.localUploadIndex = 0;
     S.localUploadTotal = input.files.length;
     renderIntakeControls();
     try {
-      const files = Array.from(input.files);
-      const style = $("#intake-style")?.value || "general";
-      const strength = $("#intake-strength")?.value || "standard";
-      const extraInstruction = $("#intake-extra-instruction")?.value?.trim() || "";
+      const style = settings.summary_style;
+      const strength = settings.strength;
+      const extraInstruction = settings.extra_instruction?.trim() || "";
+      const visionEnabled = settings.vision_enabled;
       let successCount = 0;
       for (let index = 0; index < files.length; index += 1) {
         const file = files[index];
@@ -1111,6 +1398,7 @@
         renderIntakeControls();
         const params = new URLSearchParams({ summary_style: style, strength });
         if (extraInstruction) params.set("extra_instruction", extraInstruction);
+        if (visionEnabled) params.set("vision_enabled", "true");
         const res = await fetch(`${API}/imports/local-file?${params.toString()}`, {
           method: "POST",
           headers: { "X-File-Name": encodeURIComponent(file.name) },
@@ -1147,7 +1435,7 @@
   const accountImportTitles = { favorite: "B站收藏", watchlater: "B站稍后再看", xiaohongshu: "小红书收藏" };
   const accountImportItemLabels = {
     pending: "待导入", importing: "导入中", queued: "已入队", existing: "已存在",
-    failed: "失败", not_submitted: "未导入", unknown: "结果待核对",
+    failed: "失败", inaccessible: "不可访问", not_submitted: "未导入", unknown: "结果待核对",
   };
   const accountScanPath = (source) => `/imports/bilibili/${source}-scans`;
   function accountImportCandidateKey(state, item) {
@@ -1177,7 +1465,39 @@
     return candidates.filter((item) => (!type || item.type === type)
       && (!state.onlyNew || item.duplicate_status === "new"));
   }
-  function renderAccountImport() {
+  function accountImportCandidateSignature(state) {
+    const candidates = visibleAccountImportCandidates(state);
+    return JSON.stringify([
+      state.step, state.source, Boolean(state.onlyNew), state.contentType || "",
+      candidates.map((item) => {
+        const id = accountImportCandidateKey(state, item);
+        return [
+          id, item.selectable !== false, item.duplicate_status || "",
+          item.importError?.label || "", item.importError?.stage || "",
+          item.importError?.message || "", state.selected.has(id),
+          item.title || "", item.thumbnail_url || "", item.page_count || 0,
+          item.imported_page_count || 0,
+        ];
+      }),
+    ]);
+  }
+  function lockAccountImportCandidateRow(state, item) {
+    const id = accountImportCandidateKey(state, item);
+    item.selectable = false;
+    state.selected.delete(id);
+    const row = state.candidateNodeById?.get(id);
+    if (!row) return;
+    row.classList.add("is-disabled");
+    const checkbox = row.querySelector("input[type='checkbox']");
+    if (checkbox) {
+      checkbox.checked = false;
+      checkbox.disabled = true;
+    }
+    const meta = row.querySelector(".account-import__meta");
+    if (meta) meta.textContent = item.duplicate_status === "queued" ? "已入队"
+      : item.duplicate_status === "processing" ? "导入中" : "已存在";
+  }
+  function renderAccountImport(scanRenderSignature = null) {
     const state = S.accountImport;
     const modal = $("#account-import-modal");
     modal.hidden = !state;
@@ -1190,7 +1510,7 @@
     const taskControl = $("#account-import-task-control");
     const allCandidates = state.candidates || [];
     const streamingScan = state.source !== "xiaohongshu" && state.step === "scanning" && allCandidates.length > 0;
-    tools.hidden = (state.step !== "candidates" && !streamingScan) || state.submitting;
+    tools.hidden = (state.step !== "candidates" && !streamingScan) || state.submitting || state.confirming;
     const backToFolders = $("#account-import-back-folders");
     backToFolders.hidden = state.source !== "xiaohongshu" || state.step !== "candidates" || !state.folders.length;
     const candidates = visibleAccountImportCandidates(state);
@@ -1206,15 +1526,17 @@
     } else if (state.step === "candidates" || (state.step === "scanning" && allCandidates.length)) {
       const itemHtml = (item) => {
         const id = accountImportCandidateKey(state, item);
-        const status = ({ new: "未导入", summarized: "已导入", processing: "导入中", queued: "已入队", existing: "已存在", failed: "失败", unknown: "结果待核对" })[item.duplicate_status] || "待核对";
+        const inaccessible = item.importError?.label === "不可访问";
+        const status = inaccessible ? "不可访问"
+          : ({ new: "未导入", summarized: "已导入", processing: "导入中", queued: "已入队", existing: "已存在", failed: "失败", unknown: "结果待核对" })[item.duplicate_status] || "待核对";
         const count = item.page_count > 1 ? `<span class="account-import__meta">${Number(item.imported_page_count) || 0}/${item.page_count} P</span>` : "";
-        const importError = item.importError
-          ? `<span class="account-import__error" title="${esc(item.importError.message)}">${esc(item.importError.stage)}</span>`
+        const importError = item.importError && !inaccessible
+          ? `<span class="account-import__error" title="${esc(item.importError.message)}">${esc(item.importError.label || item.importError.stage)}</span>`
           : "";
         return `<label class="account-import__item ${item.selectable === false ? "is-disabled" : ""}" data-candidate-id="${esc(id)}">
-          <input type="checkbox" data-import-pick="${esc(id)}" ${state.selected.has(id) ? "checked" : ""} ${item.selectable === false || state.submitting ? "disabled" : ""} />
+          <input type="checkbox" data-import-pick="${esc(id)}" ${state.selected.has(id) ? "checked" : ""} ${item.selectable === false || state.submitting || state.confirming ? "disabled" : ""} />
           ${item.thumbnail_url ? `<img src="${esc(item.thumbnail_url)}" alt="" referrerpolicy="no-referrer" />` : '<span class="account-import__thumb"></span>'}
-          <span class="account-import__item-title">${esc(item.title || "未命名内容")}</span><span class="account-import__meta">${status}</span>${count}${importError}
+          <span class="account-import__item-title">${esc(item.title || "未命名内容")}</span><span class="account-import__meta" ${inaccessible ? `title="${esc(item.importError.message)}"` : ""}>${status}</span>${count}${importError}
         </label>`;
       };
       if (state.step === "scanning") {
@@ -1225,28 +1547,41 @@
           list = body.querySelector(".account-import__list");
         }
         const statusLabelMap = { new: "未导入", summarized: "已导入", processing: "处理中", queued: "已入队", existing: "已存在", failed: "失败", unknown: "结果待核对" };
+        const candidateById = new Map(allCandidates.map((item) => [accountImportCandidateKey(state, item), item]));
         const visibleIds = new Set(candidates.map((item) => accountImportCandidateKey(state, item)));
+        const renderedIds = new Set();
         Array.from(list.children).forEach((node) => {
           const cid = node.dataset.candidateId;
+          renderedIds.add(cid);
           node.hidden = !visibleIds.has(cid);
-          const item = candidates.find((c) => accountImportCandidateKey(state, c) === cid);
+          const item = candidateById.get(cid);
           if (item) {
             node.classList.toggle("is-disabled", item.selectable === false);
             const cb = node.querySelector("input[type='checkbox']");
             if (cb) {
               cb.checked = state.selected.has(cid);
-              cb.disabled = item.selectable === false || Boolean(state.submitting);
+              cb.disabled = item.selectable === false || Boolean(state.submitting || state.confirming);
             }
             const meta = node.querySelector(".account-import__meta");
-            if (meta) meta.textContent = statusLabelMap[item.duplicate_status] || "待核对";
+            const inaccessible = item.importError?.label === "不可访问";
+            if (meta) {
+              meta.textContent = inaccessible ? "不可访问" : statusLabelMap[item.duplicate_status] || "待核对";
+              meta.title = inaccessible ? item.importError.message : "";
+            }
+            const title = node.querySelector(".account-import__item-title");
+            if (title) title.textContent = item.title || "未命名内容";
+            const error = node.querySelector(".account-import__error");
+            if (item.importError && !inaccessible) {
+              const errorHtml = `<span class="account-import__error" title="${esc(item.importError.message)}">${esc(item.importError.label || item.importError.stage)}</span>`;
+              if (error) {
+                error.title = item.importError.message || "";
+                error.textContent = item.importError.label || item.importError.stage || "";
+              } else node.insertAdjacentHTML("beforeend", errorHtml);
+            } else if (error) error.remove();
           }
         });
-        const shown = new Set(Array.from(list.children).map((node) => node.dataset.candidateId));
-        const added = allCandidates.filter((item) => !shown.has(accountImportCandidateKey(state, item)));
+        const added = candidates.filter((item) => !renderedIds.has(accountImportCandidateKey(state, item)));
         if (added.length) list.insertAdjacentHTML("beforeend", added.map(itemHtml).join(""));
-        Array.from(list.children).forEach((node) => {
-          node.hidden = !visibleIds.has(node.dataset.candidateId);
-        });
       } else {
         body.innerHTML = candidates.length
           ? `<div class="account-import__list">${candidates.map(itemHtml).join("")}</div>`
@@ -1255,6 +1590,10 @@
     } else {
       body.innerHTML = `<div class="account-import__empty">${esc(state.message || "正在读取…")}</div>`;
     }
+    const candidateList = body.querySelector(".account-import__list");
+    state.candidateNodeById = candidateList
+      ? new Map(Array.from(candidateList.children).map((node) => [node.dataset.candidateId, node]))
+      : new Map();
     const onlyNew = $("[data-import-new-only]");
     if (onlyNew) onlyNew.checked = Boolean(state.onlyNew);
     const pickedVisible = candidates.filter(
@@ -1317,9 +1656,59 @@
     const retainedBatch = S.accountImportBatches.get(state.source);
     const batchOwnsCandidates = retainedBatch?.state === state && Boolean(retainedBatch.items)
       && retainedBatch.phase !== "completed";
-    submit.disabled = pickedVisible === 0 || Boolean(state.submitting) || batchOwnsCandidates || Boolean(state.rescanBatch);
-    submit.textContent = state.submitting ? "导入中…" : "导入所选";
-    modal.classList.toggle("is-busy", Boolean(state.submitting));
+    submit.disabled = pickedVisible === 0 || Boolean(state.submitting || state.confirming) || batchOwnsCandidates || Boolean(state.rescanBatch);
+    submit.textContent = state.submitting ? "导入中…" : state.confirming ? "确认中…" : "导入所选";
+    modal.classList.toggle("is-busy", Boolean(state.submitting || state.confirming));
+    if (state.step === "scanning") {
+      state.scanRenderSignature = scanRenderSignature ?? accountImportCandidateSignature(state);
+    }
+  }
+  function syncAccountImportSelectionUi() {
+    const state = S.accountImport;
+    if (!state) return;
+    const body = $("#account-import-body");
+    const list = body?.querySelector(".account-import__list");
+    if (!list) return renderAccountImport();
+    $$("[data-import-pick]", list).forEach((checkbox) => {
+      checkbox.checked = state.selected.has(checkbox.dataset.importPick);
+    });
+    const allCandidates = state.candidates || [];
+    const candidates = visibleAccountImportCandidates(state);
+    const pickedVisible = candidates.filter(
+      (item) => state.selected.has(accountImportCandidateKey(state, item))).length;
+    const typeFilter = $("[data-import-content-type]");
+    const filteringByType = Boolean(typeFilter && !typeFilter.hidden && typeFilter.value);
+    const streamingScan = state.source !== "xiaohongshu" && state.step === "scanning" && allCandidates.length > 0;
+    const footer = $("#account-import-count");
+    if (footer) {
+      if (streamingScan) {
+        const scanTotal = Number(state.scanTotal || 0);
+        footer.textContent = `已选 ${pickedVisible} 条 · 已扫出 ${allCandidates.length}${scanTotal > 0 ? ` / 共 ${scanTotal} 条` : " 条"}`;
+      } else if (state.step === "candidates") {
+        const countText = filteringByType
+          ? `已选 ${pickedVisible} 条 · 显示 ${candidates.length} / 共 ${allCandidates.length} 条`
+          : state.onlyNew
+            ? `已选 ${pickedVisible} 条 · 未导入 ${candidates.length} / 共 ${allCandidates.length} 条`
+            : `已选 ${pickedVisible} 条 · 共 ${allCandidates.length} 条`;
+        footer.textContent = `${countText}${state.xhsScanPartial ? " · 未读完整" : ""}`;
+      }
+    }
+    const submit = $("#account-import-submit");
+    if (submit) {
+      const retainedBatch = S.accountImportBatches.get(state.source);
+      const batchOwnsCandidates = retainedBatch?.state === state && Boolean(retainedBatch.items)
+        && retainedBatch.phase !== "completed";
+      submit.disabled = pickedVisible === 0 || Boolean(state.submitting || state.confirming) || batchOwnsCandidates || Boolean(state.rescanBatch);
+    }
+  }
+  function updateAccountImportScanProgress(state) {
+    if (S.accountImport !== state || state.step !== "scanning") return;
+    const allCandidates = state.candidates || [];
+    if (!allCandidates.length || state.source === "xiaohongshu") return;
+    const visible = visibleAccountImportCandidates(state);
+    const picked = visible.filter((item) => state.selected.has(accountImportCandidateKey(state, item))).length;
+    const total = Number(state.scanTotal || 0);
+    $("#account-import-count").textContent = `已选 ${picked} 条 · 已扫出 ${allCandidates.length}${total > 0 ? ` / 共 ${total} 条` : " 条"}`;
   }
   function closeAccountImport(force = false) {
     const state = S.accountImport;
@@ -1483,7 +1872,11 @@
             requestId: `account-import-timeout-${++shellRequestSeq}`, scanRequestId: requestId,
           });
         }
-        reject(new Error(action === "scan_favorites" ? "小红书收藏读取超时" : "小红书操作超时"));
+        const error = new Error(action === "scan_favorites" ? "小红书收藏读取超时" : "小红书操作超时");
+        if (platform === "xiaohongshu" && ["read_note", "read_note_link"].includes(action)) {
+          error.observation = "bridge_timeout";
+        }
+        reject(error);
       }, options.timeoutMs || 120000);
       const receive = (event) => {
         const result = event.data;
@@ -1514,14 +1907,27 @@
     });
     return true;
   }
+  let pendingXhsConnectPromise = null;
   async function connectXiaohongshu() {
-    const result = await requestDesktopShell("xiaohongshu", "open_login", null, {}, {
-      timeoutMs: 30 * 60 * 1000, accepted: XHS_SESSION_STATUSES,
-    });
-    const connection = await saveXhsSession(result);
-    await refresh("connections");
-    trackUsage({ platform_connect_xiaohongshu_count: 1 });
-    return connection;
+    if (pendingXhsConnectPromise) {
+      sendXhsShellCommand("set_window_mode", { mode: "full" });
+      return pendingXhsConnectPromise;
+    }
+    const run = (async () => {
+      const result = await requestDesktopShell("xiaohongshu", "open_login", null, {}, {
+        timeoutMs: 30 * 60 * 1000, accepted: XHS_SESSION_STATUSES,
+      });
+      const connection = await saveXhsSession(result);
+      await refresh("connections");
+      trackUsage({ platform_connect_xiaohongshu_count: 1 });
+      return connection;
+    })();
+    pendingXhsConnectPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (pendingXhsConnectPromise === run) pendingXhsConnectPromise = null;
+    }
   }
 
   let bilibiliQrAttempt = null;
@@ -1619,8 +2025,10 @@
   }
   /* 一键检查：B站走 HTTP 探测，小红书走桌面壳会话检查。 */
   async function checkAllConnections() {
-    const connections = S.connections.filter((item) => PLATFORM_LABELS[item.platform]);
-    if (connections.some((connection) => S.platformConnectionBusy.has(connection.platform))) return;
+    const connections = S.connections.filter(
+      (item) => PLATFORM_LABELS[item.platform] && !S.platformConnectionBusy.has(item.platform),
+    );
+    if (!connections.length) return;
     connections.forEach((connection) => S.platformConnectionBusy.add(connection.platform));
     S.connectionChecks = new Set(connections.map((connection) => connection.platform));
     if (S.route === "settings") renderSettingsPane();
@@ -1699,7 +2107,60 @@
       return false;
     }
   }
-  function startXhsLinkImport(urls, { currentPage = false, settings = {} } = {}) {
+  function linksMayContainVideo(urls, xhsNotes) {
+    return (xhsNotes && [...xhsNotes.values()].some((entry) => entry.note?.media_type === "video"))
+      || (S.intakePreviewSnapshot === intakeSnapshot(urls)
+        && S.intakePreviewItems.some((item) => item.platform !== "xiaohongshu" && (item.media_type || item.type) === "video"));
+  }
+  async function readXhsIntakeNotes(urls, inputSnapshot) {
+    const active = S.accountImportBatches.get("xiaohongshu");
+    if (active?.processing || (active && !["completed", "failed", "partial", "stopped", "cancelled"].includes(active.phase))
+      || active?.items?.some((item) => item.status === "unknown")) {
+      throw new Error("请先处理正在进行的小红书导入");
+    }
+    const preRead = S.xhsIntakePreRead?.snapshot === inputSnapshot
+      ? S.xhsIntakePreRead : { snapshot: inputSnapshot, notes: new Map(), operationId: xhsOperationId() };
+    S.xhsIntakePreRead = preRead;
+    const unique = [...new Set(urls)];
+    const tier = accountImportTier(unique.length);
+    for (const [index, url] of unique.entries()) {
+      if (JSON.stringify(intakeRows()) !== inputSnapshot) break;
+      if (preRead.notes.has(url)) continue;
+      const recovering = preRead.verifyUrl === url;
+      if (index > 0 || recovering) {
+        const wave = tier.waveSize && index % tier.waveSize === 0;
+        const delay = randomDelay(preRead, ...(recovering ? [3000, 5000] : wave ? tier.cooldown : tier.interval));
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (JSON.stringify(intakeRows()) !== inputSnapshot) break;
+      }
+      try {
+        const read = await requestDesktopShell("xiaohongshu", "read_note_link", null, {
+          url, operationId: preRead.operationId, verifyRecovery: recovering, intakePreRead: true,
+        }, { accepted: ["CONNECTED", "INACCESSIBLE"], timeoutMs: 45000 });
+        if (JSON.stringify(intakeRows()) !== inputSnapshot) break;
+        if (read.status === "INACCESSIBLE") {
+          preRead.notes.set(url, { inaccessible: true, error: new Error(read.message || "小红书笔记不可访问") });
+        } else if (!["video", "image", "article"].includes(read.note?.media_type)
+          || (read.note.media_type === "video" && !String(read.note.video_url || "").trim())) {
+          preRead.notes.set(url, { error: new Error("无法读取小红书笔记类型或视频，请重试") });
+        } else {
+          preRead.notes.set(url, { note: read.note });
+        }
+      } catch (error) {
+        const needsVerification = ["VERIFY_REQUIRED", "RISK_CONTROLLED"].includes(error.status);
+        if (needsVerification || ["LOGIN_REQUIRED", "PLATFORM_LIMIT", "NOT_CONNECTED", "REAUTH_REQUIRED", "EXPIRED"].includes(error.status)) {
+          preRead.verifyUrl = needsVerification ? url : null;
+          if (needsVerification) throw new Error("请在小红书窗口完成验证后重新提交");
+          throw error;
+        }
+        if (JSON.stringify(intakeRows()) !== inputSnapshot) break;
+        preRead.notes.set(url, { error });
+      }
+    }
+    if (S.xhsIntakePreRead === preRead) S.xhsIntakePreRead = null;
+    return preRead.notes;
+  }
+  function startXhsLinkImport(urls, { currentPage = false, settings = {}, notes } = {}) {
     if (!window.chrome?.webview?.postMessage) throw new Error("请在产品桌面壳中导入小红书笔记");
     const active = S.accountImportBatches.get("xiaohongshu");
     if (active && !["completed", "failed", "partial", "stopped", "cancelled"].includes(active.phase)) {
@@ -1710,17 +2171,19 @@
     }
     const items = [...new Set(urls)].map((url) => ({
       url, key: url, candidateId: url, title: "小红书笔记", status: "pending",
-      originalDuplicateStatus: "new", currentPage,
+      originalDuplicateStatus: "new", currentPage, preReadNote: notes?.get(url),
     }));
+    if (notes) items.sort((a, b) => Number(Boolean(a.preReadNote?.error)) - Number(Boolean(b.preReadNote?.error)));
     const state = { source: "xiaohongshu", title: "小红书链接导入", selected: new Set(items.map((item) => item.key)) };
     const batch = {
-      source: state.source, state, items, settings, linkImport: true, nextIndex: 0,
+      source: state.source, state, items, settings: Object.freeze({ ...settings }), linkImport: true, nextIndex: 0,
       total: items.length, processed: 0, created: 0, reused: 0, failures: [],
       taskId: xhsOperationId(), runId: xhsOperationId(), operationId: xhsOperationId(),
       startedAt: Date.now(), phase: "importing",
     };
     S.accountImportBatches.set(state.source, batch);
-    stateImportResume(batch);
+    batch.completionPromise = stateImportResume(batch);
+    return batch;
   }
   function xhsCandidateImported(candidate, history) {
     const noteId = String(candidate.id || candidate.candidate_id || "").replace(/^note:/, "") || xhsNoteId(candidate.url);
@@ -1800,7 +2263,7 @@
       else if (state.rescanBatch) {
         state.rescanBatch.rescanInProgress = false;
         state.rescanBatch.rescanTaskId = null;
-      } else if (S.accountImport !== state && state.step === "candidates") {
+      } else if (S.accountImport !== state && ["candidates", "folders"].includes(state.step)) {
         task.phase = "scan_complete";
         S.accountImportBatches.set(taskKey, task);
       }
@@ -1821,7 +2284,7 @@
       const sourceItem = item.sourceItem || item;
       const id = String(item.id || item.candidateId || sourceItem.id || sourceItem.candidate_id || xhsNoteId(item.url)).replace(/^note:/, "");
       const candidate = byId.get(id);
-      if (!candidate || !["pending", "not_submitted", "failed"].includes(item.status)) continue;
+      if (!candidate || !["pending", "not_submitted", "failed", "inaccessible"].includes(item.status)) continue;
       item.url = candidate.url;
       sourceItem.url = candidate.url;
       if (item.status !== "failed" || item.importError?.stage !== "笔记读取失败") continue;
@@ -2040,7 +2503,7 @@
         await refreshXhsAccessUrls(state.candidates);
         if (task.cancelled) return;
         const history = await api("/history?platform=xiaohongshu").catch(() => null);
-        if (task.cancelled || S.accountImport !== state) return;
+        if (task.cancelled || S.accountImport !== state && !isXhsTaskRegistered(task)) return;
         state.candidates = mapXhsCandidates(state.candidates, history);
         state.step = "candidates";
         finishXhsScanTask(state, { status: error.status || "PARTIAL", message: error.message });
@@ -2150,7 +2613,7 @@
     if (!batch.progressTimer) batch.progressTimer = setInterval(() => renderAccountImportProgress(), 1000);
     renderAccountImport();
     renderAccountImportProgress();
-    void continueAccountImport(batch);
+    return continueAccountImport(batch);
   }
   function elapsedLabel(startedAt) {
     if (!startedAt) return "";
@@ -2224,6 +2687,13 @@
       return;
     }
     if (message?.type !== "xhs-shell-action" || !message.requestId) return;
+    if (message.action === "invalidate_import_current_note") {
+      if (pendingCurrentNoteRequestId === message.requestId) {
+        pendingCurrentNoteRequestId = null;
+        finishImportSettings(false);
+      }
+      return;
+    }
     if (message.action === "cancel_task") {
       const batch = findXhsTask(message.taskId);
       if (!batch || batch.taskId !== message.taskId
@@ -2285,14 +2755,27 @@
     }
     if (message.action === "show_import_intervention") return reopenXhsImportReminder(message.taskId);
     if (message.action !== "import_current_note") return;
+    if (pendingCurrentNoteRequestId) return;
+    pendingCurrentNoteRequestId = message.requestId;
     let success = false;
     let reason = "";
     try {
-      startXhsLinkImport([message.url], { currentPage: true });
-      success = true;
+      const settings = await requestImportSettings({ showVision: message.media_type === "video" });
+      if (pendingCurrentNoteRequestId !== message.requestId) return;
+      if (!settings) {
+        reason = "已取消导入";
+      } else {
+        pendingCurrentNoteRequestId = null;
+        const batch = startXhsLinkImport([message.url], { currentPage: true, settings });
+        await batch.completionPromise;
+        success = ["queued", "existing"].includes(batch.items[0]?.status);
+        if (!success) reason = batch.items[0]?.reason || batch.reason || "导入未完成";
+      }
     } catch (error) {
       reason = error.message || "无法开始导入，请重试";
       toast(reason);
+    } finally {
+      if (pendingCurrentNoteRequestId === message.requestId) pendingCurrentNoteRequestId = null;
     }
     window.chrome?.webview?.postMessage({
       platform: "xiaohongshu", action: "xhs-shell-action-result",
@@ -2317,9 +2800,9 @@
     const scanIsActive = () => state.source === "xiaohongshu"
       ? S.accountImport === state : S.accountImportBatches.get(state.source) === scanBatch;
     const mergeScanCandidates = (incoming) => {
-      const prevMap = new Map(
-        (state.candidates || []).map((item) => [accountImportCandidateKey(state, item), item]),
-      );
+      const previous = state.candidates || [];
+      if (!previous.length) return incoming || [];
+      const prevMap = new Map(previous.map((item) => [accountImportCandidateKey(state, item), item]));
       return (incoming || []).map((item) => {
         const key = accountImportCandidateKey(state, item);
         const prev = prevMap.get(key);
@@ -2369,7 +2852,11 @@
         if (scan.status === "partial") toast(scan.error?.user_message || "扫描未完成，已显示已获取内容");
         return;
       }
-      renderAccountImport();
+      const renderSignature = accountImportCandidateSignature(state);
+      if (renderSignature !== state.scanRenderSignature) {
+        renderAccountImport(renderSignature);
+      }
+      else updateAccountImportScanProgress(state);
       await new Promise((resolve) => setTimeout(resolve, scan.poll_after_ms || accepted.poll_after_ms || 500));
     }
   }
@@ -2399,7 +2886,7 @@
     }
   }
   async function startAccountImport(source) {
-    const batch = S.accountImportBatches.get(source);
+    let batch = S.accountImportBatches.get(source);
     const rescanBatch = source === "xiaohongshu" ? S.accountImportRescanBatch || null : null;
     if (source === "xiaohongshu") S.accountImportRescanBatch = null;
     if (source !== "xiaohongshu" && batch?.phase === "scan_complete") {
@@ -2415,6 +2902,14 @@
       renderAccountImport();
       renderAccountImportProgress();
       return;
+    }
+    if (batch?.items && !batch.state?.submitting && !batch.processing
+      && !batch.items.some((item) => item.status === "unknown")
+      && ["completed", "failed", "partial", "stopped", "cancelled"].includes(batch.phase)) {
+      if (batch.progressTimer) clearInterval(batch.progressTimer);
+      if (batch.completedTimer) clearTimeout(batch.completedTimer);
+      S.accountImportBatches.delete(source);
+      batch = null;
     }
     if (source === "xiaohongshu" && batch?.state && !batch.items
       && !["completed", "failed", "cancelled"].includes(batch.phase)) {
@@ -2551,7 +3046,10 @@
                   : statusBatch?.phase === "scan_expired" ? "扫描已过期"
                     : statusBatch?.phase === "stopped" ? "已停止"
                   : statusBatch?.phase === "completed" ? "已完成"
-                  : statusBatch?.phase === "scan_complete" ? `扫描完成 · 已找到 ${statusBatch.found || 0} 条`
+                  : statusBatch?.phase === "scan_complete"
+                    ? (statusBatch.state?.step === "folders"
+                      ? `收藏目录已读取 · 共 ${statusBatch.state.folders?.length || 0} 项`
+                      : `扫描完成 · 已找到 ${statusBatch.found || 0} 条`)
                   : statusBatch?.phase === "partial" ? "部分完成"
                     : statusBatch?.items?.some((item) => item.status === "unknown") ? "结果待核对"
                       : batches.some((batch) => batch.phase === "paused" || batch.paused) ? "已暂停" : "有失败";
@@ -2574,7 +3072,8 @@
       ? (orbBatch?.created || 0) + (orbBatch?.reused || 0)
       : orbBatch?.processed || 0;
     const orbValue = scanning ? (activeBatch?.found || 0)
-      : orbBatch?.phase === "scan_complete" ? (orbBatch.found || 0)
+      : orbBatch?.phase === "scan_complete"
+        ? (orbBatch.state?.step === "folders" ? (orbBatch.state.folders?.length || 0) : (orbBatch.found || 0))
         : orbBatch ? `${terminalCount}/${orbBatch.total}` : "";
     const orbSymbol = completed ? "✓" : failed && !activeFailureCount ? "!" : "";
     sphere.innerHTML = `<span>${orbSymbol ? `<b class="account-import-progress__symbol" aria-hidden="true">${orbSymbol}</b>` : ""}${esc(orbValue)}</span>`;
@@ -2590,7 +3089,10 @@
           : batch.phase === "waiting_page" ? `等待下一页 · 已找到 ${batch.found || 0} 条 · ${elapsedLabel(batch.startedAt)}`
             : batch.phase === "session_unconfirmed" ? "登录状态暂无法确认"
               : batch.phase === "cancelled" ? "任务已取消"
-                : batch.phase === "scan_complete" ? `已找到 ${batch.found || 0} 条`
+                : batch.phase === "scan_complete"
+                  ? (batch.state?.step === "folders"
+                    ? `收藏目录已读取 · 共 ${batch.state.folders?.length || 0} 项`
+                    : `已找到 ${batch.found || 0} 条`)
                 : scanning ? `已找到 ${batch.found || 0} 条 · ${elapsedLabel(batch.startedAt)}`
                   : `已处理 ${batch.processed || 0} / ${batch.total || 0} 条 · ${elapsedLabel(batch.startedAt)}`;
         const status = batch.phase === "pausing" ? "正在暂停"
@@ -2613,9 +3115,11 @@
           <div class="account-import-progress__item" data-status="${esc(item.status)}">
             <strong>${esc(item.title)}</strong><span>${esc(item.url)}</span>
             <span>${accountImportItemLabels[item.status] || "待核对"}</span>
-            ${item.reason ? `<span>${esc(item.reason)}</span>` : ""}
+            ${item.importError
+              ? `<span title="${esc(item.importError.message || "")}">${esc(item.importError.label || item.importError.stage)}</span>`
+              : item.reason ? `<span>${esc(item.reason)}</span>` : ""}
             ${(item.history || []).map((reason) => `<span>此前失败：${esc(reason)}</span>`).join("")}
-            ${item.status === "unknown" && batch.items ? `<button class="btn btn--mini btn--outline" type="button" data-act="account-import-bili-reconcile" data-source="${esc(batch.source)}" data-candidate-id="${esc(item.candidateId)}" ${item.reconciling ? "disabled" : ""}>${item.reconciling ? "核对中" : "核对结果"}</button>` : ""}
+            ${item.status === "unknown" && batch.items ? `<button class="btn btn--mini btn--outline" type="button" data-act="account-import-reconcile" data-source="${esc(batch.source)}" data-candidate-id="${esc(item.candidateId)}" ${item.reconciling ? "disabled" : ""}>${item.reconciling ? "核对中" : "核对结果"}</button>` : ""}
           </div>`).join("");
         const unknownCount = (batch.items || []).filter((item) => item.status === "unknown").length;
         const terminal = ["completed", "failed", "stopped", "scan_expired", "cancelled"].includes(batch.phase)
@@ -2656,18 +3160,30 @@
     const sourceItem = item.sourceItem || item;
     let note;
     try {
-      const read = batch?.linkImport
+      const preReadNote = item.preReadNote;
+      delete item.preReadNote;
+      if (preReadNote?.inaccessible) return { inaccessible: true, reason: preReadNote.error.message };
+      if (preReadNote?.error) throw preReadNote.error;
+      const read = preReadNote || (batch?.linkImport
         ? await requestDesktopShell("xiaohongshu", "read_note_link", null, {
-          url: item.url, currentPage: item.currentPage,
-        }, { timeoutMs: 45000 })
+          operationId, url: item.url, currentPage: item.currentPage,
+        }, { timeoutMs: 45000, accepted: ["CONNECTED", "INACCESSIBLE"] })
         : await requestDesktopShell("xiaohongshu", "read_note", null, {
         operationId,
         url: item.url,
         scope: state.activeAlbumId ? "album" : "notes",
         albumId: state.activeAlbumId || null,
-      }, { timeoutMs: 45000 });
+      }, { timeoutMs: 45000, accepted: ["CONNECTED", "INACCESSIBLE"] }));
+      if (read.status === "INACCESSIBLE")
+        return { inaccessible: true, reason: read.message || "不可访问" };
       note = read.note || {};
-      if (!String(note.text || "").trim()) throw new Error("没有读到正文");
+      if (note.media_type === "video" && !String(note.video_url || "").trim()) {
+        throw new Error("无法读取小红书视频，请重试");
+      }
+      if (!String(note.text || "").trim()
+        && !String(note.video_url || "").trim()
+        && !(Array.isArray(note.image_urls) && note.image_urls.length)
+        && !String(note.thumbnail_url || "").trim()) throw new Error("正文与媒体均不可用");
       if (batch?.linkImport && note.title) item.title = note.title;
       if (typeof read.collectionRestored === "boolean") {
         traceXhsFavorites(operationId,
@@ -2683,7 +3199,8 @@
     }
     try {
       if (batch) batch.backendSubmitStarted = true;
-      const result = await post("/imports/local", {
+      item.submissionPayload = {
+        submission_item_id: xhsOperationId(),
         xiaohongshu_source: {
           url: batch?.linkImport ? note.url : item.url || note.url,
           title: note.title || item.title || "",
@@ -2692,13 +3209,18 @@
           thumbnail_url: note.thumbnail_url || item.thumbnail_url || null,
           image_urls: Array.isArray(note.image_urls) ? note.image_urls : [],
           video_url: note.video_url || null,
+          media_type: note.media_type || "unknown",
         },
         duplicate_action: "reuse",
         ...batch?.settings,
-      }, { "X-Xhs-Operation-Id": operationId });
+      };
+      const result = await post("/imports/local", item.submissionPayload, { "X-Xhs-Operation-Id": operationId });
+      delete item.submissionPayload;
       return result;
     } catch (error) {
-      if (batch) batch.backendSubmitUncertain = error.status !== 422;
+      const rejected = [404, 409, 422].includes(error.status);
+      if (rejected) delete item.submissionPayload;
+      if (batch) batch.backendSubmitUncertain = !rejected;
       item.importError = { stage: "本地导入失败", message: error.message };
       sourceItem.importError = item.importError;
       traceXhsFavorites(operationId, "import_failed", { noteId });
@@ -2710,7 +3232,8 @@
 
   async function submitAccountImport() {
     const state = S.accountImport;
-    if (!state || state.submitting || S.accountImportBatches.get(state.source)?.state.submitting) return;
+    if (!state || state.submitting || state.confirming
+      || S.accountImportBatches.get(state.source)?.state.submitting) return;
     if (state.rescanBatch) return toast("重扫结果已更新原批次，请从进度继续");
     const currentBatch = S.accountImportBatches.get(state.source);
     const canResume = state.source !== "xiaohongshu" && currentBatch?.state === state
@@ -2752,9 +3275,13 @@
           sourceItem.importError = null;
           renderAccountImportProgress();
           try {
-            const response = await post("/imports/bilibili/scans/confirm", {
+            item.submissionItemId ||= xhsOperationId();
+            item.submissionPayload = {
+              ...batch.settings,
               scan_id: batch.scanId, candidate_ids: [item.candidateId],
-            });
+              submission_item_id: item.submissionItemId,
+            };
+            const response = await post("/imports/bilibili/scans/confirm", item.submissionPayload);
             const accepted = Array.isArray(response?.accepted) ? response.accepted : [];
             const skipped = Array.isArray(response?.skipped)
               ? response.skipped.filter((url) => url === item.url) : [];
@@ -2775,18 +3302,18 @@
               item.status = "queued";
               sourceItem.duplicate_status = "queued";
               sourceItem.importError = null;
+              lockAccountImportCandidateRow(state, sourceItem);
               batch.created += 1;
               if (!batch.retryRun) batch.processed += 1;
               batch.nextIndex += 1;
-              state.selected.delete(item.key);
             } else if (skipped.length === 1) {
               item.status = "existing";
               sourceItem.duplicate_status = "existing";
               sourceItem.importError = null;
+              lockAccountImportCandidateRow(state, sourceItem);
               batch.reused += 1;
               if (!batch.retryRun) batch.processed += 1;
               batch.nextIndex += 1;
-              state.selected.delete(item.key);
             } else {
               item.status = "failed";
               item.reason = failed[0].reason || "导入失败";
@@ -2829,6 +3356,13 @@
               batch.phase = error.status === 429 || /rate.?limit|too_many_requests/.test(errorDetail) ? "platform_limit"
                 : /verification_required|captcha|risk_control|验证/.test(errorDetail) ? "needs_verification" : "needs_login";
               batch.reason = item.reason;
+            for (const remaining of activeItems.slice(batch.nextIndex + 1)) {
+              if (remaining.status === "pending") {
+                remaining.status = "not_submitted";
+                remaining.reason = item.reason;
+                remaining.sourceItem.duplicate_status = remaining.originalDuplicateStatus;
+              }
+            }
               break;
             } else {
               item.status = "unknown";
@@ -2854,7 +3388,7 @@
             break;
           }
           if (S.route === "tasks" && ["queued", "existing"].includes(item.status)) {
-            await syncJobsAfterMutation({ quiet: true });
+            void syncJobsAfterMutation({ quiet: true });
           }
         }
         if (batch.phase === "importing") batch.phase = batch.nextIndex >= activeItems.length
@@ -2867,7 +3401,7 @@
             }
           }
         }
-        if (batch.created + batch.reused) await syncJobsAfterMutation({ quiet: true });
+        if (batch.created + batch.reused) void syncJobsAfterMutation({ quiet: true });
       } catch (error) {
         batch.phase = "failed";
         batch.reason = error.message || "导入过程中发生错误";
@@ -2910,12 +3444,38 @@
       return;
     }
     if (isXhs) state.waveConfirmedCount = 0;
+    const selectionSnapshot = JSON.stringify(picked.map((item) => [
+      accountImportCandidateKey(state, item), item.url || "", item.title || "",
+    ]));
+    state.confirming = true;
+    renderAccountImport();
+    let settings;
+    try {
+      settings = await requestImportSettings({
+        showVision: !isXhs || picked.some((item) => item.type === "video"),
+      });
+    } finally {
+      state.confirming = false;
+      if (S.accountImport === state) renderAccountImport();
+    }
+    if (!settings) return;
+    const currentPicked = visibleAccountImportCandidates(state).filter((item) =>
+      item.selectable !== false && state.selected.has(accountImportCandidateKey(state, item))).reverse();
+    if (S.accountImport !== state || JSON.stringify(currentPicked.map((item) => [
+      accountImportCandidateKey(state, item), item.url || "", item.title || "",
+    ])) !== selectionSnapshot) {
+      return toast("链接已更改，请重新确认");
+    }
     const operationId = isXhs ? xhsOperationId() : null;
     const started = performance.now();
-    const batchItems = snapshotAccountImportItems(state, picked);
+    const batchItems = snapshotAccountImportItems(state, picked).map((item) => ({
+      ...item,
+      ...(isXhs ? {} : { submissionItemId: xhsOperationId() }),
+    }));
     if (isXhs) {
       const batch = {
         source: state.source, state, items: batchItems, nextIndex: 0,
+        settings: Object.freeze({ ...settings }),
         total: picked.length, processed: 0, created: 0, reused: 0, failures: [],
         phase: "importing", taskId: xhsOperationId(), runId: xhsOperationId(),
         operationId, scanTask: state.xhsScanTask || null, startedAt: Date.now(),
@@ -2938,138 +3498,49 @@
     if (prevBatch?.completedTimer) clearTimeout(prevBatch.completedTimer);
     const batch = {
       source: batchKey, state, items: batchItems, scanId: state.scanId,
+      settings: Object.freeze({ ...settings }), nextIndex: 0,
       total: picked.length, processed: 0, created: 0, reused: 0, failures: [],
       phase: "importing", startedAt: Date.now(),
     };
     S.accountImportBatches.set(batchKey, batch);
-    state.submitting = true;
-    let requestStarted = false;
-    let responseReceived = false;
+    trackUsage({ intake_account_scan_submit: 1 });
+    return runBilibiliBatch(batch);
+  }
+
+  async function reconcileXhsUnknown(candidateId) {
+    const batch = S.accountImportBatches.get("xiaohongshu");
+    const item = batch?.items?.find((entry) => entry.candidateId === candidateId && entry.status === "unknown");
+    if (!item || item.reconciling || !item.submissionPayload) return;
+    item.reconciling = true;
+    renderAccountImportProgress();
     try {
-      renderAccountImport();
-      renderAccountImportProgress();
-      const candidateIds = picked.map((item) => item.candidate_id || accountImportCandidateKey(state, item));
-      requestStarted = true;
-      const response = await post("/imports/bilibili/scans/confirm", {
-        scan_id: state.scanId,
-        candidate_ids: candidateIds,
+      const result = await post("/imports/local", item.submissionPayload, {
+        "X-Xhs-Operation-Id": batch.operationId,
       });
-      responseReceived = true;
-      const accepted = Array.isArray(response?.accepted) ? response.accepted : [];
-      const skippedSet = new Set(Array.isArray(response?.skipped) ? response.skipped : []);
-      const failedByUrl = new Map(
-        (Array.isArray(response?.failed) ? response.failed : [])
-          .filter((entry) => entry?.url)
-          .map((entry) => [entry.url, entry.reason || "导入失败"]),
-      );
-      const acceptedByUrl = new Map();
-      accepted.forEach((entry) => {
-        const url = entry?.job?.source_url || entry?.content?.source_url || "";
-        if (!url) return;
-        if (!acceptedByUrl.has(url)) acceptedByUrl.set(url, []);
-        acceptedByUrl.get(url).push(entry);
-      });
-      let unknownCount = 0;
-      for (const batchItem of batchItems) {
-        const item = batchItem.sourceItem;
-        const key = batchItem.key;
-        const url = batchItem.url;
-        const acceptedForUrl = acceptedByUrl.get(url) || [];
-        if (!acceptedForUrl.length && batchItems.length === 1 && accepted.length === 1) {
-          acceptedForUrl.push(accepted[0]);
+      if (S.accountImportBatches.get("xiaohongshu") !== batch) return;
+      delete item.submissionPayload;
+      const sourceItem = item.sourceItem || item;
+      item.status = result.reused ? "existing" : "queued";
+      if (result.reused) batch.reused += 1;
+      else batch.created += 1;
+      item.reason = "";
+      item.importError = null;
+      sourceItem.duplicate_status = item.status;
+      sourceItem.importError = null;
+      lockAccountImportCandidateRow(batch.state, sourceItem);
+      if (!batch.items.some((entry) => entry.status === "unknown")) {
+        batch.reason = "";
+        if (batch.items.every((entry) => ["queued", "existing", "failed", "inaccessible"].includes(entry.status))) {
+          batch.phase = batch.failures.length ? "partial" : "completed";
         }
-        const isSkipped = skippedSet.has(url);
-        const isFailed = failedByUrl.has(url);
-        const outcomeCount = acceptedForUrl.length + Number(isSkipped) + Number(isFailed);
-        if (outcomeCount === 1 && isFailed) {
-          const reason = failedByUrl.get(url);
-          item.duplicate_status = "failed";
-          item.importError = { stage: "导入失败", message: reason };
-          batchItem.status = "failed";
-          batchItem.reason = reason;
-          batch.failures.push({ candidateId: batchItem.candidateId, key, url, title: batchItem.title, message: reason });
-        } else if (outcomeCount === 1 && isSkipped) {
-          item.selectable = false;
-          item.duplicate_status = "existing";
-          item.importError = null;
-          batchItem.status = "existing";
-          batch.reused += 1;
-          state.selected.delete(key);
-        } else if (outcomeCount === 1 && acceptedForUrl.length === 1) {
-          item.selectable = false;
-          item.duplicate_status = "processing";
-          item.importError = null;
-          batchItem.status = "queued";
-          batch.created += 1;
-          state.selected.delete(key);
-        } else {
-          const message = "无法核对当前条目的入队结果";
-          item.duplicate_status = "unknown";
-          item.importError = { stage: "结果待核对", message };
-          batchItem.status = "unknown";
-          batchItem.reason = message;
-          const acceptedEntry = acceptedForUrl[0] || (accepted.length === 1 ? accepted[0] : null);
-          if (acceptedEntry?.job?.id) batchItem.uncertainJobId = String(acceptedEntry.job.id);
-          unknownCount += 1;
-        }
-        batch.processed += 1;
       }
-      batch.phase = unknownCount ? "failed" : batch.failures.length
-        ? (batch.created + batch.reused > 0 ? "partial" : "failed")
-        : "completed";
-      trackUsage({ intake_account_scan_submit: 1 });
-      if (accepted.length) await syncJobsAfterMutation({ quiet: true });
-      const parts = [`已入队 ${accepted.length} 条`];
-      if (skippedSet.size) parts.push(`复用 ${skippedSet.size} 条`);
-      if (failedByUrl.size) parts.push(`失败 ${failedByUrl.size} 条`);
-      if (unknownCount) parts.push(`待核对 ${unknownCount} 条`);
-      toast(parts.join(" · "));
+      syncXhsTaskStatus(batch, batch.phase, { reason: batch.reason });
+      await syncJobsAfterMutation({ quiet: true });
     } catch (error) {
-      batch.reason = error.message || "导入失败";
-      if (!responseReceived && requestStarted && error.detail === "scan_not_found") {
-        batch.phase = "scan_expired";
-        batch.reason = "扫描已过期，请重新扫描";
-        for (const item of batch.items) {
-          item.status = "not_submitted";
-          item.reason = batch.reason;
-          item.sourceItem.duplicate_status = item.originalDuplicateStatus;
-        }
-      } else if (!responseReceived && requestStarted && error.status === 429) {
-        batch.phase = "platform_limit";
-        batch.reason = "平台暂时限制，请稍后继续";
-        for (const item of batch.items) {
-          item.status = "not_submitted";
-          item.reason = batch.reason;
-          item.sourceItem.duplicate_status = item.originalDuplicateStatus;
-        }
-      } else if (!responseReceived && requestStarted && error.status === 422) {
-        batch.phase = "failed";
-        for (const item of batch.items) {
-          item.status = "failed";
-          item.reason = batch.reason;
-          item.sourceItem.duplicate_status = "failed";
-          item.sourceItem.importError = { stage: "导入失败", message: batch.reason };
-          batch.failures.push({ candidateId: item.candidateId, key: item.key, url: item.url, title: item.title, message: batch.reason });
-        }
-        batch.processed = batch.total;
-      } else if (!responseReceived && requestStarted) {
-        batch.phase = "failed";
-        batch.reason = "无法确认导入结果，请在进度详情中核对";
-        for (const item of batch.items) {
-          item.status = "unknown";
-          item.reason = batch.reason;
-          item.sourceItem.duplicate_status = "unknown";
-          item.sourceItem.importError = { stage: "结果待核对", message: batch.reason };
-        }
-        batch.processed = batch.total;
-      } else if (!responseReceived) {
-        batch.phase = "failed";
-      }
-      toast(batch.reason);
+      item.reason = `核对失败：${error.message}`;
     } finally {
-      state.submitting = false;
-      try { renderAccountImport(); } catch (_) { }
-      try { renderAccountImportProgress(); } catch (_) { }
+      item.reconciling = false;
+      renderAccountImportProgress();
     }
   }
 
@@ -3077,7 +3548,7 @@
     const batch = S.accountImportBatches.get(source);
     const item = batch?.items?.find((entry) => entry.candidateId === candidateId && entry.status === "unknown");
     if (!item || item.reconciling) return;
-    if (!item.uncertainJobId) {
+    if (!item.uncertainJobId && !item.submissionPayload?.submission_item_id) {
       item.reason = "未收到可核对的任务编号，结果仍待核对";
       renderAccountImportProgress();
       return;
@@ -3085,14 +3556,38 @@
     item.reconciling = true;
     renderAccountImportProgress();
     try {
-      const job = await api(`/jobs/${encodeURIComponent(item.uncertainJobId)}`);
+      let outcome, failure;
+      if (item.uncertainJobId) {
+        const job = await api(`/jobs/${encodeURIComponent(item.uncertainJobId)}`);
+        if (job.source_url === item.url && String(job.id) === item.uncertainJobId) outcome = "queued";
+      } else {
+        const result = await post("/imports/bilibili/scans/confirm", item.submissionPayload);
+        const accepted = result?.accepted || [];
+        const skipped = result?.skipped || [];
+        const failed = result?.failed || [];
+        if (accepted.length + skipped.length + failed.length === 1) {
+          if (accepted[0]?.job?.id) outcome = "queued";
+          else if (skipped[0] === item.url) outcome = "existing";
+          else if (failed[0]?.url === item.url) {
+            outcome = "failed";
+            failure = failed[0].reason || "导入失败";
+          }
+        }
+      }
       if (S.accountImportBatches.get(source) !== batch) return;
-      if (job.source_url === item.url && String(job.id) === item.uncertainJobId) {
-        item.status = "queued";
-        item.reason = "";
+      if (outcome) {
+        delete item.submissionPayload;
+        item.status = outcome;
+        item.reason = failure || "";
         item.sourceItem.duplicate_status = item.status;
-        item.sourceItem.importError = null;
-        batch.created += 1;
+        item.sourceItem.importError = failure ? { stage: "导入失败", message: failure } : null;
+        if (failure) {
+          batch.failures.push({ candidateId, key: item.key, url: item.url, title: item.title, message: failure });
+        } else {
+          lockAccountImportCandidateRow(batch.state, item.sourceItem);
+          if (outcome === "existing") batch.reused += 1;
+          else batch.created += 1;
+        }
         batch.reason = "";
         if (batch.items.every((entry) => ["queued", "existing", "failed"].includes(entry.status))) {
           batch.phase = batch.failures.length ? "failed" : "completed";
@@ -3204,6 +3699,18 @@
             batch.reason = "已关闭小红书窗口，当前任务已取消";
             break;
           }
+          if (result.inaccessible) {
+            item.status = "inaccessible";
+            item.reason = result.reason || "不可访问";
+            item.importError = { stage: "不可访问", label: "不可访问", message: item.reason };
+            sourceItem.importError = item.importError;
+            sourceItem.duplicate_status = item.originalDuplicateStatus;
+            batch.nextIndex += 1;
+            if (!batch.retryRun) batch.processed += 1;
+            renderAccountImport();
+            renderAccountImportProgress();
+            continue;
+          }
           traceXhsFavorites(batch.operationId, result.reused ? "reused" : "created", {
             noteId: item.id || xhsNoteId(item.url), jobId: result.job.id,
           });
@@ -3220,7 +3727,7 @@
           item.reason = "";
           item.importError = null;
           sourceItem.importError = null;
-          state.selected.delete(id);
+          lockAccountImportCandidateRow(state, sourceItem);
           batch.nextIndex += 1;
           if (!batch.retryRun) batch.processed += 1;
         } catch (error) {
@@ -3233,14 +3740,31 @@
           const phoneQrPrompt = error.status === "PHONE_QR_PROMPT" || error.observation === "phone_qr_prompt";
           const needsVerification = phoneQrPrompt || ["VERIFY_REQUIRED", "RISK_CONTROLLED"].includes(error.status)
             || /verify_required|risk_controlled|verification_required|captcha/.test(errorDetail);
-          const needsLogin = error.status === 401 || error.status === "LOGIN_REQUIRED" || /not_connected|login_required|session_expired/.test(errorDetail);
+          const needsLogin = error.status === 401
+            || ["LOGIN_REQUIRED", "NOT_CONNECTED", "EXPIRED"].includes(error.status)
+            || /not_connected|login_required|session_expired/.test(errorDetail);
           const platformLimit = [412, 429, "PLATFORM_LIMIT"].includes(error.status) || /rate.?limit|too_many_requests/.test(errorDetail);
           const needsIntervention = needsVerification || needsLogin || platformLimit;
           if (batch.linkImport && needsIntervention) item.currentPage = false;
           const uncertain = Boolean(batch.backendSubmitUncertain);
+          const isXhsReadFailure = batch.source === "xiaohongshu"
+            && item.importError?.stage === "笔记读取失败" && !needsIntervention && !uncertain;
+          const readFailureLabels = {
+            card_not_found: "未找到卡片",
+            scope_invalid: "收藏范围失效",
+            body_empty: "未读到正文",
+            bridge_timeout: "读取超时",
+          };
+          const label = isXhsReadFailure
+            ? readFailureLabels[error.observation] || "笔记读取失败"
+            : null;
           item.status = needsIntervention ? "pending" : uncertain ? "unknown" : "failed";
           item.reason = error.message || (uncertain ? "无法确认导入结果" : "导入失败");
-          item.importError = { stage: needsVerification ? "需要验证" : needsLogin ? "需要登录" : platformLimit ? "平台限制" : uncertain ? "结果待核对" : item.importError?.stage || "导入失败", message: item.reason };
+          item.importError = {
+            stage: needsVerification ? "需要验证" : needsLogin ? "需要登录" : platformLimit ? "平台限制" : uncertain ? "结果待核对" : item.importError?.stage || "导入失败",
+            message: item.reason,
+            ...(label ? { label } : {}),
+          };
           sourceItem.importError = item.importError;
           const failure = { candidateId: item.candidateId, url: item.url, title, message: item.reason };
           if (batch.stopRequested) {
@@ -3318,7 +3842,7 @@
           if (!batch.retryRun) batch.processed += 1;
           if (batch.consecutiveReadFailures >= 3) {
             batch.phase = "consecutive_failures";
-            batch.reason = "已连续 3 条未读到正文";
+            batch.reason = "已连续 3 条读取失败";
             batch.pauseRequested = true;
             batch.interventionObservation = "consecutive_failures";
             showXhsImportReminder(batch, "consecutive_failures");
@@ -3513,7 +4037,7 @@
         ];
       } else {
         title = "连续读取失败，已暂停";
-        body = `已连续 3 条未读到正文（${done}/${total}），收藏链接令牌可能已失效。${repeated}`;
+        body = `已连续 3 条读取失败（${done}/${total}），收藏链接令牌可能已失效。${repeated}`;
         actions = [
           `<button class="btn btn--primary" type="button" data-act="account-import-rescan" data-source="xiaohongshu">重新扫描收藏</button>`,
           `<button class="btn btn--outline" type="button" data-act="account-import-intervention-next">继续尝试下一条</button>`,
@@ -3558,7 +4082,8 @@
         const item = (batch.retryItems || batch.items)[batch.nextIndex];
         if (!item) throw new Error("当前批次已无待导入条目");
         await requestDesktopShell("xiaohongshu", "read_note_link", null,
-          { url: item.url, verifyRecovery: true }, { accepted: ["CONNECTED"], timeoutMs: 45000 });
+          { url: item.url, verifyRecovery: true, operationId: batch.operationId },
+          { accepted: ["CONNECTED"], timeoutMs: 45000 });
       } else if (kind === "needs_login") {
         const checked = await checkXhsConnection();
         if (checked.status !== "CONNECTED") throw new Error(checked.message || "小红书登录状态暂无法确认");
@@ -3734,6 +4259,16 @@
     "job-pause", "job-resume", "job-retry", "job-start", "job-delete",
     "job-group-pause", "job-group-delete",
   ]);
+  function syncJobsMutatingButtonsDisabled() {
+    const busy = S.jobsRefreshing || jobsBatchBusy;
+    $$("#jobs-list [data-act]").forEach((button) => {
+      const action = button.dataset.act;
+      if (!JOB_MUTATING_ACTS.has(action)) return;
+      const jobId = button.dataset.jobId;
+      button.disabled = Boolean(busy || (jobId && jobActionsInFlight.has(jobId))
+        || (!jobId && jobGroupBusyAction));
+    });
+  }
 
   function jobState(job) {
     // execution_state 是后端算好的用户可见状态：被抢占让出执行权的任务虽然存
@@ -3750,7 +4285,7 @@
     /* 队列已认领但还没进第一阶段的任务仍是 queued，接口按 state 报 waiting。
        补上队列的认领事实，顶部才不会出现「排队中」的真空帧。 */
     if (key === "waiting" && S.queue && S.queue.active_job_id === job.id) key = "running";
-    let action = "查看结果", act = "job-open";
+    let action = "查看笔记", act = "job-open";
     if (key === "running" || key === "switching") { action = "暂停"; act = "job-pause"; }
     /* 11-18c R2：排队中 = 系统会自己接手（点它是插队抢占），已暂停 = 必须人点才走。 */
     else if (key === "waiting") { action = "插队"; act = "job-start"; }
@@ -4035,6 +4570,30 @@
     return Number.isFinite(position) && position > 0 && total > 0
       ? `排队 第${position}/共${total}` : "等待前序任务结束";
   }
+  function jobVisionBadge(job) {
+    const labels = {
+      queued: "画面识别排队中",
+      running: "画面识别中",
+      reused: "已复用画面识别",
+      completed: "画面识别完成",
+      skipped: "画面识别已跳过",
+      skipped_oversize: "视频超限已跳过画面识别",
+      timeout_skipped: "画面识别超时已跳过",
+      failed: "画面识别失败",
+      unavailable: "没有可用画面，请重新导入",
+    };
+    const warnings = xhsVideoMaterialWarnings(job.xhs_video_material);
+    const label = warnings.vision || labels[job.vision_status];
+    return [label, warnings.asr].filter(Boolean).map((text) =>
+      `<span class="job-card__vision" data-vision="${esc(job.vision_status || "")}">${text}</span>`
+    ).join("");
+  }
+  function xhsVideoMaterialWarnings(material) {
+    if (!material || material.video_status === "failed") return {};
+    const vision = { unavailable: "没有可用画面，请重新导入", failed: "画面识别失败" }[material.vision_status];
+    const asr = { failed: "口播转写失败", unavailable: "口播转写不可用" }[material.asr_status];
+    return { vision, asr };
+  }
   function jobCover(job, cornerText) {
     return coverHtml({ id: job.content_id, platform: jobPlatform(job), title: job.content_title, thumbnail_url: job.thumbnail_url }, false, cornerText);
   }
@@ -4053,6 +4612,7 @@
     const draggable = !queueMoveBusy && !options.child && options.zone === 0 && state.key === "waiting";
     /* 11-18 R2：排队只在按下阶段、展开之后出现，接在状态行右侧而非进度轴中央。 */
     const queueBadge = expanded && state.key === "waiting" ? jobQueueBadge(job) : "";
+    const visionBadge = jobVisionBadge(job);
     const stageLabel = expanded ? "收起阶段" : "展开阶段";
     return `<div class="job-card ${options.child ? "job-card--child" : ""} ${selected ? "is-selected" : ""}" data-job-row="${esc(job.id)}"${draggable ? ` draggable="true" data-drag-job="${esc(job.id)}"` : ""} role="listitem">
       <input class="job-card__pick" type="checkbox" data-job-pick="${esc(job.id)}" ${selected ? "checked" : ""} aria-label="选择任务" />
@@ -4064,13 +4624,14 @@
           <span class="job-state" data-state="${state.key}" aria-label="任务状态：${state.label}">${state.label}</span>
           ${stage && state.key !== "completed" ? `<span class="job-card__stage">${esc(stage)}</span>` : ""}
           ${queueBadge ? `<span class="job-card__queue">${esc(queueBadge)}</span>` : ""}
+          ${visionBadge}
         </div>
         ${failure ? `<div class="job-card__failure" title="${esc(failure.text)}">${esc(failure.text)}</div>` : ""}
         ${failure && job.recovery_action === "settings" ? `<button class="link-btn link-btn--primary" type="button" data-act="job-settings" data-section="${failure.stageKey === "archive" || job.failure_type === "archive_write_failed" ? "storage" : failure.stageKey === "transcription" || String(job.failure_type).startsWith("asr_") ? "asr" : "model"}">前往设置</button>` : ""}
       </div></div>
       <button class="link-btn job-stage-toggle" type="button" data-act="job-stage" data-job-id="${esc(job.id)}" aria-expanded="${expanded}" aria-label="${stageLabel}" title="${stageLabel}"><svg class="ico"><use href="#i-${expanded ? "down" : "chev-right"}"/></svg></button>
       <button class="btn btn--quiet" type="button" data-act="${state.act}" data-job-id="${esc(job.id)}"${actionDisabled ? " disabled" : ""}>${esc(pendingAction || state.action)}</button>
-      ${S.jobEditMode ? "" : `<button class="link-btn" type="button" data-act="job-delete" data-job-id="${esc(job.id)}"${actionDisabled ? " disabled" : ""}>${pendingAction || "删除"}</button>`}
+      ${S.jobEditMode ? "" : `<button class="link-btn job-del-btn" type="button" data-act="job-delete" data-job-id="${esc(job.id)}" aria-label="删除" title="删除"${actionDisabled ? " disabled" : ""}>${pendingAction ? esc(pendingAction) : '<svg class="ico"><use href="#i-trash"/></svg>'}</button>`}
       ${expanded ? jobStagesHtml(job) : ""}
     </div>`;
   }
@@ -4118,10 +4679,21 @@
     jobsWatchTimer = setTimeout(jobsWatchTick, 4000);
   }
   function jobsSignature() {
-    const states = (S.jobs || []).map((job) => `${job.id}:${job.state}:${job.progress}:${job.checkpoint}:${job.error_code}`).join("|");
+    const states = (S.jobs || []).map((job) => [
+      job.id, job.state, job.execution_state, job.status, job.progress, job.checkpoint,
+      job.error_code, job.error_message, job.error_ref,
+      job.failure_type, job.failure_reason, job.failure_suggestion, job.failure_stage,
+      job.recovery_action, job.recovery_suggestion,
+      job.title, job.content_title, job.content_platform, job.thumbnail_url,
+      job.content_id, job.source_url, job.archive_path, job.created_at, job.content_created_at,
+      job.updated_at, job.queue_position, job.asr_skipped, job.asr_skipped_reason,
+      job.stage_results, job.embedded_state || job.embedding_status,
+      job.collection_id, job.collection_title, job.collection_total,
+      job.batch_id, job.batch_name, job.batch_item_number, job.batch_total,
+    ]);
     const queue = ((S.queue && Array.isArray(S.queue.items)) ? S.queue.items : [])
-      .map((item) => item.job_id).join(",");
-    return `${states}#${queue}`;
+      .map((item) => [item.job_id, item.queue_position]);
+    return JSON.stringify([states, S.queue?.active_job_id || null, queue]);
   }
   async function jobsWatchTick() {
     jobsWatchTimer = null;
@@ -4168,17 +4740,29 @@
     lastGroupOrder = new Map(groups.map((group, index) => [group.key, index]));
     const totalJobs = groups.reduce((sum, group) => sum + group.jobs.length, 0);
     $("#jobs-total").textContent = `共 ${totalJobs} 项`;
+    {
+      const savedFilter = S.jobFilter;
+      const counts = { all: 0, running: 0, incomplete: 0, completed: 0 };
+      const labels = { all: "全部", running: "进行中", incomplete: "待处理", completed: "已完成" };
+      for (const key of Object.keys(counts)) {
+        S.jobFilter = key;
+        counts[key] = jobCollections().reduce((sum, group) => sum + group.jobs.length, 0);
+      }
+      S.jobFilter = savedFilter;
+      $$("[data-job-filter]").forEach((btn) => {
+        const key = btn.dataset.jobFilter;
+        if (labels[key]) {
+          btn.textContent = counts[key] > 0 ? `${labels[key]} ${counts[key]}` : labels[key];
+        }
+      });
+    }
     // C5：常驻复选框 DOM，编辑态由 #jobs-list.is-editing 切换显隐（默认零占位）。
     list.classList.toggle("is-editing", S.jobEditMode);
     list.innerHTML = groups.length ? groups.map((group) =>
       (group.isCollection ? collectionRowHtml(group) : jobRowHtml(group.jobs[0], { zone: group.zone }))).join("")
       : `<div class="card" style="color:var(--ink-3)">当前筛选下没有任务</div>`;
     /* 11-21 R1（v2）：批量操作未走完时，重绘出来的行内按钮同样保持禁用。 */
-    if (jobsBatchBusy || S.jobsRefreshing) {
-      $$("#jobs-list [data-act]", list).forEach((button) => {
-        if (JOB_MUTATING_ACTS.has(button.dataset.act)) button.disabled = true;
-      });
-    }
+    syncJobsMutatingButtonsDisabled();
     // R10：父集半选由 DOM 属性表达，重绘后按已选状态回填。
     $$("[data-job-group]", list).forEach((box) => {
       const group = groups.find((item) => item.key === box.dataset.jobGroup);
@@ -4210,6 +4794,127 @@
       selectAll.textContent = allPicked ? "取消全选" : "全选";
       selectAll.disabled = visible.length === 0;
     }
+  }
+  function syncJobRowStage(jobId) {
+    const list = $("#jobs-list");
+    const row = $(`[data-job-row="${CSS.escape(jobId)}"]`, list);
+    const job = (S.jobs || []).find((item) => item.id === jobId);
+    if (!row || !job) return;
+    const expanded = expandedJobs.has(jobId);
+    const toggle = $(`[data-act="job-stage"]`, row);
+    if (toggle) {
+      const stageLabel = expanded ? "收起阶段" : "展开阶段";
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.setAttribute("aria-label", stageLabel);
+      toggle.title = stageLabel;
+      const use = $("svg use", toggle);
+      if (use) use.setAttribute("href", `#i-${expanded ? "down" : "chev-right"}`);
+    }
+    const meta = $(".job-card__meta", row);
+    if (meta) {
+      const queueBadge = expanded && jobState(job).key === "waiting" ? jobQueueBadge(job) : "";
+      const existingQueue = $(".job-card__queue", meta);
+      if (queueBadge) {
+        if (existingQueue) existingQueue.textContent = queueBadge;
+        else meta.insertAdjacentHTML("beforeend", `<span class="job-card__queue">${esc(queueBadge)}</span>`);
+      } else if (existingQueue) {
+        existingQueue.remove();
+      }
+    }
+    Array.from(row.children || []).forEach((el) => {
+      if (el.classList?.contains("job-stages")) el.remove();
+    });
+    if (expanded) row.insertAdjacentHTML("beforeend", jobStagesHtml(job));
+  }
+  function syncJobCollectionGroup(groupKey) {
+    const list = $("#jobs-list");
+    const box = $(`[data-job-group="${CSS.escape(groupKey)}"]`, list);
+    const head = box?.closest?.(".job-card--group");
+    const group = jobCollections().find((item) => item.key === groupKey);
+    if (!head || !group) return renderJobs();
+    const expanded = expandedCollections.has(group.key);
+    const expandBtn = $(`[data-act="job-expand"]`, head);
+    if (expandBtn) {
+      expandBtn.setAttribute("aria-expanded", String(expanded));
+      expandBtn.setAttribute("aria-label", expanded ? "收起视频集" : "展开视频集");
+      const use = $("svg use", expandBtn);
+      if (use) use.setAttribute("href", `#i-${expanded ? "down" : "chev-right"}`);
+    }
+    const next = head.nextElementSibling;
+    const hasChildren = Boolean(next && next.classList?.contains("job-children"));
+    if (!expanded) {
+      if (hasChildren) next.remove();
+      return;
+    }
+    const limit = jobViewLimit.get(group.key) || JOB_PAGE_SIZE;
+    const shown = group.jobs.slice(0, limit);
+    const childrenHtml = shown.map((job) => jobRowHtml(job, { child: true, index: group.orderOf(job) })).join("");
+    const moreHtml = group.jobs.length > shown.length
+      ? `<button class="job-more" type="button" data-act="job-expand-more" data-group-key="${esc(group.key)}">继续展开</button>`
+      : "";
+    if (hasChildren) next.innerHTML = `${childrenHtml}${moreHtml}`;
+    else head.insertAdjacentHTML("afterend", `<div class="job-children">${childrenHtml}${moreHtml}</div>`);
+    syncJobsMutatingButtonsDisabled();
+  }
+  function syncJobsSelectionUi() {
+    const list = $("#jobs-list");
+    if (!list) return;
+    list.classList.toggle("is-editing", S.jobEditMode);
+    $$("[data-job-pick]", list).forEach((box) => {
+      const id = box.dataset.jobPick;
+      const selected = S.selectedJobs.has(id);
+      box.checked = selected;
+      box.closest(".job-card")?.classList.toggle("is-selected", selected);
+    });
+    const groups = jobCollections();
+    $$("[data-job-group]", list).forEach((box) => {
+      const group = groups.find((item) => item.key === box.dataset.jobGroup);
+      if (!group) return;
+      const picked = group.jobs.filter((job) => S.selectedJobs.has(job.id)).length;
+      const everySelected = picked === group.jobs.length;
+      box.checked = everySelected;
+      box.indeterminate = picked > 0 && picked < group.jobs.length;
+      box.dataset.groupState = picked > 0 && !everySelected ? "some" : "all";
+      box.closest(".job-card--group")?.classList.toggle("is-selected", everySelected);
+    });
+    renderJobsToolbar();
+  }
+  function syncJobRowPending(jobId) {
+    const list = $("#jobs-list");
+    const row = $(`[data-job-row="${CSS.escape(jobId)}"]`, list);
+    const job = (S.jobs || []).find((item) => item.id === jobId);
+    if (!row || !job) return;
+    const state = jobState(job);
+    const pendingAction = jobActionsInFlight.get(jobId);
+    const actionBtn = $(`[data-act="${state.act}"]`, row);
+    if (actionBtn) actionBtn.textContent = pendingAction || state.action;
+    const delBtn = $(`[data-act="job-delete"]`, row);
+    if (delBtn) {
+      delBtn.innerHTML = pendingAction ? esc(pendingAction) : '<svg class="ico"><use href="#i-trash"/></svg>';
+    }
+    const embedBtn = $(`[data-act="job-embedding-retry"]`, row);
+    if (embedBtn) {
+      embedBtn.disabled = Boolean(pendingAction || jobsBatchBusy);
+      embedBtn.textContent = pendingAction === "提交中…" ? "提交中…" : "重试嵌入";
+    }
+    syncJobsMutatingButtonsDisabled();
+  }
+  function syncJobGroupPending(groupKey) {
+    const list = $("#jobs-list");
+    const box = $(`[data-job-group="${CSS.escape(groupKey)}"]`, list);
+    const head = box?.closest?.(".job-card--group");
+    if (!head) return;
+    const pauseBtn = $(`[data-act="job-group-pause"]`, head);
+    if (pauseBtn) {
+      pauseBtn.textContent = jobGroupBusyAction?.key === groupKey && jobGroupBusyAction.action === "pause"
+        ? "暂停中…" : "暂停整集";
+    }
+    const delBtn = $(`[data-act="job-group-delete"]`, head);
+    if (delBtn) {
+      delBtn.textContent = jobGroupBusyAction?.key === groupKey && jobGroupBusyAction.action === "delete"
+        ? "删除中…" : "删除整集";
+    }
+    syncJobsMutatingButtonsDisabled();
   }
   /* 11-22 R2/R3：唯一删除路径——批量删除与「舍弃」共用，复用现成 cancel+DELETE
      两端点，不新增接口。终态直接 DELETE；paused→cancel→DELETE；
@@ -4263,7 +4968,7 @@
     if (jobActionsInFlight.has(jobId)) return;
     const activeBefore = S.queue?.active_job_id || null;
     jobActionsInFlight.set(jobId, pendingLabel);
-    renderJobs();
+    syncJobRowPending(jobId);
     try {
       const result = await request();
       const refreshed = await syncJobsAfterMutation({ quiet: true });
@@ -4275,7 +4980,7 @@
       toast(error.message);
     } finally {
       jobActionsInFlight.delete(jobId);
-      renderJobs();
+      syncJobRowPending(jobId);
     }
   }
 
@@ -4565,37 +5270,45 @@
       jobEvents.delete(jobId);
       toast(`读取阶段失败：${error.message}`);
     }
-    renderJobs();
+    syncJobRowStage(jobId);
   }
 
   /* ------------------------- 图三：知识库 ------------------------- */
   function libraryEntries() {
     const query = S.libQuery.trim().toLowerCase();
     const ctx = {
-      tagIds: S.activeTagIds, folderIds: S.activeFolderIds, filters: S.libFilters,
-      mode: S.libMode, modeKind: S.libModeKind, modeTargetId: S.libModeTargetId,
+      domainIds: S.activeDomainIds, tagIds: S.activeTagIds,
+      purposeCodes: S.activePurposeCodes, starredOnly: S.starredOnly, filters: S.libFilters,
     };
     return S.history.filter((entry) => {
       const content = contentOf(entry);
       if (!contentMatchesFilters(content, ctx)) return false;
       if (!query) return true;
-      return [content.title, content.author, content.introduction, ...(content.tag_names || [])]
+      if (S.libSearchRemoteQuery === query && S.libSearchRemoteIds?.has(content.id)) return true;
+      return [content.title, content.author, content.introduction,
+        ...(content.domain_names || []), ...(content.tag_names || [])]
         .filter(Boolean).some((value) => String(value).toLowerCase().includes(query));
     });
   }
   /* 11-23：结构化筛选的唯一实现——知识库列表与详情左栏共用，保证类内 OR、类间 AND 的口径一致。 */
   function contentMatchesFilters(content, ctx) {
     const f = ctx.filters || {};
+    const domainIds = ctx.domainIds || [];
     const tagIds = ctx.tagIds || [];
-    const folderIds = ctx.folderIds || [];
+    const purposeCodes = ctx.purposeCodes || [];
     const isTextLike = ["article", "image", "pdf"].includes(content.kind);
     const bounds = { short: [0, 300], medium: [300, 900], long: [900, 1800], xl: [1800, Infinity] };
+    const matchesSelectedValues = (selected, values) => !selected.length
+      || (selected.includes("other") && !values.length)
+      || selected.some((id) => id !== "other" && values.includes(id));
+    if (ctx.starredOnly && !content.starred) return false;
     if (ctx.mode === "remove") {
-      const ids = ctx.modeKind === "tag" ? content.tag_ids || [] : content.favorite_folder_ids || [];
+      const ids = ctx.modeKind === "tag" ? content.tag_ids || [] : [];
       if (!ids.includes(ctx.modeTargetId)) return false;
     } else {
-      if (tagIds.length && !tagIds.some((id) => (content.tag_ids || []).includes(id))) return false;
-      if (folderIds.length && !folderIds.some((id) => (content.favorite_folder_ids || []).includes(id))) return false;
+      if (!matchesSelectedValues(domainIds, content.domain_ids || [])) return false;
+      if (!matchesSelectedValues(tagIds, content.tag_ids || [])) return false;
+      if (!matchesSelectedValues(purposeCodes, content.purposes || [])) return false;
     }
     if (f.platform && content.platform !== f.platform) return false;
     if (f.kind === "article" && !isTextLike) return false;
@@ -4611,14 +5324,18 @@
     }
     return true;
   }
-  /* 11-23：进入详情时冻结当时的筛选条件；左栏只看这个快照，与知识库后续改动解耦。 */
+  /* 11-23：进入详情时冻结当时的筛选条件与有序内容 ID 快照；左栏与上下条按快照驱动，详情改属性不立刻移出。 */
   function currentQuickContext() {
     const filters = S.libFilters;
-    const active = S.activeTagIds.length || S.activeFolderIds.length ||
-      Object.keys(filters).some((key) => filters[key]);
+    const ids = visibleLibraryContentIds();
+    const active = S.activeDomainIds.length || S.activeTagIds.length || S.activePurposeCodes.length
+      || S.starredOnly || Boolean(S.libSearch?.trim()) || Boolean(S.libCollection)
+      || Object.keys(filters).some((key) => filters[key]);
     return active ? {
-      tagIds: [...S.activeTagIds], folderIds: [...S.activeFolderIds], filters: { ...filters },
-    } : null;
+      ids,
+      domainIds: [...S.activeDomainIds], tagIds: [...S.activeTagIds],
+      purposeCodes: [...S.activePurposeCodes], starredOnly: S.starredOnly, filters: { ...filters },
+    } : { ids };
   }
   /* R4：合集归属与归档资格来自该内容最新的成功任务；失败重试不覆盖已保存的笔记归属。 */
   function archivedJobByContent() {
@@ -4677,15 +5394,10 @@
     });
     return { collections, singles };
   }
-  function currentSingleGroup() {
-    if (S.activeTagIds.length === 1 && S.activeFolderIds.length === 0) {
-      return { kind: "tag", id: S.activeTagIds[0] };
-    }
-    if (S.activeFolderIds.length === 1 && S.activeTagIds.length === 0) {
-      return { kind: "folder", id: S.activeFolderIds[0] };
-    }
-    return null;
-  }
+  const PURPOSE_OPTIONS = [
+    { id: "inspiration", name: "灵感" }, { id: "knowledge", name: "知识" },
+    { id: "tool", name: "工具" }, { id: "temporary", name: "临时" },
+  ];
   function visibleLibraryContentIds() {
     const groups = libraryGroups();
     return Array.from(new Set([
@@ -4693,151 +5405,237 @@
       ...groups.singles.map((item) => idOf(item.entry)),
     ]));
   }
-  function openGroupPick(mode, contentIds) {
-    const content = contentOf(S.history.find((entry) => idOf(entry) === contentIds[0]) || {});
+  function syncContentStarButtons(contentId) {
+    const starred = contentOf(S.historyById.get(contentId)).starred === true;
+    const label = starred ? "取消星标" : "设为星标";
+    const selector = `[data-act="tile-star"][data-content-id="${CSS.escape(contentId)}"], [data-act="doc-star"][data-content-id="${CSS.escape(contentId)}"]`;
+    $$(selector).forEach((button) => {
+      button.disabled = S.starBusyIds.has(contentId);
+      button.classList.toggle("is-starred", starred);
+      button.textContent = starred ? "★" : "☆";
+      button.setAttribute("aria-label", label);
+      button.setAttribute("aria-pressed", String(starred));
+      button.dataset.tip = label;
+      button.title = label;
+    });
+  }
+  async function toggleContentStar(contentId) {
+    if (!contentId || S.starBusyIds.has(contentId)) return;
+    const current = contentOf(S.historyById.get(contentId)).starred === true;
+    S.starBusyIds.add(contentId);
+    syncContentStarButtons(contentId);
+    let changed = false;
+    try {
+      const updated = await patch(`/contents/${encodeURIComponent(contentId)}`, { starred: !current });
+      const content = patchContentInMemory(contentId, updated);
+      if (S.contentId === contentId && S.content) Object.assign(S.content, content);
+      changed = content.starred !== current;
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      S.starBusyIds.delete(contentId);
+      if (S.route === "library" && S.starredOnly && changed) renderLibrary();
+      else {
+        syncContentStarButtons(contentId);
+        if (S.route === "content") syncQuickItemStar(contentId);
+      }
+    }
+  }
+  async function toggleContentPurpose(contentId, purposeId, button) {
+    if (!contentId || !purposeId || S.purposeBusyIds.has(contentId)) return;
+    const current = Array.isArray(contentOf(S.historyById.get(contentId)).purposes)
+      ? contentOf(S.historyById.get(contentId)).purposes : [];
+    const next = current.includes(purposeId)
+      ? current.filter((id) => id !== purposeId)
+      : [...current, purposeId];
+    S.purposeBusyIds.add(contentId);
+    if (button) button.disabled = true;
+    try {
+      const updated = await patch(`/contents/${encodeURIComponent(contentId)}`, { purposes: next });
+      const content = patchContentInMemory(contentId, updated);
+      if (S.contentId === contentId && S.content) Object.assign(S.content, content);
+      const selected = (content.purposes || []).includes(purposeId);
+      if (button) {
+        button.classList.toggle("is-selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      }
+      if (S.route === "library") renderLibrary();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      S.purposeBusyIds.delete(contentId);
+      if (button) button.disabled = false;
+    }
+  }
+  const GROUP_PICK_FIELDS = { domain: "domain_ids", tag: "tag_ids", purpose: "purposes" };
+  function groupPickCounts(contentIds) {
+    const counts = { domain: new Map(), tag: new Map(), purpose: new Map() };
+    for (const id of contentIds) {
+      const content = contentOf(S.historyById.get(id));
+      for (const [kind, field] of Object.entries(GROUP_PICK_FIELDS)) {
+        for (const value of content[field] || []) {
+          counts[kind].set(value, (counts[kind].get(value) || 0) + 1);
+        }
+      }
+    }
+    return counts;
+  }
+  function openGroupPick(contentIds, options = {}) {
+    const scope = options.scope === "purpose" || options.scope === "group" ? options.scope : "all";
+    const allowedKinds = scope === "purpose"
+      ? ["purpose"]
+      : scope === "group" ? ["tag", "domain"] : ["purpose", "tag", "domain"];
+    const kind = allowedKinds.includes(options.kind) ? options.kind : allowedKinds[0];
     S.groupPick = {
-      mode,
-      contentIds: [...contentIds],
-      kind: "folder",
-      folderIds: new Set(mode === "sync" ? content.favorite_folder_ids || [] : []),
-      tagIds: new Set(mode === "sync" ? content.tag_ids || [] : []),
+      contentIds: [...contentIds], failures: [], scope, allowedKinds, kind, counts: groupPickCounts(contentIds),
+      changes: { domain: new Map(), tag: new Map(), purpose: new Map() },
+      resetDomains: false, newTag: "",
     };
     renderGroupPickModal();
   }
   function closeGroupPickModal() {
+    if (S.groupPickSubmitting) return;
     S.groupPick = null;
     $("#group-pick-modal").hidden = true;
+  }
+  function renderBatchFailures(failures) {
+    return failures.map(({ id, reason }) => {
+      const title = contentOf(S.historyById.get(id)).title || id;
+      const message = {
+        content_not_found: "内容不存在",
+        tag_not_found: "所选标签不存在",
+        domain_ids_invalid: "单条内容最多设置 5 个领域",
+      }[reason] || reason || "请求失败";
+      return `<div class="group-pick__row"><span>${esc(title)} · ${esc(message)}</span></div>`;
+    }).join("");
   }
   function renderGroupPickModal() {
     const state = S.groupPick;
     const modal = $("#group-pick-modal");
     modal.hidden = !state;
     if (!state) return;
-    const appendMode = state.mode === "append";
-    $("#group-pick-title").textContent = appendMode ? "复制到" : "选择分组";
-    const groups = state.kind === "tag" ? S.tags : S.folders.filter((folder) => !folder.is_system);
-    const selected = state.kind === "tag" ? state.tagIds : state.folderIds;
-    const counts = new Map(groups.map((group) => [group.id, 0]));
-    if (appendMode) {
-      state.contentIds.forEach((id) => {
-        const content = contentOf(S.history.find((entry) => idOf(entry) === id) || {});
-        const ids = state.kind === "tag" ? content.tag_ids || [] : content.favorite_folder_ids || [];
-        ids.forEach((groupId) => counts.set(groupId, (counts.get(groupId) || 0) + 1));
-      });
-    }
-    $("#group-pick-list").innerHTML = groups.length
-      ? groups.map((group) => {
-        const existingCount = counts.get(group.id) || 0;
-        return `<label class="group-pick__row"><input type="checkbox" data-group-pick-id="${esc(group.id)}" ${selected.has(group.id) ? "checked" : ""} />
-          <span>${esc(group.name)}</span>${appendMode && existingCount ? `<small>已有 ${existingCount} 条</small>` : ""}</label>`;
-      }).join("")
-      : '<div class="group-pick__row"><span>暂无分组</span></div>';
+    $("#group-pick-title").textContent = state.scope === "purpose"
+      ? (state.contentIds.length === 1 ? "选择用处" : "批量选择用处")
+      : (state.contentIds.length === 1 ? "编辑分组" : "批量编辑");
+    const groups = state.kind === "domain" ? (S.topics || [])
+      : state.kind === "tag" ? (S.tags || []) : PURPOSE_OPTIONS;
+    const changes = state.changes[state.kind];
+    const counts = state.counts[state.kind];
+    const list = $("#group-pick-list");
+    const scroll = list.scrollTop;
+    const busy = S.groupPickSubmitting;
+    const resetting = state.kind === "domain" && state.resetDomains;
+    const failures = $("#group-pick-failures");
+    failures.hidden = !state.failures.length;
+    failures.innerHTML = renderBatchFailures(state.failures);
+    list.innerHTML = groups.map((group) => {
+      const checked = changes.get(group.id) ?? (counts.get(group.id) === state.contentIds.length);
+      return `<label class="group-pick__row"><input type="checkbox" data-group-pick-id="${esc(group.id)}"
+        ${checked ? "checked" : ""} ${busy || resetting ? "disabled" : ""} /><span>${esc(group.name)}</span></label>`;
+    }).join("") || '<div class="group-pick__row"><span>暂无选项</span></div>';
+    $$('[data-group-pick-id]', list).forEach((input) => {
+      const id = input.dataset.groupPickId;
+      input.indeterminate = !changes.has(id) && (counts.get(id) || 0) > 0
+        && counts.get(id) < state.contentIds.length;
+    });
+    list.scrollTop = scroll;
+    const newTag = $("#group-pick-new-tag");
+    newTag.hidden = state.kind !== "tag";
+    newTag.disabled = busy;
+    newTag.value = state.newTag;
+    const tabs = $("#group-pick-tabs");
+    if (tabs) tabs.hidden = state.allowedKinds.length <= 1;
     $$("[data-act='group-pick-kind']", modal).forEach((button) => {
+      const visible = state.allowedKinds.includes(button.dataset.kind);
+      button.hidden = !visible;
       button.classList.toggle("is-current", button.dataset.kind === state.kind);
       button.setAttribute("aria-selected", String(button.dataset.kind === state.kind));
+      button.disabled = busy;
     });
-    const selectedCount = state.folderIds.size + state.tagIds.size;
-    $("#group-pick-count").textContent = appendMode ? `已选 ${selectedCount} 项` : "";
-    const submit = $("[data-act='group-pick-submit']", modal);
-    submit.textContent = S.groupPickSubmitting ? "提交中…" : appendMode ? `复制到所选 (${selectedCount})` : "确定";
-    submit.disabled = S.groupPickSubmitting || (appendMode && selectedCount === 0);
-    const nameInput = $("#group-pick-name", modal);
-    const create = $("[data-act='group-pick-create']", modal);
-    if (nameInput) nameInput.disabled = S.groupPickCreating || S.groupPickSubmitting;
-    if (create) {
-      create.disabled = S.groupPickCreating || S.groupPickSubmitting;
-      create.textContent = S.groupPickCreating ? "创建中…" : "新建";
-    }
-    $$('[data-act="group-pick-kind"]', modal).forEach((button) => {
-      button.disabled = S.groupPickCreating || S.groupPickSubmitting;
-    });
-    $$('[data-group-pick-id]', modal).forEach((input) => {
-      input.disabled = S.groupPickCreating || S.groupPickSubmitting;
-    });
+    const resetDomains = $("#group-pick-reset-domains");
+    resetDomains.hidden = state.kind !== "domain";
+    resetDomains.disabled = busy;
+    resetDomains.setAttribute("aria-pressed", String(resetting));
+    resetDomains.textContent = resetting ? "取消恢复自动领域" : "恢复自动领域";
+    syncGroupPickSummary();
   }
-  async function createGroupPickGroup() {
+  function syncGroupPickSummary() {
     const state = S.groupPick;
-    if (S.groupPickCreating || S.groupPickSubmitting) return;
-    const name = $("#group-pick-name").value.trim();
-    if (!state || !name) return;
-    const kind = state.kind;
-    const path = kind === "tag" ? "/tags" : "/favorite-folders";
-    const findGroup = () => (kind === "tag" ? S.tags : S.folders).find(
-      (group) => group.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase()
-    );
-    S.groupPickCreating = true;
-    renderGroupPickModal();
-    try {
-      await post(path, { name });
-      await refresh(kind === "tag" ? "tags" : "folders");
-      const created = findGroup();
-      if (S.groupPick !== state || state.kind !== kind) return;
-      if (created) (kind === "tag" ? state.tagIds : state.folderIds).add(created.id);
-      $("#group-pick-name").value = "";
-      renderGroupPickModal();
-      toast("已创建并选择");
-    } catch (error) {
-      try { await refresh(kind === "tag" ? "tags" : "folders"); } catch (_) {}
-      if (S.groupPick !== state || state.kind !== kind) return;
-      const existing = findGroup();
-      if (!existing) return toast(error.message);
-      (kind === "tag" ? state.tagIds : state.folderIds).add(existing.id);
-      $("#group-pick-name").value = "";
-      renderGroupPickModal();
-      toast("已选择同名分组");
-    } finally {
-      S.groupPickCreating = false;
-      if (S.groupPick) renderGroupPickModal();
+    const modal = $("#group-pick-modal");
+    $("#group-pick-count").textContent = `${state.contentIds.length} 条内容`;
+    const submit = $("[data-act='group-pick-submit']", modal);
+    submit.textContent = S.groupPickSubmitting ? "保存中…"
+      : state.failures.length ? `重试失败 (${state.failures.length})` : "保存";
+    submit.disabled = S.groupPickSubmitting || (!state.failures.length && !state.resetDomains
+      && !state.newTag.trim() && !Object.values(state.changes).some((changes) => changes.size));
+  }
+  function groupPickPayload(content, state) {
+    const payload = {};
+    for (const [kind, field] of Object.entries(GROUP_PICK_FIELDS)) {
+      const current = content[field] || [];
+      const next = new Set(current);
+      for (const [id, checked] of state.changes[kind]) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      if (next.size !== current.length || current.some((id) => !next.has(id))) {
+        payload[field] = [...next];
+      }
     }
+    if (state.resetDomains && ["manual", "cleared"].includes(content.domain_override_state)) {
+      payload.domain_reset_to_auto = true;
+    }
+    return payload;
   }
   async function submitGroupPick() {
     const state = S.groupPick;
-    if (!state || S.groupPickSubmitting || S.groupPickCreating) return;
-    const folderIds = Array.from(state.folderIds);
-    const tagIds = Array.from(state.tagIds);
-    if (state.mode === "append" && !folderIds.length && !tagIds.length) return;
+    if (!state || S.groupPickSubmitting) return;
+    const ids = state.contentIds;
     S.groupPickSubmitting = true;
     renderGroupPickModal();
     try {
-      await post("/contents/batch-groups", {
-        content_ids: state.contentIds,
-        mode: state.mode,
-        folder_ids: folderIds,
-        tag_ids: tagIds,
+      if (state.newTag.trim()) {
+        const tag = await findOrCreateContentTag(state.newTag.trim(), S.tags);
+        state.changes.tag.set(tag.id, true);
+        state.newTag = "";
+      }
+      const report = await runLibraryBatches(ids, async (batchIds) => {
+        const result = { succeeded: [], skipped: [], failed: [] };
+        for (const id of batchIds) {
+          const content = contentOf(S.historyById.get(id));
+          const payload = groupPickPayload(content, state);
+          if (!Object.keys(payload).length) {
+            result.skipped.push(id);
+            continue;
+          }
+          try {
+            if (payload.domain_ids?.length > 5) throw new Error("domain_ids_invalid");
+            const updated = await patch(`/contents/${encodeURIComponent(id)}`, payload);
+            patchContentInMemory(id, updated);
+            if (S.contentId === id && S.content) Object.assign(S.content, updated);
+            result.succeeded.push(id);
+          } catch (error) {
+            result.failed.push({ id, reason: error.message });
+          }
+        }
+        return result;
       });
-      await Promise.all([refresh("history"), refresh("tags"), refresh("folders")]);
-      if (S.groupPick !== state) return;
-      closeGroupPickModal();
+      state.failures = report.failed;
+      if (state.failures.length) {
+        state.contentIds = state.failures.map(({ id }) => id);
+        state.counts = groupPickCounts(state.contentIds);
+      }
       renderLibrary();
-      toast(state.mode === "append" ? "已复制到所选分组" : "分组已更新");
+      toast(`已更新 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+      if (!state.failures.length) {
+        S.groupPickSubmitting = false;
+        closeGroupPickModal();
+      }
     } catch (error) {
       toast(error.message);
     } finally {
       S.groupPickSubmitting = false;
       if (S.groupPick) renderGroupPickModal();
-    }
-  }
-  async function removeFromCurrentGroup(contentIds) {
-    const group = currentSingleGroup();
-    if (!group || !contentIds.length || S.currentGroupRemoving) return;
-    S.currentGroupRemoving = true;
-    renderLibraryToolbar();
-    try {
-      await post("/contents/batch-groups", {
-        content_ids: contentIds,
-        mode: "remove",
-        folder_ids: group.kind === "folder" ? [group.id] : [],
-        tag_ids: group.kind === "tag" ? [group.id] : [],
-      });
-      await Promise.all([refresh("history"), refresh(group.kind === "tag" ? "tags" : "folders")]);
-      contentIds.forEach((id) => S.selectedContents.delete(id));
-      renderLibrary();
-      toast(`已从当前组移出 ${contentIds.length} 条`);
-    } catch (error) {
-      toast(error.message);
-    } finally {
-      S.currentGroupRemoving = false;
-      if (S.route === "library") renderLibraryToolbar();
     }
   }
   function libraryCoverOrientation(platform) {
@@ -4880,81 +5678,342 @@
     }
     return rows.join("");
   }
-  function tileHtml(entry) {
+  const PURPOSE_LABELS = { knowledge: "知识", tool: "工具", inspiration: "灵感", temporary: "临时" };
+  function renderCardMetaHtml(content, options = {}) {
+    const interactive = Boolean(options.interactive);
+    const maxVisible = Number(options.maxVisible) > 0 ? Number(options.maxVisible) : 4;
+    const visible = options.forceAll
+      ? { domain: true, purpose: true, tag: true }
+      : (S.libCardMetaVisible || { domain: false, purpose: false, tag: true });
+    const order = S.libCardMetaOrder || ["purpose", "tag", "domain"];
+    if (!order.some((key) => visible[key])) return "";
+    const chips = [];
+    order.forEach((key) => {
+      if (!visible[key]) return;
+      if (key === "domain") {
+        (content?.domain_names || []).forEach((name, index) => {
+          if (!name) return;
+          const id = (content?.domain_ids || [])[index] || "";
+          if (interactive && id) {
+            chips.push(`<button class="tile__chip tile__chip--domain" type="button" data-act="lib-group-select" data-kind="domain" data-id="${esc(id)}" title="领域：${esc(name)}">${esc(name)}</button>`);
+          } else {
+            chips.push(`<span class="tile__chip tile__chip--domain" title="领域：${esc(name)}">${esc(name)}</span>`);
+          }
+        });
+      } else if (key === "purpose") {
+        (content?.purposes || []).filter(Boolean).forEach((code) => {
+          const label = PURPOSE_LABELS[code] || code;
+          if (interactive) {
+            chips.push(`<button class="tile__chip tile__chip--purpose" type="button" data-act="lib-group-select" data-kind="purpose" data-id="${esc(code)}" title="用处：${esc(label)}"><i class="tile__dot tile__dot--${esc(code)}"></i>${esc(label)}</button>`);
+          } else {
+            chips.push(`<span class="tile__chip tile__chip--purpose" title="用处：${esc(label)}"><i class="tile__dot tile__dot--${esc(code)}"></i>${esc(label)}</span>`);
+          }
+        });
+      } else if (key === "tag") {
+        (content?.tag_names || []).forEach((name, index) => {
+          if (!name) return;
+          const id = (content?.tag_ids || [])[index] || "";
+          if (interactive && id) {
+            chips.push(`<button class="tile__chip tile__chip--tag" type="button" data-act="lib-group-select" data-kind="tag" data-id="${esc(id)}" title="标签：${esc(name)}">${esc(name)}</button>`);
+          } else {
+            chips.push(`<span class="tile__chip tile__chip--tag" title="标签：${esc(name)}">${esc(name)}</span>`);
+          }
+        });
+      }
+    });
+    if (!chips.length) return "";
+    const shown = chips.slice(0, maxVisible);
+    const hiddenCount = chips.length - shown.length;
+    if (hiddenCount > 0) {
+      shown.push(`<span class="tile__chip tile__chip--more" title="还有 ${hiddenCount} 项">+${hiddenCount}</span>`);
+    }
+    return `<div class="tile__meta">${shown.join("")}</div>`;
+  }
+  function renderIntroMetaHtml(content) {
+    const parts = [];
+    const dateText = fmtShortDate(content?.created_at);
+    if (dateText) {
+      parts.push(`<span class="intro-card__meta-date">${esc(dateText)}</span>`);
+    }
+    const visible = { domain: true, purpose: true, tag: true };
+    const order = S.libCardMetaOrder || ["purpose", "tag", "domain"];
+    const chips = [];
+    order.forEach((key) => {
+      if (!visible[key]) return;
+      if (key === "domain") {
+        (content?.domain_names || []).forEach((name, index) => {
+          if (!name) return;
+          const id = (content?.domain_ids || [])[index] || "";
+          chips.push(id
+            ? `<button class="tile__chip tile__chip--domain" type="button" data-act="lib-group-select" data-kind="domain" data-id="${esc(id)}" title="领域：${esc(name)}">${esc(name)}</button>`
+            : `<span class="tile__chip tile__chip--domain" title="领域：${esc(name)}">${esc(name)}</span>`);
+        });
+      } else if (key === "purpose") {
+        (content?.purposes || []).filter(Boolean).forEach((code) => {
+          const label = PURPOSE_LABELS[code] || code;
+          chips.push(`<button class="tile__chip tile__chip--purpose" type="button" data-act="lib-group-select" data-kind="purpose" data-id="${esc(code)}" title="用处：${esc(label)}"><i class="tile__dot tile__dot--${esc(code)}"></i>${esc(label)}</button>`);
+        });
+      } else if (key === "tag") {
+        (content?.tag_names || []).forEach((name, index) => {
+          if (!name) return;
+          const id = (content?.tag_ids || [])[index] || "";
+          chips.push(id
+            ? `<button class="tile__chip tile__chip--tag" type="button" data-act="lib-group-select" data-kind="tag" data-id="${esc(id)}" title="标签：${esc(name)}">${esc(name)}</button>`
+            : `<span class="tile__chip tile__chip--tag" title="标签：${esc(name)}">${esc(name)}</span>`);
+        });
+      }
+    });
+    if (chips.length) {
+      const shown = chips.slice(0, 3);
+      const hiddenCount = chips.length - shown.length;
+      if (hiddenCount > 0) {
+        shown.push(`<span class="tile__chip tile__chip--more" title="还有 ${hiddenCount} 项">+${hiddenCount}</span>`);
+      }
+      parts.push(...shown);
+    } else {
+      const platform = platformLabel(content?.platform);
+      const duration = contentDurationLabel(content);
+      if (platform) parts.push(`<span class="intro-card__meta-text">${esc(platform)}</span>`);
+      if (duration) parts.push(`<span class="intro-card__meta-text intro-card__meta-num">${esc(duration)}</span>`);
+    }
+    if (!parts.length) return "";
+    return `<div class="tile__meta intro-card__meta">${parts.join('<span class="intro-card__sep" aria-hidden="true">·</span>')}</div>`;
+  }
+  function readCoverLayout(value) {
+    return value === "masonry" || value === "justified" ? value : "classic";
+  }
+  function readCoverSize(value, fallback) {
+    const size = Number(value);
+    return size >= 60 && size <= 390 && size % 2 === 0 ? size : fallback;
+  }
+  function renderLibraryCoverMetadata(content) {
+    const visible = S.libCardMetaVisible;
+    const values = { domain: content.domain_names || [], purpose: content.purposes || [], tag: content.tag_names || [] };
+    const labels = { purpose: PURPOSE_LABELS };
+    const groups = S.libCardMetaOrder.filter((kind) => visible[kind]).map((kind) =>
+      values[kind].filter(Boolean).map((value) => {
+        const label = kind === "purpose" ? labels.purpose[value] || value : value;
+        const dot = kind === "purpose" ? `<i class="tile__dot tile__dot--${esc(value)}"></i>` : "";
+        return `<span class="tile__chip tile__chip--${kind}" data-meta-kind="${kind}" title="${esc(label)}">${dot}<span>${esc(label)}</span></span>`;
+      })).filter((items) => items.length);
+    const chips = groups.map((items) => items[0]).concat(groups.flatMap((items) => items.slice(1)));
+    if (!chips.length) return "";
+    return `<div class="tile__meta library-cover-meta">${chips.join("")}<button class="tile__chip tile__chip--more" data-act="lib-card-meta-more" type="button" aria-controls="popmenu" aria-expanded="false" hidden></button></div>`;
+  }
+  function fitLibraryCoverMetadata(cards, layout) {
+    for (const card of cards) {
+      const meta = $(".library-cover-meta", card);
+      if (!meta) continue;
+      const chips = $$(".library-cover-meta [data-meta-kind]", card);
+      const rows = card.dataset.sizeTier === "full" && layout === "masonry" ? 2
+        : ["title", "cover"].includes(card.dataset.sizeTier) ? 0 : 1;
+      const more = meta.lastElementChild;
+      chips.forEach((chip) => { chip.hidden = false; });
+      more.hidden = rows === 0;
+      if (!rows) { chips.forEach((chip) => { chip.hidden = true; }); continue; }
+      more.textContent = `+${chips.length}`;
+      let used = 0, line = 1, shown = 0;
+      for (const chip of chips) {
+        const width = chip.offsetWidth + 5;
+        if (used + width + (shown < chips.length - 1 ? more.offsetWidth + 5 : 0) > meta.clientWidth && line < rows) {
+          line += 1; used = 0;
+        }
+        if (used + width + (shown < chips.length - 1 ? more.offsetWidth + 5 : 0) > meta.clientWidth) break;
+        used += width; shown += 1;
+      }
+      chips.forEach((chip, index) => { chip.hidden = index >= shown; });
+      more.hidden = shown === chips.length;
+      more.textContent = `+${chips.length - shown}`;
+    }
+  }
+  let libraryCardMetaAnchor;
+  function toggleLibraryCoverMetadata(anchor) {
+    const wasOpen = libraryCardMetaAnchor === anchor;
+    closePopmenu();
+    if (wasOpen) return;
+    const menu = $("#popmenu");
+    menu.classList.add("is-card-meta");
+    const chips = $$(".library-cover-meta [data-meta-kind]", anchor.parentElement);
+    menu.innerHTML = S.libCardMetaOrder.map((kind) => {
+      const values = chips.filter((chip) => chip.dataset.metaKind === kind);
+      return values.length ? `<section><strong>${kind === "domain" ? "领域" : kind === "purpose" ? "用处" : "标签"}</strong><ul>${values.map((chip) => `<li>${esc(chip.textContent)}</li>`).join("")}</ul></section>` : "";
+    }).join("");
+    menu.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${rect.bottom + menu.offsetHeight + 8 < innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - menu.offsetHeight - 6)}px`;
+    libraryCardMetaAnchor = anchor;
+    anchor.setAttribute("aria-expanded", "true");
+  }
+  function activeCoverLayout() {
+    return S.libView === "cover" && !S.libCollection && S.libCoverLayout !== "classic"
+      ? S.libCoverLayout : null;
+  }
+  let libCoverItems = [];
+  let libCoverWidth = 0;
+  let libCoverFrame = 0;
+  const libCoverRatios = new Map();
+
+  function rememberLibraryCover(img) {
+    if (!img.dataset.thumbId || img.getAttribute("src") === img.dataset.fallback
+        || img.src.startsWith("data:image/svg+xml") || !img.naturalWidth || !img.naturalHeight) return;
+    const ratio = img.naturalWidth / img.naturalHeight;
+    if (libCoverRatios.get(img.dataset.thumbId) === ratio) return;
+    libCoverRatios.set(img.dataset.thumbId, ratio);
+    scheduleLibraryCover();
+  }
+
+  function measureLibraryCover(grid, layout) {
+    const canvas = $(".library-cover-canvas", grid);
+    const width = canvas?.getBoundingClientRect().width;
+    libCoverWidth = grid.clientWidth;
+    if (!width) return;
+    const cards = Array.from(canvas.children);
+    const ratios = libCoverItems.map((item) => libCoverRatios.get(String(item.thumbId))
+      ?? (item.orientation === "portrait" ? 0.75 : 16 / 9));
+    const target = S.libCoverSizes[layout];
+    const boxes = LibraryCoverLayout.measure(layout, ratios, width, target).items;
+    cards.forEach((card, index) => {
+      const box = boxes[index];
+      card.style.width = `${box.width}px`;
+      card.style.setProperty("--cover-height", `${box.height}px`);
+      card.dataset.sizeTier = LibraryCoverLayout.sizeTier(box.width, box.height);
+      card.classList.toggle("is-cover-fit", LibraryCoverLayout.fitsCover(box.width, box.height, ratios[index]));
+    });
+    fitLibraryCoverMetadata(cards, layout);
+    const titleHeights = cards.map((card) => $(".tile__title", card).offsetHeight);
+    const bodyHeights = cards.map((card) => $(".tile__body", card).offsetHeight);
+    const placement = LibraryCoverLayout.measure(layout, ratios, width, target, bodyHeights);
+    const rowTitleHeights = new Map();
+    if (layout === "justified") placement.items.forEach(({ y }, index) => {
+      rowTitleHeights.set(y, Math.max(rowTitleHeights.get(y) || 0, titleHeights[index]));
+    });
+    const final = layout === "justified"
+      ? LibraryCoverLayout.measure(layout, ratios, width, target, bodyHeights.map((height, index) =>
+        height + rowTitleHeights.get(placement.items[index].y) - titleHeights[index]))
+      : placement;
+    cards.forEach((card, index) => {
+      const box = final.items[index];
+      card.style.left = `${box.x}px`;
+      card.style.top = `${box.y}px`;
+      if (layout === "justified") card.style.setProperty("--title-height", `${rowTitleHeights.get(placement.items[index].y)}px`);
+    });
+    canvas.style.height = `${final.height}px`;
+  }
+
+  function scheduleLibraryCover() {
+    if (libCoverFrame) return;
+    libCoverFrame = requestAnimationFrame(() => {
+      libCoverFrame = 0;
+      const layout = activeCoverLayout();
+      const grid = $("#lib-grid");
+      if (!layout || S.route !== "library" || !grid.clientWidth || !libCoverItems.length) return;
+      if ($("#popmenu").classList.contains("is-card-meta")) closePopmenu();
+      const { top, bottom } = grid.getBoundingClientRect();
+      const anchor = $$(".library-cover-card", grid).find((card) => {
+        const rect = card.getBoundingClientRect();
+        return rect.bottom > top && rect.top < bottom;
+      });
+      const offset = anchor?.getBoundingClientRect().top;
+      measureLibraryCover(grid, layout);
+      if (anchor) grid.scrollTop += anchor.getBoundingClientRect().top - offset;
+      S.libGridScrollTop = grid.scrollTop;
+    });
+  }
+
+  function tileHtml(entry, coverLayout = false) {
     const content = contentOf(entry);
-    const pickSet = S.libMode ? S.pickedContents : S.selectedContents;
+    const pickSet = S.selectedContents;
     if (S.libView === "intro") {
-      const groups = [
-        ...(content.favorite_folder_ids || []).map((id) => ({
-          kind: "folder", id, name: S.folders.find((item) => item.id === id)?.name,
-        })),
-        ...(content.tag_ids || []).map((id) => ({
-          kind: "tag", id, name: S.tags.find((item) => item.id === id)?.name,
-        })),
-      ].filter((item) => item.name);
-      const metadata = [platformLabel(content.platform), contentDurationLabel(content)].filter(Boolean).join(" · ");
-      return `<article class="tile intro-card ${pickSet.has(content.id) ? "is-selected" : ""}" role="listitem" data-content-id="${esc(content.id)}">
-          <div class="intro-card__top">
-            <input class="tile__pick" type="checkbox" data-content-pick="${esc(content.id)}" data-mode-pick="${esc(content.id)}" ${pickSet.has(content.id) ? "checked" : ""} aria-label="选择内容" />
-            ${coverHtml(content, false)}
-            <span class="intro-card__title" title="${esc(content.title || "")}">${esc(content.title || "未命名内容")}</span>
-            <button class="tile__more" type="button" data-act="tile-more" data-content-id="${esc(content.id)}" aria-label="更多操作"><svg class="ico"><use href="#i-dots"/></svg></button>
+      const metaHtml = renderIntroMetaHtml(content);
+      const starLabel = content.starred ? "取消星标" : "设为星标";
+      const starDisabled = S.starBusyIds.has(content.id) ? " disabled" : "";
+      const starIcon = content.starred ? "#i-star-fill" : "#i-star";
+      return `<article class="tile intro-card intro-card--${libraryCoverOrientation(content.platform)} ${pickSet.has(content.id) ? "is-selected" : ""}" role="listitem" data-content-id="${esc(content.id)}">
+          <div class="intro-card__media">
+            <div class="intro-card__frame">
+              <input class="tile__pick" type="checkbox" data-content-pick="${esc(content.id)}" data-mode-pick="${esc(content.id)}" ${pickSet.has(content.id) ? "checked" : ""} aria-label="选择内容" />
+              ${coverHtml(content, true)}
+              <button class="tile__star intro-card__star-badge ${content.starred ? "is-starred" : ""}" type="button" data-act="tile-star" data-content-id="${esc(content.id)}" aria-label="${starLabel}" title="${starLabel}"${starDisabled}><svg class="ico"><use href="${starIcon}"/></svg></button>
+            </div>
           </div>
-          <div class="intro-card__introduction">${String(content.introduction || "").trim() ? esc(content.introduction) : '<span class="is-muted">暂无简介</span>'}</div>
-          <div class="intro-card__bottom"><span class="intro-card__metadata">${esc(metadata)}</span>
-            <span class="intro-card__groups">${groups.map((group) => `<button class="intro-card__group" type="button" data-act="lib-group-select" data-kind="${group.kind}" data-id="${esc(group.id)}">${esc(group.name)}</button>`).join("")}</span>
+          <div class="intro-card__body">
+            <div class="intro-card__head">
+              <span class="intro-card__title" title="${esc(content.title || "")}">${esc(content.title || "未命名内容")}</span>
+              <div class="intro-card__actions">
+                <button class="tile__star intro-card__action-star ${content.starred ? "is-starred" : ""}" type="button" data-act="tile-star" data-content-id="${esc(content.id)}" aria-label="${starLabel}" title="${starLabel}"${starDisabled}><svg class="ico"><use href="${starIcon}"/></svg></button>
+                <button class="tile__more intro-card__action-more" type="button" data-act="tile-more" data-content-id="${esc(content.id)}" aria-label="更多操作"><svg class="ico"><use href="#i-more"/></svg></button>
+              </div>
+            </div>
+            <div class="intro-card__introduction">${String(content.introduction || "").trim() ? esc(content.introduction) : '<span class="is-muted">暂无简介</span>'}</div>
+            ${metaHtml}
           </div>
         </article>`;
     }
-    // C1/C6/C7：共用封面模板、平台标志内置、右下时长胶囊、title 保留完整原始标题。
     const orientation = libraryCoverOrientation(content.platform);
-    const categoryLabel = categoryOf(content);
-    const categoryKind = (content?.tag_names || []).filter(Boolean).length ? "标签" : "分类";
-    return `<article class="tile tile--${orientation} ${pickSet.has(content.id) ? "is-selected" : ""}" role="listitem" data-content-id="${esc(content.id)}">
+    return `<article class="tile tile--${orientation}${coverLayout ? " library-cover-card" : ""} ${pickSet.has(content.id) ? "is-selected" : ""}" role="listitem" data-content-id="${esc(content.id)}"${coverLayout ? " tabindex=\"0\"" : ""}>
         <input class="tile__pick" type="checkbox" data-content-pick="${esc(content.id)}" data-mode-pick="${esc(content.id)}" ${pickSet.has(content.id) ? "checked" : ""} aria-label="选择内容" />
         ${coverHtml(content, true)}
-        <button class="tile__more" type="button" data-act="tile-more" data-content-id="${esc(content.id)}" aria-label="更多操作"><svg class="ico"><use href="#i-dots"/></svg></button>
+        <div class="cover__actions">
+          <button class="tile__star ${content.starred ? "is-starred" : ""}" type="button" data-act="tile-star" data-content-id="${esc(content.id)}" aria-label="${content.starred ? "取消星标" : "设为星标"}" title="${content.starred ? "取消星标" : "设为星标"}"${S.starBusyIds.has(content.id) ? " disabled" : ""}><svg class="ico"><use href="${content.starred ? "#i-star-fill" : "#i-star"}"/></svg></button>
+          <button class="tile__more" type="button" data-act="tile-more" data-content-id="${esc(content.id)}" aria-label="更多操作"><svg class="ico"><use href="#i-more"/></svg></button>
+        </div>
         <div class="tile__body">
           <span class="tile__title" title="${esc(content.title || "")}">${esc(content.title || "未命名内容")}</span>
-          ${categoryLabel ? `<div class="tile__meta"><span class="tile__tag tile__tag--category" title="${categoryKind}：${esc(categoryLabel)}">${esc(categoryLabel)}</span></div>` : ""}
+          ${coverLayout ? renderLibraryCoverMetadata(content) : renderCardMetaHtml(content)}
         </div>
       </article>`;
   }
-  function collectionTileHtml(group) {
+  function collectionTileHtml(group, coverLayout = false) {
     const first = contentOf(group.entries[0]);
     const count = group.entries.length;
-    // 合集总数来自扫描记录，历史导入可能让已归档数超过它；下限取已归档数，避免出现「3 / 2」。
+    const starredCount = group.entries.filter((entry) => contentOf(entry).starred).length;
     const total = Math.max(count, Number(group.total) || 0);
+    const starSuffix = starredCount > 0 ? ` · ★ ${starredCount}` : "";
     if (S.libView === "intro") {
-      const pickSet = S.libMode ? S.pickedContents : S.selectedContents;
+      const pickSet = S.selectedContents;
       const selectedCount = group.entries.filter((entry) => pickSet.has(idOf(entry))).length;
-      const introduction = String(first.introduction || "").trim()
-        ? esc(first.introduction) : '<span class="is-muted">暂无简介</span>';
-      return `<article class="tile tile--collection intro-card ${selectedCount ? "is-selected" : ""}" role="listitem" data-collection-id="${esc(group.id)}">
-          <div class="intro-card__top">
-            <input class="tile__pick" type="checkbox" data-collection-pick="${esc(group.id)}" data-selected-count="${selectedCount}" data-total-count="${count}" ${selectedCount === count ? "checked" : ""} aria-label="选择合集内容" />
-            ${coverHtml(first, false)}
-            <span class="intro-card__title" title="${esc(group.title)}">${esc(group.title)}</span>
-            <span class="intro-card__collection-count">${count} / ${total} 条</span>
+      const sampleTitles = group.entries.slice(0, 2).map((entry) => contentOf(entry).title).filter(Boolean);
+      const introduction = sampleTitles.length
+        ? `<span class="is-muted">包含：${esc(sampleTitles.join(" · "))}${count > 2 ? ` 等 ${count} 条` : ""}</span>`
+        : `<span class="is-muted">共 ${count} 条内容</span>`;
+      const latestAt = group.entries.map((entry) => String(contentOf(entry).created_at || "")).sort().pop() || "";
+      const dateText = fmtShortDate(latestAt);
+      const metaParts = [];
+      if (dateText) metaParts.push(`<span class="intro-card__meta-date">${esc(dateText)}</span>`);
+      metaParts.push(`<span class="tile__chip tile__chip--domain">合集 ${count} 条</span>`);
+      if (starredCount > 0) metaParts.push(`<span class="intro-card__meta-star">★${starredCount}</span>`);
+      return `<article class="tile tile--collection intro-card intro-card--${libraryCoverOrientation(first.platform)} ${selectedCount ? "is-selected" : ""}" role="listitem" data-collection-id="${esc(group.id)}">
+          <div class="intro-card__media">
+            <div class="intro-card__frame">
+              <input class="tile__pick" type="checkbox" data-collection-pick="${esc(group.id)}" data-selected-count="${selectedCount}" data-total-count="${count}" ${selectedCount === count ? "checked" : ""} aria-label="选择合集内容" />
+              ${coverHtml(first, false)}
+            </div>
           </div>
-          <div class="intro-card__introduction">${introduction}</div>
+          <div class="intro-card__body">
+            <div class="intro-card__head">
+              <span class="intro-card__title" title="${esc(group.title)}">${esc(group.title)}</span>
+            </div>
+            <div class="intro-card__introduction">${introduction}</div>
+            <div class="tile__meta intro-card__meta">${metaParts.join('<span class="intro-card__sep" aria-hidden="true">·</span>')}</div>
+          </div>
         </article>`;
     }
-    const pickSet = S.libMode ? S.pickedContents : S.selectedContents;
+    const pickSet = S.selectedContents;
     const selectedCount = group.entries.filter((entry) => pickSet.has(idOf(entry))).length;
     const orientation = libraryCoverOrientation(first.platform);
-    return `<article class="tile tile--collection tile--${orientation} ${selectedCount ? "is-selected" : ""}" role="listitem" data-collection-id="${esc(group.id)}">
+    return `<article class="tile tile--collection tile--${orientation}${coverLayout ? " library-cover-card" : ""} ${selectedCount ? "is-selected" : ""}" role="listitem" data-collection-id="${esc(group.id)}"${coverLayout ? " tabindex=\"0\"" : ""}>
         <input class="tile__pick" type="checkbox" data-collection-pick="${esc(group.id)}" data-selected-count="${selectedCount}" data-total-count="${count}" ${selectedCount === count ? "checked" : ""} aria-label="选择合集内容" />
         ${coverHtml(first, true)}
         <span class="tile__collection-count">${count} 条</span>
         <div class="tile__body">
           <span class="tile__title" title="${esc(group.title)}">${esc(group.title)}</span>
-          <div class="tile__meta"><span class="tile__tag">${count} / ${total} 条</span></div>
+          <div class="tile__meta"><span class="tile__tag">${count} / ${total} 条${starSuffix}</span></div>
+          ${coverLayout ? renderLibraryCoverMetadata(first) : ""}
         </div>
       </article>`;
   }
   function renderLibrary() {
-    const adding = S.libMode === "add";
     const browser = $("#lib-browser-view");
     const groupsView = $("#lib-groups-view");
     const triageView = $("#ai-triage-view");
@@ -4969,39 +6028,37 @@
       renderLibraryGroups();
       return;
     }
+    const domainIds = new Set(S.topics.map((topic) => topic.id));
     const tagIds = new Set(S.tags.map((tag) => tag.id));
-    const folderIds = new Set(S.folders.filter((folder) => !folder.is_system).map((folder) => folder.id));
+    const purposeIds = new Set(PURPOSE_OPTIONS.map((item) => item.id));
+    S.activeDomainIds = S.activeDomainIds.filter((id) => domainIds.has(id));
     S.activeTagIds = S.activeTagIds.filter((id) => tagIds.has(id));
-    S.activeFolderIds = S.activeFolderIds.filter((id) => folderIds.has(id));
+    S.activePurposeCodes = S.activePurposeCodes.filter((id) => purposeIds.has(id));
     renderLibraryGroupFilters();
-    const entries = adding ? candidateEntries() : libraryEntries();
+    const entries = libraryEntries();
     $("#lib-count").textContent = `共 ${entries.length} 条`;
     renderFilterPanel();
-    renderLibraryModeBar();
-    let tileItems = [];
-    if (adding) {
-      tileItems = entries.map((entry) => ({
-        orientation: libraryCoverOrientation(contentOf(entry).platform),
-        html: tileHtml(entry),
-      }));
-    } else {
-      const groups = libraryGroups();
-      const createdAtOf = (entry) => String(contentOf(entry).created_at || "");
-      // A：合集卡与单条卡统一按内容创建时间倒序；合集卡取集内最新成员时间。
-      tileItems = groups.collections.map((group) => ({
-        at: group.entries.map(createdAtOf).sort().pop() || "",
-        orientation: libraryCoverOrientation(contentOf(group.entries[0]).platform),
-        html: collectionTileHtml(group),
-      })).concat(groups.singles.map((item) => ({
-        at: createdAtOf(item.entry),
-        orientation: libraryCoverOrientation(contentOf(item.entry).platform),
-        html: tileHtml(item.entry),
-      })));
-      tileItems.sort((a, b) => (a.at === b.at ? 0 : (a.at > b.at ? -1 : 1)));
-    }
-    const adaptive = S.libView !== "intro" && tileItems.length > 0;
+    const groups = libraryGroups();
+    const createdAtOf = (entry) => String(contentOf(entry).created_at || "");
+    // A：合集卡与单条卡统一按内容创建时间倒序；合集卡取集内最新成员时间。
+    const coverLayout = activeCoverLayout();
+    const tileItems = groups.collections.map((group) => ({
+      at: group.entries.map(createdAtOf).sort().pop() || "",
+      orientation: libraryCoverOrientation(contentOf(group.entries[0]).platform),
+      thumbId: contentOf(group.entries[0]).id,
+      html: collectionTileHtml(group, Boolean(coverLayout)),
+    })).concat(groups.singles.map((item) => ({
+      at: createdAtOf(item.entry),
+      orientation: libraryCoverOrientation(contentOf(item.entry).platform),
+      thumbId: contentOf(item.entry).id,
+      html: tileHtml(item.entry, Boolean(coverLayout)),
+    })));
+    tileItems.sort((a, b) => (a.at === b.at ? 0 : (a.at > b.at ? -1 : 1)));
+    const adaptive = !coverLayout && S.libView !== "intro" && tileItems.length > 0;
     let cards = "";
-    if (adaptive) {
+    if (coverLayout && tileItems.length) {
+      cards = `<div class="library-cover-canvas">${tileItems.map((tile) => tile.html).join("")}</div>`;
+    } else if (adaptive) {
       const cols = currentLibCols();
       S.libRenderedCols = cols;
       cards = renderAdaptiveLibraryRows(tileItems, cols);
@@ -5017,12 +6074,26 @@
     grid.innerHTML = back + (cards || `<p style="color:var(--ink-3)">${emptyMessage}</p>`);
     grid.classList.toggle("is-intro-view", S.libView === "intro");
     grid.classList.toggle("is-adaptive-rows", adaptive);
+    grid.classList.toggle("is-layout-masonry", coverLayout === "masonry");
+    grid.classList.toggle("is-layout-justified", coverLayout === "justified");
+    if ($(".is-card-meta", $("#popmenu"))) closePopmenu();
     $$("[data-collection-pick]", grid).forEach((input) => {
       input.indeterminate = Number(input.dataset.selectedCount) > 0
         && Number(input.dataset.selectedCount) < Number(input.dataset.totalCount);
     });
-    grid.scrollTop = S.libGridScrollTop || scrollTop;
     renderLibraryToolbar();
+    if (coverLayout && tileItems.length) {
+      libCoverItems = tileItems;
+      measureLibraryCover(grid, coverLayout);
+    } else {
+      libCoverItems = [];
+    }
+    const reset = S.libCoverResetPending && S.libView === "cover" && !S.libCollection;
+    if (reset) {
+      S.libCoverResetPending = false;
+      S.libGridScrollTop = 0;
+    }
+    grid.scrollTop = reset ? 0 : S.libGridScrollTop || scrollTop;
   }
   function createAiTriageDraft() {
     return {
@@ -5036,11 +6107,12 @@
     const ids = Array.from(new Set(contentIds));
     const historyById = new Map(S.history.map((entry) => [idOf(entry), entry]));
     const triage = {
-      stage: "setup", activeKind: "tag",
-      byKind: { tag: createAiTriageDraft(), folder: createAiTriageDraft() },
+      stage: "setup", activeKind: "tag", domainMode: "append",
+      byKind: { tag: createAiTriageDraft(), domain: createAiTriageDraft() },
       contentIds: ids,
       contentById: new Map(historyById),
       scopeMode: "all", scopeGroupIds: new Set(), scopeTitleFilter: "",
+      scopeFilters: { purpose: "", platform: "", star: "" },
       scopeContents: new Set(ids), scopeExpanded,
       collectionHistory: null, collectionTitles: new Map(),
       exitSnapshot: {
@@ -5083,17 +6155,21 @@
   }
   function aiTriageScopeEntries() {
     const triage = S.aiTriage;
+    const { purpose, platform, star } = triage.scopeFilters || {};
     const query = String(triage.scopeTitleFilter || "").trim().toLocaleLowerCase();
     return S.history.filter((entry) => {
       const content = contentOf(entry);
+      if (purpose && !content.purposes?.includes(purpose)) return false;
+      if (platform && content.platform !== platform) return false;
+      if (star && Boolean(content.starred) !== (star === "starred")) return false;
       const tagIds = content.tag_ids || [];
-      const folderIds = content.favorite_folder_ids || [];
+      const domainIds = content.domain_ids || [];
       if (triage.scopeMode === "without-tag" && tagIds.length) return false;
-      if (triage.scopeMode === "without-folder" && folderIds.length) return false;
+      if (triage.scopeMode === "without-domain" && domainIds.length) return false;
       if (triage.scopeMode === "tag" && (!triage.scopeGroupIds.size
         || !Array.from(triage.scopeGroupIds).some((id) => tagIds.includes(id)))) return false;
-      if (triage.scopeMode === "folder" && (!triage.scopeGroupIds.size
-        || !Array.from(triage.scopeGroupIds).some((id) => folderIds.includes(id)))) return false;
+      if (triage.scopeMode === "domain" && (!triage.scopeGroupIds.size
+        || !Array.from(triage.scopeGroupIds).some((id) => domainIds.includes(id)))) return false;
       return !query || aiTriageEntryTitle(entry).toLocaleLowerCase().includes(query);
     });
   }
@@ -5105,7 +6181,7 @@
     return S.aiTriage.byKind[S.aiTriage.activeKind];
   }
   function aiTriageExistingGroups(kind = S.aiTriage.activeKind) {
-    return kind === "tag" ? S.tags : S.folders.filter((folder) => !folder.is_system);
+    return kind === "domain" ? S.topics : S.tags;
   }
   function aiTriageTargetGroups() {
     const triage = S.aiTriage;
@@ -5114,25 +6190,69 @@
     const groups = existing.map((group) => {
       const candidate = draft.candidates.find((item) => item.selected && item.existing_group_id === group.id);
       return {
-        id: `existing-${group.id}`, existing_id: group.id, name: group.name,
-        criterion: candidate?.criterion || "", kind: triage.activeKind,
+        id: `existing-${group.id}`, existing_id: group.id, name: String(group.name || "").trim().slice(0, 120),
+        criterion: String(candidate?.criterion || "").trim().slice(0, 120), kind: triage.activeKind,
       };
     });
-    draft.newGroups.forEach((group) => groups.push({
-      id: group.client_id, existing_id: null, name: group.name,
-      criterion: group.criterion || "", kind: triage.activeKind,
-    }));
+    if (triage.activeKind !== "domain") draft.newGroups.forEach((group) => {
+      const name = String(group.name || "").trim().slice(0, 120)
+        || String(group._savedName || "").trim().slice(0, 120);
+      if (!name) return;
+      groups.push({
+        id: group.client_id, existing_id: null, name,
+        criterion: String(group.criterion || "").trim().slice(0, 120), kind: triage.activeKind,
+      });
+    });
     return groups;
+  }
+  function pruneAiTriageSelection(triage) {
+    const available = new Set(S.history.map(idOf));
+    const before = triage.scopeContents.size;
+    for (const id of triage.scopeContents) {
+      if (!available.has(id)) triage.scopeContents.delete(id);
+    }
+    const removed = before - triage.scopeContents.size;
+    if (removed) toast(`已移除 ${removed} 条失效的分拣内容`);
+    return removed;
   }
   function renderAiTriageScopeList() {
     const triage = S.aiTriage;
+    pruneAiTriageSelection(triage);
     const scope = $("#ai-triage-scope-list");
     const entries = aiTriageScopeEntries();
+    const hiddenCount = triage.scopeContents.size - entries.filter((entry) => triage.scopeContents.has(idOf(entry))).length;
+    $("#ai-triage-scope-count").textContent = `已选 ${triage.scopeContents.size} 条${hiddenCount ? ` · 未显示 ${hiddenCount} 条` : ""}`;
+    const signature = JSON.stringify([
+      Boolean(triage.scopeExpanded), triage.scopeMode, [...(triage.scopeGroupIds || [])].sort(),
+      triage.scopeTitleFilter, triage.scopeFilters, S.historyVersion,
+      entries.map((entry) => [idOf(entry), Boolean(contentOf(entry).starred)]),
+    ]);
+    if (scope.dataset?.renderSignature === signature) {
+      $$("input[data-act='ai-triage-scope-item']", scope).forEach((input) => {
+        input.checked = triage.scopeContents.has(input.dataset.aiTriageContentId);
+      });
+      return;
+    }
+    if (scope.dataset) scope.dataset.renderSignature = signature;
+    const prevScroll = scope.scrollTop || 0;
     scope.innerHTML = entries.length ? entries.map((entry) => {
       const id = idOf(entry);
       const title = aiTriageEntryTitle(entry);
-      return `<label class="ai-triage-scope__item" role="listitem"><input type="checkbox" data-act="ai-triage-scope-item" data-ai-triage-content-id="${esc(id)}" ${triage.scopeContents.has(id) ? "checked" : ""} /><span class="ai-triage-scope__item-title" title="${esc(title)}">${esc(title)}</span></label>`;
+      const star = contentOf(entry).starred ? '<span aria-label="已加星">★</span>' : "";
+      return `<label class="ai-triage-scope__item" role="listitem"><input type="checkbox" data-act="ai-triage-scope-item" data-ai-triage-content-id="${esc(id)}" ${triage.scopeContents.has(id) ? "checked" : ""} /><span class="ai-triage-scope__item-title" title="${esc(title)}">${esc(title)}</span>${star}</label>`;
     }).join("") : '<p class="ai-triage-review__empty">0 条</p>';
+    scope.scrollTop = prevScroll;
+  }
+  function syncAiTriageScopeStats() {
+    const triage = S.aiTriage;
+    if (!triage) return;
+    const entries = aiTriageScopeEntries();
+    const hiddenCount = triage.scopeContents.size - entries.filter((entry) => triage.scopeContents.has(idOf(entry))).length;
+    $("#ai-triage-progress").textContent = `已选 ${triage.scopeContents.size} 条`;
+    $("#ai-triage-scope-toggle").textContent = triage.scopeExpanded
+      ? "分拣范围 · 收起" : `分拣范围 · 已选 ${triage.scopeContents.size} 条 + 展开`;
+    $("#ai-triage-scope-count").textContent = `已选 ${triage.scopeContents.size} 条${hiddenCount ? ` · 未显示 ${hiddenCount} 条` : ""}`;
+    $("#ai-triage-setup-summary").textContent = `共选 ${aiTriageTargetGroups().length} 个目标分组 · 待分拣 ${triage.scopeContents.size} 条`;
   }
   function renderAiTriage() {
     const triage = S.aiTriage;
@@ -5173,13 +6293,21 @@
     $("#ai-triage-scope-body").hidden = !triage.scopeExpanded;
     $(".ai-triage-scope").classList.toggle("is-collapsed", !triage.scopeExpanded);
     $("#ai-triage-scope-count").textContent = `${triage.scopeContents.size} / ${S.history.length} 条`;
+    $$("[data-ai-triage-filter]").forEach((select) => {
+      if (select.dataset.aiTriageFilter === "platform") {
+        const platforms = [...new Set(S.history.map((entry) => contentOf(entry).platform).filter(Boolean))];
+        select.innerHTML = '<option value="">全部平台</option>' + platforms.map((platform) =>
+          `<option value="${esc(platform)}">${esc(platformLabel(platform))}</option>`).join("");
+      }
+      select.value = triage.scopeFilters?.[select.dataset.aiTriageFilter] || "";
+    });
     $("#ai-triage-scope-title-filter").value = triage.scopeTitleFilter;
     $$("[data-act='ai-triage-scope-mode']").forEach((button) => {
       const selected = button.dataset.aiTriageMode === triage.scopeMode;
       button.classList.toggle("is-current", selected);
       button.setAttribute("aria-pressed", String(selected));
     });
-    const scopeKind = triage.scopeMode === "tag" ? "tag" : triage.scopeMode === "folder" ? "folder" : null;
+    const scopeKind = triage.scopeMode === "tag" ? "tag" : triage.scopeMode === "domain" ? "domain" : null;
     const scopeGroups = $("#ai-triage-scope-groups");
     scopeGroups.hidden = !scopeKind;
     if (scopeKind) {
@@ -5196,8 +6324,15 @@
     $("#ai-triage-new-groups").innerHTML = draft.newGroups.map((group) =>
       `<span class="ai-triage-target-chip is-selected"><span>${esc(group.name)}</span><button class="ai-triage-target-chip__remove" type="button" data-act="ai-triage-target-remove" data-ai-triage-target-id="${esc(group.client_id)}" aria-label="移除 ${esc(group.name)}">×</button></span>`
     ).join("");
-    $("#ai-triage-create").hidden = !draft.creating;
-    $("#ai-triage-create-open").textContent = triage.activeKind === "tag" ? "+ 新建标签" : "+ 新建收藏夹";
+    $("#ai-triage-create").hidden = triage.activeKind === "domain" || !draft.creating;
+    $("#ai-triage-create-open").hidden = triage.activeKind === "domain";
+    $("#ai-triage-create-open").textContent = "+ 新建标签";
+    $("#ai-triage-domain-mode").hidden = triage.activeKind !== "domain";
+    $$("[data-act='ai-triage-domain-mode']").forEach((button) => {
+      const selected = button.dataset.mode === triage.domainMode;
+      button.classList.toggle("is-current", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    });
     $("#ai-triage-create-name").value = draft.createName;
     $("#ai-triage-goal").value = draft.goal;
     $$("[data-act='ai-triage-kind-switch']").forEach((button) => {
@@ -5228,12 +6363,12 @@
         <div class="ai-triage-candidate__head">
           <input type="checkbox" data-act="ai-triage-cand-toggle" data-ai-triage-candidate-id="${esc(candidate.id)}" ${candidate.selected ? "checked" : ""} aria-label="选择 ${esc(candidate.name)}" />
           ${editing
-            ? `<input class="input" type="text" data-ai-triage-candidate-field="name" data-ai-triage-candidate-id="${esc(candidate.id)}" value="${esc(candidate.name)}" aria-label="组名" />`
+            ? `<input class="input" type="text" maxlength="120" data-ai-triage-candidate-field="name" data-ai-triage-candidate-id="${esc(candidate.id)}" value="${esc(candidate.name)}" aria-label="组名" />`
             : `<span class="ai-triage-candidate__name">${esc(candidate.name)}</span>`}
           <span class="ai-triage-candidate__badge">${candidate.existing_group_id ? "已有" : "新"}</span>
         </div>
         ${editing
-          ? `<div class="ai-triage-candidate__edit"><input class="input" type="text" data-ai-triage-candidate-field="criterion" data-ai-triage-candidate-id="${esc(candidate.id)}" value="${esc(candidate.criterion || "")}" aria-label="归入条件" /><button class="link-btn link-btn--primary" type="button" data-act="ai-triage-cand-save" data-ai-triage-candidate-id="${esc(candidate.id)}">保存</button></div>`
+          ? `<div class="ai-triage-candidate__edit"><input class="input" type="text" maxlength="120" data-ai-triage-candidate-field="criterion" data-ai-triage-candidate-id="${esc(candidate.id)}" value="${esc(candidate.criterion || "")}" aria-label="归入条件" /><button class="link-btn link-btn--primary" type="button" data-act="ai-triage-cand-save" data-ai-triage-candidate-id="${esc(candidate.id)}">保存</button></div>`
           : `<p class="ai-triage-candidate__criterion">${esc(candidate.criterion || "")}</p>`}
         <div class="ai-triage-candidate__samples">${samples.map((title) => `<span>${esc(title)}</span>`).join("")}</div>
         <div class="ai-triage-candidate__tools"><button class="link-btn" type="button" data-act="ai-triage-cand-edit" data-ai-triage-candidate-id="${esc(candidate.id)}">✎ 编辑</button><button class="link-btn link-btn--danger" type="button" data-act="ai-triage-cand-remove" data-ai-triage-candidate-id="${esc(candidate.id)}">✕ 移除</button></div>
@@ -5265,11 +6400,10 @@
     const triage = S.aiTriage;
     triage.scopeMode = mode;
     triage.scopeGroupIds.clear();
-    triage.scopeContents = new Set(aiTriageScopeEntries().map(idOf));
     renderAiTriage();
   }
   function aiTriageSetKind(kind) {
-    if (!["tag", "folder"].includes(kind) || kind === S.aiTriage.activeKind) return;
+    if (!["tag", "domain"].includes(kind) || kind === S.aiTriage.activeKind) return;
     S.aiTriage.activeKind = kind;
     renderAiTriage();
   }
@@ -5343,27 +6477,30 @@
       id: group.existing_id || group.id, name: group.name, criterion: group.criterion || "",
     }));
     const baseScopeLabel = ({
-      all: "全部", "without-tag": "不含已有标签", "without-folder": "不含已有收藏夹", folder: "按收藏夹", tag: "按标签",
+      all: "全部", "without-tag": "不含已有标签", "without-domain": "不含领域", domain: "按领域", tag: "按标签",
     })[triage.scopeMode];
-    const scopeGroupNames = (triage.scopeMode === "folder" || triage.scopeMode === "tag")
+    const scopeGroupNames = (triage.scopeMode === "domain" || triage.scopeMode === "tag")
       ? aiTriageExistingGroups(triage.scopeMode)
         .filter((group) => triage.scopeGroupIds.has(group.id))
         .map((group) => group.name)
       : [];
-    const scopeLabel = scopeGroupNames.length
-      ? `${triage.scopeMode === "folder" ? "收藏夹" : "标签"}：${scopeGroupNames.join("、")}`
-      : baseScopeLabel;
+    const rawScopeLabel = scopeGroupNames.length
+      ? `${triage.scopeMode === "domain" ? "领域" : "标签"}：${scopeGroupNames.join("、")}`
+      : String(baseScopeLabel || "");
+    const scopeLabel = rawScopeLabel.length > 200 ? `${rawScopeLabel.slice(0, 199)}…` : rawScopeLabel;
     try {
       const result = await aiTriageRequest("/triage/suggest", {
         content_ids: contentIds,
         target_kind: triage.activeKind,
         scope_label: scopeLabel,
-        goal: draft.goal.trim() || undefined,
+        goal: draft.goal.trim().slice(0, 500) || undefined,
         selected_groups: targetGroups,
       }, controller.signal);
       if (sequence !== draft.suggestSeq || S.aiTriage !== triage) return;
       const selectedCandidates = draft.candidates.filter((candidate) => candidate.selected);
-      const candidates = (result.groups || []).map((group, index) => {
+      const candidates = (result.groups || [])
+        .filter((group) => triage.activeKind !== "domain" || group.existing_group_id)
+        .map((group, index) => {
         const existingId = group.existing_group_id || null;
         const clientId = `suggestion-${sequence}-${index}`;
         return {
@@ -5396,6 +6533,16 @@
     });
     renderAiTriage();
   }
+  function aiTriageSelectAllExistingGroups() {
+    const draft = aiTriageCurrentDraft();
+    aiTriageExistingGroups().forEach((group) => draft.existingIds.add(group.id));
+    draft.candidates.forEach((candidate) => {
+      if (candidate.existing_group_id && draft.existingIds.has(candidate.existing_group_id)) {
+        candidate.selected = true;
+      }
+    });
+    renderAiTriage();
+  }
   function aiTriageRemoveTarget(clientId) {
     const draft = aiTriageCurrentDraft();
     const removed = draft.newGroups.find((group) => group.client_id === clientId);
@@ -5408,6 +6555,7 @@
   }
   function aiTriageCreateGroup() {
     const triage = S.aiTriage;
+    if (triage.activeKind === "domain") return;
     const draft = aiTriageCurrentDraft();
     const name = $("#ai-triage-create-name").value.trim();
     draft.createName = name;
@@ -5570,7 +6718,9 @@
     const evidence = document.createElement("span");
     evidence.className = "ai-triage-review__evidence";
     evidence.dataset.aiTriageEvidence = "true";
-    evidence.textContent = options.error || (options.evidence ? `依据：${options.evidence}` : "");
+    const evidenceText = options.error || (options.evidence ? `依据：${options.evidence}` : "");
+    evidence.textContent = evidenceText;
+    evidence.title = evidenceText;
     row.append(evidence);
     if (options.quickAssign) {
       const assign = document.createElement("button");
@@ -5712,7 +6862,10 @@
       const row = review.failedRows.get(id);
       if (row) {
         const evidence = row.querySelector("[data-ai-triage-evidence]");
-        if (evidence) evidence.textContent = message;
+        if (evidence) {
+          evidence.textContent = message;
+          evidence.title = message;
+        }
       } else {
         const failedRow = aiTriageReviewRow(id, { error: message });
         if (failedRow) {
@@ -5911,6 +7064,14 @@
     });
     renderAiTriageReviewStats();
   }
+  function aiTriagePreviewGroups(groups = []) {
+    return (groups || []).map((group) => ({
+      id: group.id,
+      existing_id: group.existing_id ?? null,
+      name: String(group.name || "").trim().slice(0, 120),
+      criterion: String(group.criterion || "").trim().slice(0, 120),
+    })).filter((group) => group.name);
+  }
   async function aiTriageRunRefine(retrying = false, requestedBatches = null) {
     const triage = S.aiTriage;
     const review = triage.review;
@@ -5931,7 +7092,7 @@
         const priorMaybe = aiTriagePriorMaybe(ids);
         return aiTriageRequest("/triage/refine-maybe", {
           batch_content_ids: ids, target_kind: triage.activeKind,
-          groups: review.targetGroups, prior_maybe: priorMaybe,
+          groups: aiTriagePreviewGroups(review.targetGroups), prior_maybe: priorMaybe,
         }, signal);
       },
       (ids, response) => {
@@ -5968,7 +7129,7 @@
       batches, sequence,
       (ids, signal) => aiTriageRequest("/triage/preview", {
         batch_content_ids: ids, target_kind: triage.activeKind,
-        groups: review.targetGroups,
+        groups: aiTriagePreviewGroups(review.targetGroups),
       }, signal),
       (ids, response) => {
         aiTriageMergePreview(ids, response);
@@ -5994,10 +7155,14 @@
   async function aiTriageStartPreview() {
     if (!S.aiTriage || S.aiTriage.stage !== "setup") return;
     const triage = S.aiTriage;
+    if (pruneAiTriageSelection(triage)) {
+      renderAiTriageSetup();
+      return;
+    }
     const contentIds = S.history.map(idOf).filter((id) => triage.scopeContents.has(id));
     if (!contentIds.length) return toast("请先选择待分拣内容");
     const targetGroups = aiTriageTargetGroups();
-    if (!targetGroups.length) return toast("请先选择或新建标签或收藏夹");
+    if (!targetGroups.length) return toast(triage.activeKind === "domain" ? "请先选择已有领域" : "请先选择或新建标签");
     if (!aiTriageRequireModel()) return;
     triage.contentIds = contentIds;
     triage.review = aiTriageMakeReview(contentIds, targetGroups);
@@ -6107,6 +7272,10 @@
     return {
       apply_token: token,
       target_kind: S.aiTriage.activeKind,
+      ...(S.aiTriage.activeKind === "domain" ? {
+        mode: S.aiTriage.domainMode,
+        confirm_override_content_ids: review.confirmOverrideContentIds || [],
+      } : {}),
       groups: review.targetGroups.filter((group) => groupsWithAssignments.has(group.id)).map((group) => ({
         client_id: group.id, existing_id: group.existing_id || undefined,
         name: group.name, kind: group.kind,
@@ -6122,7 +7291,8 @@
     review.applyError = "";
     const appliedGroups = [...(receipt.created_groups || []), ...(receipt.updated_groups || [])];
     triage.appliedGroups = appliedGroups.map((group) => ({ ...group, kind: group.kind || triage.activeKind }));
-    await Promise.all([refresh("history", { quiet: true }), refresh("tags", { quiet: true }), refresh("folders", { quiet: true })]);
+    invalidateContentSnapshots(review.applyPayload.assignments.map((item) => item.content_id), "ai-triage-apply");
+    await Promise.all([refresh("history", { quiet: true }), refresh("tags", { quiet: true })]);
     if (S.aiTriage !== triage || triage.review !== review) return;
     if (review.continueAfterApply) {
       const ids = review.continueAfterApply;
@@ -6133,10 +7303,42 @@
     triage.stage = "done";
     renderAiTriage();
   }
-  async function aiTriageApply() {
+  async function aiTriageApply(confirmedOverrides = null) {
     const triage = S.aiTriage;
     const review = triage?.review;
     if (!review || review.analyzing || review.applying || review.applyPending || !aiTriageMatchCount()) return;
+    const assignedIds = new Set();
+    review.assignments.forEach((contentIds) => contentIds.forEach((id) => assignedIds.add(id)));
+    const overrideIds = triage.activeKind === "domain"
+      ? [...assignedIds].filter((id) => ["manual", "cleared"].includes(
+        contentOf(triage.contentById.get(id) || S.historyById.get(id)).domain_override_state,
+      )) : [];
+    if (overrideIds.length && confirmedOverrides === null) {
+      const choices = document.createElement("div");
+      const modeLabel = triage.domainMode === "replace" ? "替换" : "追加";
+      for (const id of overrideIds) {
+        const content = contentOf(triage.contentById.get(id) || S.historyById.get(id));
+        const current = (content.domain_ids || []).map((domainId) =>
+          S.topics.find((topic) => topic.id === domainId)?.name || domainId);
+        const suggested = review.targetGroups.filter((group) =>
+          review.assignments.get(group.id)?.has(id)).map((group) => group.name);
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = id;
+        label.append(input, `${content.title || id} · 原领域：${current.join("、") || "无"} · ${modeLabel}：${suggested.join("、")}`);
+        const row = document.createElement("div");
+        row.append(label);
+        choices.append(row);
+      }
+      requestConfirmation("勾选允许修改人工领域的内容。未勾选的内容将跳过。", "应用分拣", () => {
+        if (S.aiTriage !== triage || triage.review !== review) return;
+        return aiTriageApply(Array.from(choices.querySelectorAll("input:checked"), (input) => input.value));
+      });
+      $("#confirm-dialog-message").append(choices);
+      return;
+    }
+    review.confirmOverrideContentIds = (confirmedOverrides || []).filter((id) => overrideIds.includes(id));
     const token = review.applyToken || newOperationId();
     review.applyToken = token;
     review.applyPayload = aiTriageBuildApplyPayload(review, token);
@@ -6264,7 +7466,7 @@
     const triage = S.aiTriage;
     if (!triage || !groupId) return;
     S.activeTagIds = kind === "tag" ? [groupId] : [];
-    S.activeFolderIds = kind === "folder" ? [groupId] : [];
+    S.activeDomainIds = kind === "domain" ? [groupId] : [];
     S.libCollection = null;
     S.libManageOpen = false;
     S.libEditMode = false;
@@ -6349,30 +7551,100 @@
   }
   function renderLibraryGroupFilters() {
     const renderFilter = (kind) => {
-      const isTag = kind === "tag";
-      const groups = isTag ? S.tags : S.folders.filter((folder) => !folder.is_system);
-      const selectedIds = isTag ? S.activeTagIds : S.activeFolderIds;
-      const label = isTag ? "标签" : "收藏夹";
-      const first = groups.find((group) => group.id === selectedIds[0]);
+      const filters = {
+        domain: { groups: S.topics, selected: S.activeDomainIds, label: "领域", menu: "domain" },
+        tag: { groups: S.tags, selected: S.activeTagIds, label: "标签", menu: "tag" },
+        purpose: { groups: PURPOSE_OPTIONS, selected: S.activePurposeCodes, label: "用处", menu: "purpose" },
+      };
+      const { groups, selected: selectedIds, label, menu: menuName } = filters[kind];
+      const emptyLabels = { domain: "未设置领域", tag: "未添加标签", purpose: "未设置用处" };
+      const groupOptions = [{ id: "other", name: emptyLabels[kind] }, ...groups];
+      const first = groupOptions.find((group) => group.id === selectedIds[0]);
       const filterLabel = first
         ? `${first.name}${selectedIds.length > 1 ? ` +${selectedIds.length - 1}` : ""}`
         : label;
-      $(`#lib-${isTag ? "tag" : "folder"}-filter-label`).textContent = filterLabel;
-      const menu = $(`#lib-${isTag ? "tag" : "folder"}-filter-menu`);
-      menu.innerHTML = `<div class="lib-group-filter__items">${groups.length ? groups.map((group) => {
-        const selected = selectedIds.includes(group.id);
-        return `<button class="lib-group-filter__option ${selected ? "is-selected" : ""}" type="button" data-act="lib-group-select" data-kind="${kind}" data-id="${esc(group.id)}" aria-pressed="${selected}"><span>${esc(group.name)}</span><small>${group.content_count ?? 0}</small><span class="lib-group-filter__check" aria-hidden="true">✓</span></button>`;
-      }).join("") : `<span class="lib-group-filter__empty">暂无${label}</span>`}</div><button class="lib-group-filter__clear" type="button" data-act="lib-group-clear" data-kind="${kind}" ${selectedIds.length ? "" : "disabled"}>清除所选</button>`;
+      $(`#lib-${menuName}-filter-label`).textContent = filterLabel;
+      const menu = $(`#lib-${menuName}-filter-menu`);
       menu.hidden = S.libGroupMenu !== kind;
       $(`[data-act="lib-group-menu-toggle"][data-kind="${kind}"]`).setAttribute("aria-expanded", String(!menu.hidden));
+      if (menu.hidden) return;
+      const counts = new Map(groupOptions.map((group) => [group.id, 0]));
+      S.history.forEach((entry) => {
+        const content = contentOf(entry);
+        const ids = kind === "domain" ? content.domain_ids || []
+          : kind === "tag" ? content.tag_ids || [] : content.purposes || [];
+        if (!ids.length) counts.set("other", counts.get("other") + 1);
+        else ids.forEach((id) => counts.set(id, (counts.get(id) || 0) + 1));
+      });
+      const query = String(S.libGroupSearch?.[kind] || "").trim().toLowerCase();
+      const renderOption = (group, isEmpty = false) => {
+        const selected = selectedIds.includes(group.id);
+        const hidden = query && !group.name.toLowerCase().includes(query);
+        return `<button class="lib-group-filter__option ${selected ? "is-selected" : ""} ${isEmpty ? "is-empty-group" : ""}" type="button" data-act="lib-group-select" data-kind="${kind}" data-id="${esc(group.id)}" data-filter-label="${esc(group.name)}" aria-pressed="${selected}" ${hidden ? "hidden" : ""}><span>${esc(group.name)}</span><small>${counts.get(group.id) || 0}</small><span class="lib-group-filter__check" aria-hidden="true">✓</span></button>`;
+      };
+      let itemsHtml = "";
+      let othersToggleHtml = "";
+      if (kind === "domain" && !query) {
+        const populated = groupOptions.filter((group) => (counts.get(group.id) || 0) > 0 || selectedIds.includes(group.id));
+        const emptyOthers = groupOptions.filter((group) => !populated.includes(group));
+        itemsHtml = populated.map((group) => renderOption(group, false)).join("")
+          + (S.libDomainShowOthers && emptyOthers.length ? emptyOthers.map((group) => renderOption(group, true)).join("") : "");
+        if (emptyOthers.length) {
+          othersToggleHtml = `<button class="lib-group-filter__others-toggle ${S.libDomainShowOthers ? "is-expanded" : ""}" type="button" data-act="lib-domain-others-toggle"><span>${S.libDomainShowOthers ? "收起其他分组" : "查看其他分组"}</span><svg class="ico" aria-hidden="true"><use href="#i-down"/></svg></button>`;
+        }
+      } else {
+        itemsHtml = groupOptions.map((group) => renderOption(group, (counts.get(group.id) || 0) === 0)).join("");
+      }
+      const visibleCount = groupOptions.filter((group) => !query || group.name.toLowerCase().includes(query)).length;
+      const search = kind === "purpose" ? "" : `<label class="search search--soft lib-group-filter__search"><svg class="ico"><use href="#i-search"/></svg><input type="search" data-lib-group-search="${kind}" value="${esc(S.libGroupSearch?.[kind] || "")}" placeholder="搜索${label}" aria-label="搜索${label}" /></label>`;
+      menu.innerHTML = `${search}<div class="lib-group-filter__items">${itemsHtml}<span class="lib-group-filter__empty lib-group-filter__empty-search" ${visibleCount ? "hidden" : ""}>没有匹配项</span></div>${othersToggleHtml}<button class="lib-group-filter__clear" type="button" data-act="lib-group-clear" data-kind="${kind}" ${selectedIds.length ? "" : "disabled"}>清除所选</button>`;
+
     };
-    renderFilter("folder");
+    renderFilter("purpose");
     renderFilter("tag");
+    renderFilter("domain");
+    const starred = $("#lib-starred-filter");
+    starred?.setAttribute("aria-pressed", String(S.starredOnly));
+    starred?.classList.toggle("is-current", S.starredOnly);
   }
   function closeLibraryGroupMenu() {
     S.libGroupMenu = null;
+    S.libDomainShowOthers = false;
+    S.libGroupSearch = { domain: "", tag: "" };
     $$(".lib-group-filter__menu").forEach((menu) => { menu.hidden = true; });
     $$(".lib-group-filter__trigger").forEach((trigger) => trigger.setAttribute("aria-expanded", "false"));
+  }
+  function closeLibraryMoreMenu() {
+    S.libMoreOpen = false;
+    S.libCardDisplayOpen = false;
+    const moreMenu = $("#lib-more-menu");
+    const moreBtn = $("#lib-more-btn");
+    const sub = $("#lib-card-display-submenu");
+    const subBtn = $("#lib-card-display-btn");
+    if (moreMenu) moreMenu.hidden = true;
+    if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+    if (sub) sub.hidden = true;
+    if (subBtn) subBtn.setAttribute("aria-expanded", "false");
+  }
+  const CARD_META_LABELS = { purpose: "用处", tag: "标签", domain: "领域" };
+  function renderCardDisplaySubmenu() {
+    const sub = $("#lib-card-display-submenu");
+    const btn = $("#lib-card-display-btn");
+    if (!sub || !btn) return;
+    sub.hidden = !S.libCardDisplayOpen;
+    btn.setAttribute("aria-expanded", String(S.libCardDisplayOpen));
+    if (!S.libCardDisplayOpen) return;
+    sub.innerHTML = S.libCardMetaOrder.map((key) => {
+      const enabled = Boolean(S.libCardMetaVisible[key]);
+      return `<button class="lib-card-display-item ${enabled ? "is-enabled" : ""}" type="button" draggable="true" data-act="lib-card-meta-toggle" data-card-meta-field="${key}" aria-pressed="${enabled}">
+        <svg class="ico lib-card-display-item__grip" aria-hidden="true"><use href="#i-grip"/></svg>
+        <span class="lib-card-display-item__label">${CARD_META_LABELS[key] || key}</span>
+        <span class="lib-card-display-item__check" aria-hidden="true">✓</span>
+      </button>`;
+    }).join("");
+    sub.classList.remove("is-left");
+    const rect = sub.getBoundingClientRect();
+    if (rect.right > window.innerWidth - 12) sub.classList.add("is-left");
   }
   function closeLibraryFilterPanel() {
     if (!S.libFilterOpen) return;
@@ -6382,12 +7654,8 @@
     $("#lib-filter-btn").setAttribute("aria-expanded", "false");
   }
   function renderLibraryGroups() {
-    const renderList = (kind, groups, label) => {
-      const list = $(`#lib-${kind === "tag" ? "tag" : "folder"}-list`);
-      list.innerHTML = groups.length ? groups.map((group) => `<div class="lib-group-row"><span class="lib-group-row__name">${esc(group.name)}</span><small class="lib-group-row__count">${group.content_count ?? 0}</small><div class="lib-group-row__tools"><button class="icon-btn icon-btn--sm" type="button" data-act="lib-group-more" data-kind="${kind}" data-id="${esc(group.id)}" aria-label="${label} ${esc(group.name)} 的更多操作" title="更多操作"><svg class="ico"><use href="#i-more"/></svg></button></div></div>`).join("") : `<p class="lib-group-list__empty">暂无${label}</p>`;
-    };
-    renderList("folder", S.folders.filter((folder) => !folder.is_system), "收藏夹");
-    renderList("tag", S.tags, "标签");
+    const list = $("#lib-tag-list");
+    list.innerHTML = S.tags.length ? S.tags.map((group) => `<div class="lib-group-row"><span class="lib-group-row__name">${esc(group.name)}</span><small class="lib-group-row__count">${group.content_count ?? 0}</small><div class="lib-group-row__tools"><button class="icon-btn icon-btn--sm" type="button" data-act="lib-group-more" data-kind="tag" data-id="${esc(group.id)}" aria-label="标签 ${esc(group.name)} 的更多操作" title="更多操作"><svg class="ico"><use href="#i-more"/></svg></button></div></div>`).join("") : '<p class="lib-group-list__empty">暂无标签</p>';
   }
   const LIBRARY_BATCH_SIZE = 200;
   async function runLibraryBatches(ids, submit) {
@@ -6405,41 +7673,127 @@
     }
     return report;
   }
+  async function applyLibraryStarOperation(starred) {
+    const ids = Array.from(S.selectedContents);
+    if (!ids.length) return;
+    const operation = starred ? "set_starred" : "unset_starred";
+    const report = await runLibraryBatches(ids, (batchIds) => post("/contents/batch-organize", {
+      ids: batchIds, operation,
+    }));
+    if (report.succeeded.length) {
+      invalidateContentSnapshots(report.succeeded, "batch-starred");
+      await refresh("history");
+    }
+    S.selectedContents.clear();
+    report.failed.forEach((item) => S.selectedContents.add(item.id));
+    S.libraryBatchRetry = report.failed.length ? { ids: report.failed.map((item) => item.id), operation, failures: report.failed } : null;
+    renderLibrary();
+    toast(`已更新 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
+  }
+  async function retryLibraryBatch() {
+    const retry = S.libraryBatchRetry;
+    if (!retry?.ids?.length) return;
+    const report = await runLibraryBatches(retry.ids, (batchIds) => post("/contents/batch-organize", {
+      ids: batchIds, operation: retry.operation,
+    }));
+    if (report.succeeded.length) {
+      invalidateContentSnapshots(report.succeeded, "batch-organize-retry");
+      await refresh("history");
+    }
+    S.selectedContents.clear();
+    report.failed.forEach((item) => S.selectedContents.add(item.id));
+    S.libraryBatchRetry = report.failed.length ? { ...retry, ids: report.failed.map((item) => item.id), failures: report.failed } : null;
+    renderLibrary();
+    toast(`已重试 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，仍失败 ${report.failed.length} 条`);
+  }
   function renderLibraryToolbar() {
     const editing = S.libEditMode;
-    const hasCategoryFilters = S.activeTagIds.length > 0 || S.activeFolderIds.length > 0;
+    const sizeInput = $("#lib-cover-size");
+    const coverLayout = activeCoverLayout();
+    sizeInput.hidden = editing || !coverLayout || Boolean(S.libCollection);
+    if (coverLayout) sizeInput.value = S.libCoverSizes[coverLayout];
+    const hasCategoryFilters = S.activeDomainIds.length > 0 || S.activeTagIds.length > 0
+      || S.activePurposeCodes.length > 0 || S.starredOnly;
     const hasFilters = hasCategoryFilters || Object.values(S.libFilters).some(Boolean);
     const refreshButton = $("#lib-refresh-btn");
-    refreshButton.disabled = S.libraryRefreshing;
-    refreshButton.setAttribute("aria-busy", String(S.libraryRefreshing));
-    refreshButton.hidden = editing;
+    if (refreshButton) {
+      refreshButton.disabled = S.libraryRefreshing;
+      refreshButton.setAttribute("aria-busy", String(S.libraryRefreshing));
+    }
+    const moreAnchor = $("#lib-more-anchor");
+    if (moreAnchor) moreAnchor.hidden = editing;
+    const moreMenu = $("#lib-more-menu");
+    const moreBtn = $("#lib-more-btn");
+    if (moreMenu && moreBtn) {
+      moreMenu.hidden = editing || !S.libMoreOpen;
+      moreBtn.setAttribute("aria-expanded", String(!moreMenu.hidden));
+    }
+    renderCardDisplaySubmenu();
     $("#lib-filter-btn").hidden = editing;
-    $('[data-act="lib-trash"]').hidden = editing;
-    $("#lib-edit-btn").textContent = editing ? "退出编辑" : "编辑";
+    const editBtn = $("#lib-edit-btn");
+    editBtn.textContent = editing ? "退出多选" : "多选";
+    editBtn.classList.toggle("btn--primary", editing);
+    editBtn.classList.toggle("btn--neutral", !editing);
+    const viewSwitch = $("#lib-view-switch");
+    if (viewSwitch) {
+      viewSwitch.hidden = editing;
+      $$(".lib-view-switch__btn", viewSwitch).forEach((btn) => {
+        const active = btn.dataset.arg === S.libView;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+    }
     const viewButton = $("#lib-view-menu");
-    viewButton.hidden = editing;
-    viewButton.textContent = `视图：${S.libView === "intro" ? "简介" : "封面"} ▾`;
+    if (viewButton) {
+      viewButton.hidden = true;
+      viewButton.textContent = `视图：${S.libView === "intro" ? "简介" : "封面"} ▾`;
+    }
     const visibleIds = visibleLibraryContentIds();
+    const visibleIdSet = new Set(visibleIds);
+    const selCount = S.selectedContents.size;
+    const visibleSelectedCount = Array.from(S.selectedContents).filter((id) => visibleIdSet.has(id)).length;
+    const hiddenSelectedCount = Math.max(0, selCount - visibleSelectedCount);
+    const selectedText = hiddenSelectedCount > 0
+      ? `已选 ${selCount} 条（${hiddenSelectedCount} 条不在当前筛选）`
+      : `已选 ${selCount} 条`;
+    const dock = $("#lib-floating-dock");
+    if (dock) {
+      dock.hidden = !(editing && selCount > 0);
+      const dockCount = $("#lib-dock-count");
+      if (dockCount) dockCount.textContent = selectedText;
+      const selectedEntries = S.history.filter((entry) => S.selectedContents.has(idOf(entry)));
+      const allStarred = selCount > 0 && selectedEntries.every((entry) => contentOf(entry).starred);
+      const dockStar = $("#lib-dock-star");
+      const dockUnstar = $("#lib-dock-unstar");
+      if (dockStar) dockStar.hidden = allStarred;
+      if (dockUnstar) dockUnstar.hidden = !allStarred;
+    }
     const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => S.selectedContents.has(id));
     $("#lib-select-all").hidden = !editing;
-    $("#lib-select-all").textContent = allVisibleSelected ? "取消全选" : "全选";
+    $("#lib-select-all").textContent = allVisibleSelected ? "取消全选" : "全选当前结果";
     $("#lib-selected-count").hidden = !editing;
-    $("#lib-selected-count").textContent = `已选 ${S.selectedContents.size} 条`;
+    $("#lib-selected-count").textContent = selectedText;
     const triageSelected = $("#ai-triage-open-selected");
-    triageSelected.hidden = !editing;
-    triageSelected.disabled = S.selectedContents.size === 0;
-    triageSelected.textContent = `AI 分拣 (${S.selectedContents.size})`;
+    triageSelected.hidden = true;
+    triageSelected.disabled = selCount === 0;
+    triageSelected.textContent = `AI 分拣 (${selCount})`;
     $('[data-act="ai-triage-open"]').hidden = editing;
-    $("#lib-batch-copy").hidden = !editing;
-    $("#lib-batch-copy").disabled = S.selectedContents.size === 0;
-    const removeCurrent = $("#lib-batch-remove-current");
-    removeCurrent.hidden = !editing || !currentSingleGroup();
-    removeCurrent.disabled = S.currentGroupRemoving;
-    removeCurrent.textContent = S.currentGroupRemoving ? "移出中…" : "移出当前组";
-    $("#lib-delete-btn").hidden = !(editing && S.selectedContents.size > 0);
+    $("#lib-batch-edit").hidden = true;
+    $("#lib-batch-edit").disabled = selCount === 0;
+    $("#lib-set-starred").hidden = true;
+    $("#lib-unset-starred").hidden = true;
+    $("#lib-set-starred").disabled = selCount === 0;
+    $("#lib-unset-starred").disabled = selCount === 0;
+    $("#lib-batch-retry").hidden = !editing || !S.libraryBatchRetry?.ids?.length;
+    $("#lib-batch-retry").textContent = `重试失败 (${S.libraryBatchRetry?.ids?.length || 0})`;
+    const failureDetails = $("#lib-batch-failures");
+    if (failureDetails) {
+      failureDetails.hidden = !editing || !S.libraryBatchRetry?.failures?.length;
+      failureDetails.innerHTML = failureDetails.hidden ? "" : renderBatchFailures(S.libraryBatchRetry.failures);
+    }
+    $("#lib-delete-btn").hidden = true;
     $("#lib-filter-btn").classList.toggle("is-active", Object.values(S.libFilters).some(Boolean));
-    $("#lib-group-toolbar").hidden = Boolean(S.libMode);
-    $("#lib-filter-panel").hidden = Boolean(S.libMode) || !S.libFilterOpen;
+    $("#lib-filter-panel").hidden = !S.libFilterOpen;
     $("#lib-filter-btn").setAttribute("aria-expanded", String(!$("#lib-filter-panel").hidden));
     $("#lib-filter-clear-all").hidden = !hasFilters;
     const total = $('[data-act="lib-total"]');
@@ -6450,7 +7804,28 @@
       button.setAttribute("aria-pressed", String(S.libFilters.platform === button.dataset.value));
     });
     $("#lib-grid").classList.toggle("is-editing", editing);
-    $("#lib-grid").classList.toggle("is-managing", S.libMode !== null);
+  }
+  function syncLibrarySelectionUi() {
+    const grid = $("#lib-grid");
+    if (!grid) return;
+    $$("[data-content-pick]", grid).forEach((input) => {
+      const selected = S.selectedContents.has(input.dataset.contentPick);
+      input.checked = selected;
+      input.closest(".tile")?.classList.toggle("is-selected", selected);
+    });
+    const groups = libraryGroups();
+    $$("[data-collection-pick]", grid).forEach((input) => {
+      const group = groups.collections.find((item) => item.id === input.dataset.collectionPick);
+      if (!group) return;
+      const count = group.entries.length;
+      const selectedCount = group.entries.filter((entry) => S.selectedContents.has(idOf(entry))).length;
+      input.dataset.selectedCount = String(selectedCount);
+      input.dataset.totalCount = String(count);
+      input.checked = selectedCount === count;
+      input.indeterminate = selectedCount > 0 && selectedCount < count;
+      input.closest(".tile--collection")?.classList.toggle("is-selected", selectedCount > 0);
+    });
+    renderLibraryToolbar();
   }
 
   const FILTER_DIMENSIONS = [
@@ -6480,24 +7855,6 @@
     const label = FILTER_DIMENSIONS.find(([key]) => key === dim)?.[1] || "";
     panel.innerHTML = `<div class="lib-filter-panel__row"><button class="link-btn" type="button" data-act="lib-filter-back">‹ ${label}</button>${FILTER_VALUES[dim].map(([value, text, disabled]) =>
       `<button class="lib-filter-panel__item ${!disabled && S.libFilters[dim] === value ? "is-current" : ""}" type="button" ${disabled ? 'disabled aria-disabled="true"' : ""} data-act="lib-filter-value" data-dim="${dim}" data-value="${value}">${text}</button>`).join("")}${clear}</div>`;
-  }
-  function candidateEntries() {
-    const key = S.libModeKind === "tag" ? "tag_ids" : "favorite_folder_ids";
-    const scopeId = S.libModeTargetId;
-    return S.history.filter((entry) => !(contentOf(entry)[key] || []).includes(scopeId));
-  }
-  function renderLibraryModeBar() {
-    const bar = $("#lib-mode-bar");
-    bar.hidden = !S.libMode;
-    if (!S.libMode) { bar.innerHTML = ""; return; }
-    const isTag = S.libModeKind === "tag";
-    const group = (isTag ? S.tags : S.folders).find((item) => item.id === S.libModeTargetId);
-    const groupName = group?.name || (isTag ? "标签" : "收藏夹");
-    const action = S.libMode === "add"
-      ? `<button class="btn btn--primary" type="button" data-act="lib-mode-add"${S.libraryModeBusy ? " disabled" : ""}>${S.libraryModeBusy ? "添加中…" : `添加到「${esc(groupName)}」`}</button>`
-      : `<button class="link-btn link-btn--danger" type="button" data-act="lib-mode-remove"${S.libraryModeBusy ? " disabled" : ""}>${S.libraryModeBusy ? "移除中…" : `从「${esc(groupName)}」移除`}</button>`;
-    const operation = S.libMode === "add" ? `添加到${isTag ? "标签" : "收藏夹"}「${esc(groupName)}」` : `从${isTag ? "标签" : "收藏夹"}「${esc(groupName)}」移除`;
-    bar.innerHTML = `<button class="link-btn" type="button" data-act="lib-mode-cancel">取消</button><span class="lib-mode-bar__count">${operation} · 已选 ${S.pickedContents.size} 项</span>${action}`;
   }
   function renderTrash() {
     const items = S.trash || [];
@@ -6560,7 +7917,17 @@
       newButton.disabled = S.askCreating;
       updateSettingsActionLabel(newButton, S.askCreating ? "创建中…" : newButton.dataset.askIdleLabel);
     }
-    if (S.settings?.ai_ask_cloud_configured && !S.askIndexStatusLoading) {
+    const askConfigSignature = JSON.stringify([
+      S.settings?.enable_ai_ask, S.settings?.ai_ask_cloud_configured,
+      S.settings?.ai_ask_cloud_key_status,
+    ]);
+    const configChanged = askConfigSignature !== askIndexConfigSignature;
+    const indexActive = ["running", "pending"].includes(S.askIndexStatus?.status);
+    const statusDue = Date.now() - askIndexStatusLoadedAt >= 4000;
+    if (S.route === "ask" && S.settings?.ai_ask_cloud_configured
+      && !S.askIndexStatusLoading && (configChanged || indexActive || statusDue)) {
+      askIndexConfigSignature = askConfigSignature;
+      askIndexStatusLoadedAt = Date.now();
       S.askIndexStatusLoading = true;
       api("/ask/index/status").then((status) => {
         S.askIndexStatus = status;
@@ -6573,102 +7940,129 @@
     updateScopeSummary();
     renderAskStream();
   }
-  function scopeEntries(level) {
-    return S.history.filter((entry) => {
-      const content = contentOf(entry);
-      if (level.kind === "tag") {
-        if (level.id === "other") return !(content.tag_ids || []).length;
-        return (content.tag_ids || []).includes(level.id);
-      }
-      if (level.id === "all") return Boolean(content.favorite);
-      return (content.favorite_folder_ids || []).includes(level.id);
+  function scopeFilterMatches(content, scope) {
+    const dimensions = [
+      { ids: scope.domains || new Set(), values: content.domain_ids || [], empty: "other" },
+      { ids: scope.tags || new Set(), values: content.tag_ids || [], empty: "other" },
+      { ids: scope.purposes || new Set(), values: content.purposes || [], empty: "other" },
+    ];
+    return dimensions.every(({ ids, values, empty }) => !ids.size
+      || (ids.has(empty) && !values.length) || values.some((id) => ids.has(id)));
+  }
+  function scopeEntries() {
+    return S.history.filter((entry) => scopeFilterMatches(contentOf(entry), {
+      domains: S.scopeDomains, tags: S.scopeTags, purposes: S.scopePurposes,
+    }));
+  }
+  function scopeGroups(kind) {
+    const groups = kind === "domain" ? S.topics
+      : kind === "tag" ? S.tags : PURPOSE_OPTIONS;
+    const field = kind === "domain" ? "domain_ids" : kind === "tag" ? "tag_ids" : "purposes";
+    const counts = new Map(groups.map((item) => [item.id, 0]));
+    let emptyCount = 0;
+    S.history.forEach((entry) => {
+      const values = contentOf(entry)[field] || [];
+      if (!values.length) emptyCount += 1;
+      values.forEach((id) => counts.set(id, (counts.get(id) || 0) + 1));
     });
+    return [...groups.map((item) => ({ ...item, count: counts.get(item.id) || 0 })),
+      { id: "other", name: "未分配", count: emptyCount }];
   }
   function renderScopeList() {
     const box = $("#ask-scope-list");
     const title = $("#ask-scope-title");
     if (!box || !title) return;
-    const level = S.scopeLevel;
-    if (S.scopeKind === "all" || level) {
-      // 图四/C10：全库逐条列出全部内容，可逐条勾选进 content_ids；标签/收藏夹保持两级下钻。
-      const entries = S.scopeKind === "all" ? S.history : scopeEntries(level);
-      title.textContent = level ? `${level.name} · ${entries.length} 条` : `全部内容 · ${entries.length} 条`;
-      const back = level ? `<button class="scope-back" type="button" data-act="scope-back">‹ 返回${S.scopeKind === "tag" ? "标签" : "收藏夹"}</button>` : "";
-      box.innerHTML = back + (entries.length ? entries.map((entry) => {
-        const content = contentOf(entry);
-        const label = esc(content.title || "未命名内容");
-        return `<label class="scope-item"><input type="checkbox" data-scope-content="${esc(content.id)}" ${S.scopeContents.has(content.id) ? "checked" : ""} /><span title="${label}">${label}</span></label>`;
-      }).join("") : `<p class="scope-empty">该分组下暂无内容</p>`);
+    if (S.route !== "ask" || S.askState === "collapsed" || box.closest("[hidden]")) {
+      box.innerHTML = "";
+      delete box.dataset.renderSignature;
       return;
     }
-    const groups = S.scopeKind === "tag"
-      ? [...S.tags.map((tag) => ({ id: tag.id, name: tag.name, count: tag.content_count ?? 0 })),
-         { id: "other", name: "其他", count: S.history.filter((e) => !(contentOf(e).tag_ids || []).length).length }]
-      : S.folders.map((folder) => ({ id: folder.id, name: folder.name, count: folder.content_count ?? 0 }));
-    title.textContent = S.scopeKind === "tag" ? "选择标签" : "选择收藏夹";
-    box.innerHTML = groups.length ? groups.map((group) =>
-      `<button class="scope-group" type="button" data-scope-group="${esc(group.id)}" data-scope-group-name="${esc(group.name)}"><span>${esc(group.name)}</span><span>${group.count} 条 ›</span></button>`).join("")
-      : `<p class="scope-empty">暂无可选分组</p>`;
+    const signature = JSON.stringify([
+      S.scopeKind,
+      S.historyVersion,
+      (S.topics || []).map((item) => [item.id, item.name]),
+      (S.tags || []).map((item) => [item.id, item.name]),
+      [...S.scopeDomains].sort(), [...S.scopeTags].sort(), [...S.scopePurposes].sort(),
+      [...S.scopeContents].sort(),
+    ]);
+    if (box.dataset.renderSignature === signature) return;
+    box.dataset.renderSignature = signature;
+    const filterable = ["domain", "tag", "purpose"].includes(S.scopeKind);
+    const groups = filterable ? scopeGroups(S.scopeKind) : [];
+    const selected = S.scopeKind === "domain" ? S.scopeDomains
+      : S.scopeKind === "tag" ? S.scopeTags : S.scopePurposes;
+    const entries = scopeEntries();
+    const controls = filterable ? `<div class="scope-groups">${groups.map((group) => {
+      const active = selected.has(group.id);
+      return `<button class="scope-group ${active ? "is-current" : ""}" type="button" data-scope-group="${esc(group.id)}" aria-pressed="${active}"><span>${esc(group.name)}</span><span>${group.count}</span></button>`;
+    }).join("")}</div>` : "";
+    title.textContent = `${S.scopeKind === "all" ? "全部内容" : "筛选内容"} · ${entries.length} 条`;
+    box.innerHTML = controls + (entries.length ? entries.map((entry) => {
+      const content = contentOf(entry);
+      const label = esc(content.title || "未命名内容");
+      return `<label class="scope-item"><input type="checkbox" data-scope-content="${esc(content.id)}" ${S.scopeContents.has(content.id) ? "checked" : ""} /><span title="${label}">${label}</span></label>`;
+    }).join("") : `<p class="scope-empty">该范围下暂无内容</p>`);
   }
   function scopePayload() {
-    // 图四/C10：全库逐条勾选的内容通过 content_ids 提交；未逐条勾选时按范围类型。
     const contents = Array.from(S.applied.contents || []);
-    const tagIds = Array.from(S.applied.tags || []).filter((id) => id !== "other");
+    const domainIds = [...(S.applied.domains || [])].filter((id) => id !== "other");
+    const tagIds = [...(S.applied.tags || [])].filter((id) => id !== "other");
+    const purposes = [...(S.applied.purposes || [])].filter((id) => id !== "other");
+    const unassignedDomain = Boolean(S.applied.domains?.has("other"));
     const untagged = Boolean(S.applied.tags?.has("other"));
-    const folderIds = Array.from(S.applied.folders || []).filter((id) => id !== "all");
-    let kind = "all";
-    if (contents.length) kind = "selected";
-    else if (S.applied.kind === "folder") kind = "favorites";
+    const unassignedPurpose = Boolean(S.applied.purposes?.has("other"));
+    const kind = S.applied.kind;
     return {
       kind, material_scope: "full",
       content_ids: contents,
-      tag_ids: contents.length || kind === "favorites" ? [] : tagIds,
-      favorite_folder_ids: contents.length ? [] : (kind === "favorites" ? folderIds : []),
-      untagged: contents.length || kind === "favorites" ? false : untagged,
+      domain_ids: contents.length ? [] : domainIds,
+      tag_ids: contents.length ? [] : tagIds,
+      purposes: contents.length ? [] : purposes,
+      unassigned_domain: contents.length ? false : unassignedDomain,
+      untagged: contents.length ? false : untagged,
+      unassigned_purpose: contents.length ? false : unassignedPurpose,
     };
+  }
+  function scopeDraftKind() {
+    if (S.scopeSelectingContents) return S.scopeContents.size ? "selected" : null;
+    if (S.scopeDomains.size || S.scopeTags.size || S.scopePurposes.size) return "filtered";
+    return S.scopeKind === "all" ? "all" : null;
   }
   function updateScopeSummary() {
     $("#ask-scope-summary").textContent = `已选 ${S.scopeContents.size} 条 · 共 ${S.history.length} 条`;
     const stable = (scope) => JSON.stringify([
-      scope.kind,
-      [...(scope.tags || [])].sort(),
-      [...(scope.folders || [])].sort(),
-      [...(scope.contents || [])].sort(),
+      [...(scope.domains || [])].sort(), [...(scope.tags || [])].sort(),
+      [...(scope.purposes || [])].sort(), [...(scope.contents || [])].sort(),
     ]);
-    const pending = stable({ kind: S.scopeKind, tags: S.scopeTags, folders: S.scopeFolders, contents: S.scopeContents })
+    const pending = stable({ domains: S.scopeDomains, tags: S.scopeTags,
+      purposes: S.scopePurposes, contents: S.scopeContents })
       !== stable(S.applied);
     const applyButton = $('[data-act="ask-apply"]');
+    if (applyButton) applyButton.disabled = !scopeDraftKind();
     applyButton?.classList.toggle("is-pending", pending);
     applyButton?.setAttribute("data-pending", String(pending));
 
-    const applied = S.applied;
-    const selectedIds = applied.contents || new Set();
-    let count = selectedIds.size;
-    let label = "已选内容";
-    if (!count) {
-      if (applied.kind === "tag") {
-        const tags = applied.tags || new Set();
-        const names = [...tags].map((id) => id === "other" ? "其他" : S.tags.find((item) => item.id === id)?.name).filter(Boolean);
-        label = names.length ? names.join("、") : "标签";
-        count = S.history.filter((entry) => {
-          const ids = contentOf(entry).tag_ids || [];
-          return (tags.has("other") && !ids.length) || ids.some((id) => tags.has(id));
-        }).length;
-      } else if (applied.kind === "folder") {
-        const folders = applied.folders || new Set();
-        label = folders.size ? [...folders].map((id) => S.folders.find((item) => item.id === id)?.name).filter(Boolean).join("、") || "收藏夹" : "收藏夹";
-        count = S.history.filter((entry) => {
-          const ids = contentOf(entry).favorite_folder_ids || [];
-          return folders.size ? ids.some((id) => folders.has(id)) : Boolean(contentOf(entry).favorite);
-        }).length;
-      } else {
-        label = "全库";
-        count = S.history.length;
-      }
-    }
+    const detailId = S.sessionDetail?.id || S.sessionDetail?.session_id;
+    const override = S.sessionId ? S.askScopeOverrides.get(S.sessionId) : null;
+    const saved = detailId === S.sessionId ? S.sessionDetail?.scope : null;
+    const payload = S.sessionId ? override || saved : scopePayload();
+    const count = !payload ? null : !override && saved && Array.isArray(saved.content_ids)
+      ? saved.content_ids.length
+      : payload.kind === "selected" ? payload.content_ids.length
+        : S.history.filter((entry) => scopeFilterMatches(contentOf(entry), {
+          domains: new Set([...(payload.domain_ids || []), ...(payload.unassigned_domain ? ["other"] : [])]),
+          tags: new Set([...(payload.tag_ids || []), ...(payload.untagged ? ["other"] : [])]),
+          purposes: new Set([...(payload.purposes || []), ...(payload.unassigned_purpose ? ["other"] : [])]),
+        })).length;
+    const label = !payload ? "会话范围待载入"
+      : payload.kind === "favorites" || payload.favorite_folder_ids?.length
+        ? (payload.legacy_favorite_folder_names?.length
+          ? `旧收藏夹 · ${payload.legacy_favorite_folder_names.join("、")}` : "旧收藏夹范围")
+        : payload.kind === "selected" ? "已选内容"
+        : payload.kind === "filtered" || payload.tag_ids?.length || payload.untagged ? "筛选范围" : "全库";
     const index = S.askIndexStatus?.status === "running" && S.askIndexStatus.total > 0
       ? ` · 补建索引 ${S.askIndexStatus.processed}/${S.askIndexStatus.total}` : "";
-    $("#ask-scope-note").textContent = `当前生效 · ${label} · ${count} 条${index}`;
+    $("#ask-scope-note").textContent = `当前生效 · ${label}${count === null ? "" : ` · ${count} 条`}${index}`;
   }
   /* C8：真实回答时间取自消息自身持久化的时间字段，重开同一会话值不变。 */
   function answerTime(query, detail) {
@@ -6740,13 +8134,19 @@
       $("#ask-talk-head").textContent = "今天 · AI 产品拆解";
       stream.innerHTML = `<div class="bubble">按当前范围里的内容，帮我拆解一个 AI 产品的核心模块</div>
         <div class="answer"><div class="answer__label"><svg class="ico"><use href="#i-spark"/></svg> AI 回答</div>
-          <div class="answer__body">${mdToHtml("1. 内容接入：链接与本地文件统一进入任务队列\n2. 知识库：按标签与收藏夹整理归档\n3. AI 问答：限定范围后回答并附来源")}</div>
+          <div class="answer__body">${mdToHtml("1. 内容接入：链接与本地文件统一进入任务队列\n2. 知识库：按领域、标签与用途整理归档，并用星标标记重点\n3. AI 问答：限定范围后回答并附来源")}</div>
           <button class="answer__sources" type="button" data-act="answer-sources" data-source-key="skel">来源：所选范围 · ${S.history.length} 条内容<svg class="ico"><use href="#i-chev-right"/></svg></button></div>`;
+      stream._askRenderHtml = "";
+      if (stream.dataset) stream.dataset.askSessionId = String(S.sessionId || "");
       renderAskControls();
       return;
     }
+    const sessionKey = String(S.sessionId || "");
+    const sessionSwitched = Boolean(stream.dataset && stream.dataset.askSessionId !== sessionKey);
+    const wasNearBottom = !stream.scrollHeight || (stream.scrollHeight - stream.scrollTop - stream.clientHeight < 80);
+    const prevScrollTop = stream.scrollTop || 0;
     $("#ask-talk-head").textContent = detail?.title ? `今天 · ${detail.title}` : "今天 · 新会话";
-    stream.innerHTML = messages.flatMap((source, index) => {
+    const nextHtml = messages.flatMap((source, index) => {
       const queryId = String(source.id || source.query_id || "");
       const query = { ...source, ...(S.askQueries.get(queryId) || {}) };
       const blocks = [`<div class="bubble">${esc(query.question || query.text || "")}</div>`];
@@ -6774,21 +8174,19 @@
             }).join("");
           },
         );
-        const scopeIds = Array.isArray(query.scope?.content_ids) ? query.scope.content_ids : [];
-        const ids = citedIds.length ? citedIds : (scopeIds.length ? scopeIds : S.history.map(idOf));
         const key = `q${index}`;
-        sourceRefs.set(key, ids);
-        const label = citedIds.length
-          ? `来源：${citedIds.length} 条内容`
-          : (query.scope?.count != null ? `来源：所选范围 · ${query.scope.count} 条内容` : `来源：${ids.length} 条内容`);
+        if (citedIds.length) sourceRefs.set(key, citedIds);
+        const sourceBtnHtml = citedIds.length
+          ? `<button class="answer__sources" type="button" data-act="answer-sources" data-source-key="${key}">引用来源：${citedIds.length} 条内容<svg class="ico"><use href="#i-chev-right"/></svg></button>`
+          : "";
         blocks.push(`<div class="answer"><div class="answer__label"><svg class="ico"><use href="#i-spark"/></svg> AI 回答</div>
           <div class="answer__body">${answerHtml}</div>
-          <button class="answer__sources" type="button" data-act="answer-sources" data-source-key="${key}">${esc(label)}<svg class="ico"><use href="#i-chev-right"/></svg></button>
+          ${sourceBtnHtml}
           ${time ? `<div class="answer__time">${esc(time)}</div>` : ""}</div>`);
       }
       const saved = result.saved_article;
       if (saved?.content_id) {
-        const location = saved.folder_path?.join(" / ") || "收藏根目录";
+        const location = saved.folder_path?.join(" / ") || "知识库";
         const details = [location, ...(saved.tags || [])].join(" · ");
         blocks.push(`<div class="answer">
           <button class="answer__sources" type="button" data-act="source-open" data-arg="${esc(saved.content_id)}">${esc(saved.title)}</button>
@@ -6800,7 +8198,12 @@
       if (status) blocks.push(status);
       return blocks;
     }).join("");
-    stream.scrollTop = stream.scrollHeight;
+    if (stream._askRenderHtml !== nextHtml) {
+      stream.innerHTML = nextHtml;
+      stream._askRenderHtml = nextHtml;
+      stream.scrollTop = (sessionSwitched || wasNearBottom) ? stream.scrollHeight : prevScrollTop;
+    }
+    if (stream.dataset) stream.dataset.askSessionId = sessionKey;
     renderAskControls();
   }
   function updateAskQuery(query, sessionId, { keepReadError = false, requestSeq = null, render = true } = {}) {
@@ -6869,6 +8272,7 @@
       const mergedMessages = messages.map((query) =>
         S.askQueries.get(String(query.id || query.query_id || "")) || query);
       S.sessionDetail = { ...detail, messages: mergedMessages };
+      updateScopeSummary();
       S.lastQueryId = String(mergedMessages.at(-1)?.id || mergedMessages.at(-1)?.query_id || "") || null;
       renderAskStream();
       mergedMessages.filter((query) => ASK_ACTIVE_STATUSES.has(query.status)).forEach((query) => {
@@ -6881,8 +8285,8 @@
     }
   }
   function requireAskCloudKey() {
-    if (S.settings?.ai_ask_cloud_configured) return true;
-    toast("未配置可用的硅基流动检索/重排密钥，无法使用 AI 问答。请前往设置 → 模型。");
+    if (S.settings?.ai_ask_cloud_configured || S.askIndexStatus?.retrieval_configured) return true;
+    toast("尚未配置可用的嵌入模型密钥，无法使用 AI 问答。请前往设置 → 模型。");
     return false;
   }
   async function askSend() {
@@ -6896,23 +8300,26 @@
     }
     const sessionBeforeSend = S.sessionId;
     const isFollowup = askMessagesForCurrentSession().length > 0;
-    const scope = scopePayload();
+    const override = sessionBeforeSend ? S.askScopeOverrides.get(sessionBeforeSend) : null;
+    const scope = sessionBeforeSend ? override : scopePayload();
     S.askPending = { id: `pending-${Date.now()}`, session_id: sessionBeforeSend,
       question, scope, status: "submitting" };
     S.askSubmitting = true;
     renderAskStream();
     try {
       const result = await post("/ask/queries", {
-        question, session_id: sessionBeforeSend, confirmed_scope: scope,
+        question, session_id: sessionBeforeSend, ...(scope ? { confirmed_scope: scope } : {}),
       });
       const queryId = String(result.query_id || result.id || "");
       const sessionId = result.session_id || sessionBeforeSend;
       if (!queryId || !sessionId) throw new Error("服务未返回问答任务编号");
+      if (override && S.askScopeOverrides.get(sessionBeforeSend) === override) {
+        S.askScopeOverrides.delete(sessionBeforeSend);
+      }
       const askCounters = { ask_queries_total: 1 };
       if (isFollowup) askCounters.ask_followup_queries = 1;
       if (S.applied?.contents?.size > 0) askCounters.ask_scope_items_count = 1;
-      else if (S.applied?.kind === "folder") askCounters.ask_scope_folder_count = 1;
-      else if (S.applied?.kind === "tag") askCounters.ask_scope_tag_count = 1;
+      else if (S.applied?.domains?.size || S.applied?.tags?.size || S.applied?.purposes?.size) askCounters.ask_scope_filtered_count = 1;
       else askCounters.ask_scope_all_count = 1;
       trackUsage(askCounters);
       if (S.sessionId === sessionBeforeSend) S.sessionId = sessionId;
@@ -6921,6 +8328,13 @@
       updateAskQuery({ id: queryId, session_id: sessionId, question, scope,
         status: result.status || "queued" }, sessionId);
       void refresh("sessions").then(() => { if (S.route === "ask") renderAsk(); });
+      if (S.sessionId === sessionId) {
+        if (scope && (S.sessionDetail?.id || S.sessionDetail?.session_id) === sessionId) {
+          S.sessionDetail = { ...S.sessionDetail, scope: null };
+        }
+        updateScopeSummary();
+        void loadAskSession(sessionId);
+      }
       void watchAskQuery(queryId, sessionId);
     } catch (error) {
       S.askPending = null;
@@ -6983,29 +8397,67 @@
     void watchAskQuery(queryId, sessionId);
   }
 
-  /* ------------------------- 图五：设置（左侧分区，右侧面板；ASR 按引擎分支） ------------------------- */
+  /* ------------------------- 图五：设置（左侧分区，右侧面板） ------------------------- */
   const PLATFORM_LABELS = { bilibili: "B站", xiaohongshu: "小红书" };
-  const SECTION_TITLES = { platform: "平台", asr: "ASR 云端模型", model: "大语言模型", storage: "存储", appearance: "外观", access: "访问", about: "关于" };
+  const SECTION_TITLES = { platform: "平台", model: "模型", storage: "存储", appearance: "外观", access: "访问", about: "关于" };
   function applyUiSkin(skin) {
-    document.documentElement.dataset.uiSkin = skin === "warm-blue" ? "warm-blue" : "default";
+    document.documentElement.dataset.uiSkin = ["warm-blue", "sky-magazine"].includes(skin) ? skin : "default";
   }
   function applyUiTheme(theme) {
+    const prev = S.uiTheme;
     S.uiTheme = theme === "night" ? "night" : "light";
     localStorage.setItem("kb.theme", S.uiTheme);
     document.documentElement.dataset.theme = S.uiTheme;
+    if (typeof window !== "undefined" && window.chrome?.webview?.postMessage) {
+      try {
+        window.chrome.webview.postMessage({ platform: "system", action: "set_theme", theme: S.uiTheme });
+      } catch {}
+    }
+    if (prev !== S.uiTheme && typeof document !== "undefined") {
+      if (S.route === "library") renderLibrary();
+      else if (S.route === "tasks") renderJobs();
+    }
   }
   const SUMMARY_PROVIDER_PRESETS = [
-    { label: "DeepSeek", url: "https://api.deepseek.com/v1" },
-    { label: "硅基流动", url: "https://api.siliconflow.cn/v1" },
-    { label: "阿里云百炼", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
-    { label: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4" },
-    { label: "OpenAI", url: "https://api.openai.com/v1" },
+    { provider: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1" },
+    { provider: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1" },
+    { provider: "bailian", label: "阿里云百炼", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+    { provider: "zhipu", label: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4" },
+    { provider: "openai", label: "OpenAI", url: "https://api.openai.com/v1" },
+    { provider: "ark", label: "火山引擎方舟", url: "https://ark.cn-beijing.volces.com/api/v3", extension: true },
+    { provider: "xai", label: "xAI Grok", url: "https://api.x.ai/v1", extension: true },
   ];
   const ASR_PROVIDER_PRESETS = [
-    { label: "硅基流动", url: "https://api.siliconflow.cn/v1/audio/transcriptions" },
-    { label: "Groq", url: "https://api.groq.com/openai/v1/audio/transcriptions" },
-    { label: "OpenAI", url: "https://api.openai.com/v1/audio/transcriptions" },
+    { provider: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1/audio/transcriptions" },
+    { provider: "groq", label: "Groq", url: "https://api.groq.com/openai/v1/audio/transcriptions" },
+    { provider: "openai", label: "OpenAI", url: "https://api.openai.com/v1/audio/transcriptions" },
+    { provider: "bailian", label: "阿里云百炼", url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", extension: true },
+    { provider: "zhipu", label: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4/audio/transcriptions", extension: true },
+    { provider: "xai", label: "xAI Grok", url: "https://api.x.ai/v1/stt", extension: true },
   ];
+  const RETRIEVAL_PROVIDER_PRESETS = {
+    rerank: [
+      { provider: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen3-Reranker-8B" },
+      { provider: "bailian", label: "阿里云百炼", url: "https://dashscope.aliyuncs.com/compatible-api/v1", model: "qwen3-rerank" },
+      { provider: "zhipu", label: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4", model: "rerank" },
+      { provider: "custom", label: "自定义", url: "", model: "" },
+    ],
+    embedding: [
+      { provider: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen3-Embedding-8B", dimensions: "1024" },
+      { provider: "bailian", label: "阿里云百炼", url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.7-text-embedding" },
+      { provider: "zhipu", label: "智谱 GLM", url: "https://open.bigmodel.cn/api/paas/v4", model: "embedding-3" },
+      { provider: "ark", label: "火山引擎方舟", url: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-embedding-vision-250615", dimensions: "1024" },
+      { provider: "openai", label: "OpenAI", url: "https://api.openai.com/v1", model: "text-embedding-3-small" },
+      { provider: "custom", label: "自定义", url: "", model: "" },
+    ],
+  };
+  const MODEL_PROVIDER_ALIASES = {
+    asr: { qwen: "bailian", glm: "zhipu", grok: "xai" },
+    summary: { qwen: "bailian", glm: "zhipu", grok: "xai", volcengine: "ark" },
+  };
+  function canonicalModelProvider(category, provider) {
+    return MODEL_PROVIDER_ALIASES[category]?.[provider] || provider || "";
+  }
   function normalizePresetUrl(value) {
     let url = String(value || "").trim().toLowerCase().replace(/\/+$/, "");
     for (const suffix of [
@@ -7020,11 +8472,14 @@
     }
     return url;
   }
-  function providerPresetsHtml(targetKey, presets, currentUrl) {
+  function providerPresetsHtml(targetKey, presets, currentUrl, currentProvider = "") {
     const normalized = normalizePresetUrl(currentUrl);
+    const hasCurrentProvider = presets.some((preset) => preset.provider === currentProvider);
     return `<div class="set-presets" data-preset-group="${esc(targetKey)}">${presets.map((preset) => {
-      const active = normalized && normalized === normalizePresetUrl(preset.url);
-      return `<button class="set-preset${active ? " is-current" : ""}" type="button" data-act="settings-preset" data-target="${esc(targetKey)}" data-url="${esc(preset.url)}">${esc(preset.label)}</button>`;
+      const active = hasCurrentProvider
+        ? currentProvider === preset.provider
+        : normalized && normalized === normalizePresetUrl(preset.url);
+      return `<button class="set-preset${active ? " is-current" : ""}" type="button" data-act="settings-preset" data-target="${esc(targetKey)}" data-url="${esc(preset.url)}"${preset.provider ? ` data-provider="${esc(preset.provider)}"` : ""}${preset.model !== undefined ? ` data-model="${esc(preset.model)}"` : ""}${preset.dimensions !== undefined ? ` data-dimensions="${esc(preset.dimensions)}"` : ""}>${esc(preset.label)}</button>`;
     }).join("")}</div>`;
   }
   function syncPresetHighlight(pane, targetKey, value) {
@@ -7069,8 +8524,9 @@
         action: "去配置",
       },
       {
-        section: "asr",
-        name: "ASR 云端模型",
+        section: "model",
+        modelTab: "speech",
+        name: "语音模型",
         state: asrReady ? "已配置" : "未配置",
         stateClass: asrReady ? "is-ready" : "",
         action: "去配置",
@@ -7092,7 +8548,7 @@
         <span class="setup-guide__name">${esc(item.name)}</span>
         <span class="setup-guide__state${item.stateClass ? ` ${item.stateClass}` : ""}">${esc(item.state)}</span>
       </div>
-      <button class="btn btn--mini btn--outline" type="button" data-act="setup-guide-go" data-section="${esc(item.section)}">${esc(item.action)}</button>
+      <button class="btn btn--mini btn--outline" type="button" data-act="setup-guide-go" data-section="${esc(item.section)}"${item.modelTab ? ` data-model-tab="${esc(item.modelTab)}"` : ""}>${esc(item.action)}</button>
     </div>`).join("")}</div>`;
     guide.hidden = false;
   }
@@ -7101,7 +8557,12 @@
   }
   function settingInput(key, value, attrs = "") {
     const placeholder = value ? "" : ' placeholder="未填写"';
-    return `<input class="set-input"${placeholder}${attrs} data-setting-key="${esc(key)}" value="${esc(value ?? "")}" />`;
+    const targetCategory = key === "summary_api_url" ? "summary"
+      : key === "asr_api_url" ? "asr"
+        : key === "api_url" && ["rerank", "embedding"].includes(S.modelTab) ? S.modelTab : "";
+    const targetAttrs = targetCategory
+      ? ` data-target-category="${targetCategory}" data-last-value="${esc(value ?? "")}"` : "";
+    return `<input class="set-input"${placeholder}${attrs}${targetAttrs} data-setting-key="${esc(key)}" value="${esc(value ?? "")}" />`;
   }
   function modelPickerInput(key, value) {
     const id = key.replaceAll("_", "-");
@@ -7133,7 +8594,8 @@
     const models = {
       summary_model: S.summaryModels,
       asr_model: S.asrModels,
-    }[input.dataset.modelPicker];
+      retrieval_model: S.retrievalModels?.[S.modelTab] || [],
+    }[input.dataset.modelPicker] || [];
     const query = showAll ? "" : input.value.trim().toLocaleLowerCase();
     const candidates = models.filter((model) => String(model).toLocaleLowerCase().includes(query));
     if (!candidates.length) return closeModelCandidates(input);
@@ -7279,9 +8741,9 @@
     closeProductSelect(host);
     trigger.focus();
   }
-  function secretInput(key, configured) {
+  function secretInput(key, configured, value = "") {
     const placeholder = configured ? "已保存，留空不修改" : "未填写";
-    const input = `<input class="set-input" type="password" autocomplete="off" data-setting-key="${esc(key)}" value="" placeholder="${placeholder}" />`;
+    const input = `<input class="set-input" type="password" autocomplete="off" data-setting-key="${esc(key)}" value="${esc(value)}" placeholder="${placeholder}" />`;
     if (!configured) return input;
     /* R4：显式清除入口，与「留空不修改」区分；清除密钥时同步清已选模型。 */
     const provider = key === "summary_api_key" ? "summary" : "asr";
@@ -7296,7 +8758,7 @@
   const SUMMARY_VALIDATION_CACHE_TTL_MS = 4 * 60 * 1000;
   function summaryValidationIdentity(apiUrl, model, apiKey) {
     const settings = S.settings || {};
-    const provider = settings.summary_provider || "openai-compatible";
+    const provider = canonicalModelProvider("summary", S.modelDrafts?.llm?.provider || settings.summary_provider || "openai-compatible");
     const effectiveUrl = apiUrl || settings.summary_api_url || "";
     const key = String(apiKey || "").trim();
     const savedKeyStillMatches = settings.summary_api_key_configured
@@ -7347,15 +8809,278 @@
         </div></div>`;
     }).join("");
   }
+  const MODEL_TABS = [
+    { id: "speech", label: "语音模型" },
+    { id: "llm", label: "大语言模型" },
+    { id: "rerank", label: "重排模型" },
+    { id: "embedding", label: "嵌入模型" },
+  ];
+  function modelDraftValue(tab, key, fallback = "") {
+    const draft = S.modelDrafts?.[tab] || {};
+    return Object.prototype.hasOwnProperty.call(draft, key) ? draft[key] : fallback;
+  }
+  function resetModelDrafts(tab = "") {
+    if (tab) S.modelDrafts[tab] = {};
+    else S.modelDrafts = { speech: {}, llm: {}, rerank: {}, embedding: {} };
+  }
+  function captureModelTabDraft() {
+    if (S.settingsSection !== "model") return;
+    const tab = S.modelTab;
+    const panel = $(`[data-model-panel="${tab}"]`, $("#set-pane"));
+    if (!panel) return;
+    const values = {};
+    $$('[data-setting-key]', panel).forEach((input) => {
+      values[input.dataset.settingKey] = input.type === "checkbox" ? input.checked : input.value;
+    });
+    if (tab === "speech") {
+      values.asr_engine = $("input[name='asr-engine']:checked", panel)?.value || S.settings.asr_engine || "cloud";
+      values.asr_local_model = $("#asr-local-model", panel)?.value || S.settings.asr_local_model || "";
+      values.asr_download_root = $("#asr-download-root", panel)?.value || S.asrLocalModels?.asr_root || "";
+    } else if (["rerank", "embedding"].includes(tab)) {
+      values.model = values.retrieval_model || "";
+      delete values.retrieval_model;
+      if (values.dimensions !== undefined) values.dimensions = String(values.dimensions);
+    }
+    S.modelDrafts[tab] = { ...(S.modelDrafts[tab] || {}), ...values };
+  }
+  function modelDraftBaseline(tab, key) {
+    if (tab === "speech") {
+      return ({
+        asr_engine: S.settings.asr_engine || "cloud",
+        provider: canonicalModelProvider("asr", S.settings.asr_provider || S.settings.asr_cloud_provider)
+          || providerForUrl("asr", S.settings.asr_cloud_api_url || ""),
+        asr_local_model: S.settings.asr_local_model || "",
+        asr_download_root: S.asrLocalModels?.asr_root || "",
+        asr_api_url: S.settings.asr_cloud_api_url || "",
+        asr_api_key: "",
+        asr_model: S.settings.asr_cloud_model || "",
+      })[key] ?? "";
+    }
+    if (tab === "llm") {
+      return ({
+        summary_api_url: S.settings.summary_api_url || "",
+        provider: canonicalModelProvider("summary", S.settings.summary_provider)
+          || providerForUrl("summary", S.settings.summary_api_url || ""),
+        summary_api_key: "",
+        summary_model: S.settings.summary_model || "",
+        summary_prompt: S.settings.summary_prompt || "",
+      })[key] ?? "";
+    }
+    const config = S.retrievalSettings?.[tab] || {};
+    if (key === "api_key") return "";
+    if (key === "dimensions") return config.dimensions == null ? "" : String(config.dimensions);
+    return config[key] == null ? "" : String(config[key]);
+  }
+  function modelFormIsDirty() {
+    captureModelTabDraft();
+    return Object.entries(S.modelDrafts || {}).some(([tab, draft]) =>
+      Object.entries(draft || {}).some(([key, value]) => String(value ?? "") !== String(modelDraftBaseline(tab, key) ?? "")));
+  }
+  function providerForUrl(category, apiUrl) {
+    const presets = category === "asr" ? ASR_PROVIDER_PRESETS : SUMMARY_PROVIDER_PRESETS;
+    const normalized = normalizePresetUrl(apiUrl);
+    const exact = presets.find((preset) => normalized && normalized === normalizePresetUrl(preset.url));
+    if (exact) return exact.provider || "";
+    try {
+      const hostname = new URL(apiUrl).hostname.toLowerCase();
+      return presets.find((preset) => new URL(preset.url).hostname.toLowerCase() === hostname)?.provider || "";
+    } catch { return ""; }
+  }
+  function modelProvider(category, apiUrl = "") {
+    if (category === "asr") {
+      const configured = canonicalModelProvider("asr", S.modelDrafts?.speech?.provider || S.settings.asr_cloud_provider || S.settings.asr_provider);
+      return ASR_PROVIDER_PRESETS.some((preset) => preset.provider === configured)
+        ? configured : providerForUrl("asr", apiUrl || S.settings.asr_cloud_api_url || "");
+    }
+    if (category === "summary") {
+      const configured = canonicalModelProvider("summary", S.modelDrafts?.llm?.provider || S.settings.summary_provider);
+      return SUMMARY_PROVIDER_PRESETS.some((preset) => preset.provider === configured)
+        ? configured : providerForUrl("summary", apiUrl || S.settings.summary_api_url || "");
+    }
+    const config = S.retrievalSettings?.[category] || {};
+    return S.modelDrafts?.[category]?.provider || config.provider
+      || providerForUrl("summary", apiUrl || config.api_url || "");
+  }
+  function modelExtensionProvider(category, apiUrl = "") {
+    const provider = modelProvider(category, apiUrl);
+    const presets = category === "asr" ? ASR_PROVIDER_PRESETS : SUMMARY_PROVIDER_PRESETS;
+    return presets.some((preset) => preset.provider === provider && preset.extension) ? provider : "";
+  }
+  function requireModelApiKey(category, apiUrl, apiKey, keyInput, provider = "") {
+    const savedUrl = category === "asr" ? S.settings.asr_cloud_api_url || "" : S.settings.summary_api_url || "";
+    const savedProvider = category === "asr"
+      ? canonicalModelProvider("asr", S.settings.asr_provider || S.settings.asr_cloud_provider)
+        || providerForUrl("asr", savedUrl)
+      : canonicalModelProvider("summary", S.settings.summary_provider) || providerForUrl("summary", savedUrl);
+    const keyConfigured = category === "asr"
+      ? Boolean(S.settings.asr_api_key_configured ?? S.settings.asr_cloud_api_key_configured ?? S.settings.asr_cloud_configured)
+      : Boolean(S.settings.summary_api_key_configured);
+    const effectiveUrl = apiUrl || savedUrl;
+    const providerChanged = Boolean(provider && savedProvider && provider !== savedProvider);
+    if ((effectiveUrl !== savedUrl || providerChanged) && !apiKey) {
+      keyInput?.focus();
+      toast("更改服务商或接口地址后，请填写新密钥");
+      return false;
+    }
+    if (!apiKey && !keyConfigured) {
+      keyInput?.focus();
+      toast("请先填写密钥");
+      return false;
+    }
+    return true;
+  }
+  function retrievalConfig(category) {
+    return S.retrievalSettings?.[category] || {};
+  }
+  function retrievalHasKey(config) {
+    return Boolean(config.has_api_key);
+  }
+  function requireRetrievalApiKey(category, draft) {
+    const saved = retrievalConfig(category);
+    const keyInput = $(`[data-setting-key='api_key']`, $(`[data-model-panel="${category}"]`, $("#set-pane")));
+    if (((draft.api_url || "") !== (saved.api_url || "") || (draft.provider || "") !== (saved.provider || "")) && !draft.api_key) {
+      keyInput?.focus();
+      toast("更改服务商或接口地址后，请填写新密钥");
+      return false;
+    }
+    if (!draft.api_key && !retrievalHasKey(saved)) {
+      keyInput?.focus();
+      toast("请先填写密钥");
+      return false;
+    }
+    return true;
+  }
+  function retrievalProvider(category, provider) {
+    return RETRIEVAL_PROVIDER_PRESETS[category]?.find((item) => item.provider === provider);
+  }
+  function retrievalStatus(config) {
+    return config.configured || (config.model && config.api_url && retrievalHasKey(config));
+  }
+  function retrievalRebuildState() {
+    return S.retrievalSettings?.rebuild || {};
+  }
+  function retrievalTargetLabel(target) {
+    if (!target) return "—";
+    if (typeof target === "string") return target;
+    return [target.provider, target.api_url, target.model, target.profile_id, target.id].filter(Boolean).join(" · ");
+  }
+  async function loadRetrievalSettings({ quiet = false } = {}) {
+    if (S.retrievalSettingsLoading) return;
+    S.retrievalSettingsLoading = true;
+    try {
+      S.retrievalSettings = await api("/settings/retrieval");
+      S.retrievalSettingsError = null;
+    } catch (error) {
+      S.retrievalSettingsError = error.message;
+      if (!quiet) toast(error.message);
+    } finally {
+      S.retrievalSettingsLoading = false;
+      if (S.route === "settings" && S.settingsSection === "model") renderSettingsPane(false);
+    }
+  }
+  function retrievalDraft(category) {
+    captureModelTabDraft();
+    const current = S.modelDrafts[category] || {};
+    const saved = retrievalConfig(category);
+    return {
+      provider: current.provider || saved.provider || RETRIEVAL_PROVIDER_PRESETS[category][0].provider,
+      api_url: current.api_url ?? saved.api_url ?? "",
+      api_key: current.api_key || "",
+      model: current.model ?? saved.model ?? "",
+      dimensions: current.dimensions ?? (saved.dimensions == null ? "" : String(saved.dimensions)),
+    };
+  }
+  function retrievalRequestBody(draft, includeModel = true) {
+    const body = { provider: draft.provider, api_url: draft.api_url, api_key: draft.api_key || "" };
+    if (includeModel) body.model = draft.model;
+    if (includeModel && draft.dimensions) body.dimensions = Number(draft.dimensions);
+    return body;
+  }
+  async function saveRetrievalCategory(category) {
+    const draft = retrievalDraft(category);
+    if (!draft.provider || !draft.api_url || !draft.model) return toast("请填写服务商、接口地址和模型");
+    if (category === "embedding" && draft.dimensions && (!Number.isInteger(Number(draft.dimensions)) || Number(draft.dimensions) < 1)) {
+      return toast("请填写有效维度");
+    }
+    if (!requireRetrievalApiKey(category, draft)) return;
+    try {
+      if (category === "embedding") {
+        const test = S.retrievalTests.embedding;
+        const testedDimensions = Number(test?.dimensions ?? test?.result?.dimensions);
+        if (test?.ok === false || !Number.isInteger(testedDimensions) || testedDimensions < 1) {
+          return toast("请先成功测试嵌入模型");
+        }
+        draft.dimensions = String(testedDimensions);
+      }
+      await api(`/settings/retrieval/${category}`, {
+        method: "PUT", body: retrievalRequestBody(draft),
+      });
+      resetModelDrafts(category);
+      S.retrievalSettings = await api("/settings/retrieval");
+      S.retrievalSettingsError = null;
+      if (S.route === "settings" && S.settingsSection === "model") renderSettingsPane(false);
+      toast("设置已保存");
+    } catch (error) { toast(error.message); }
+  }
+  function retrievalRebuildConfirmation() {
+    const rebuild = retrievalRebuildState();
+    if (!["awaiting_confirmation", "failed"].includes(rebuild.state)) return;
+    const active = retrievalTargetLabel(rebuild.active);
+    const pending = retrievalTargetLabel(rebuild.pending);
+    requestConfirmation(
+      `确认将嵌入模型从 ${active} 切换到 ${pending}？确认后会向待切换服务发送全库归档文本切片，可能产生费用。重建开始后暂停 AI 问答，新索引就绪后恢复。`,
+      "确认并开始重建",
+      async () => {
+        try {
+          const revision = rebuild.pending?.revision ?? rebuild.revision;
+          if (revision == null) return toast("无法确认，缺少重建版本");
+          await post("/settings/retrieval/embedding/rebuild/confirm", { revision });
+          toast("已确认重建");
+          void watchRetrievalRebuild(revision);
+        } catch (error) { toast(error.message); }
+      },
+    );
+  }
+  async function watchRetrievalRebuild(revision) {
+    while (true) {
+      const settings = await api("/settings/retrieval").catch(() => null);
+      if (settings) {
+        const rebuild = settings.rebuild;
+        if (rebuild?.revision !== revision) return;
+        const stateChanged = retrievalRebuildState().state !== rebuild.state;
+        S.retrievalSettings = settings;
+        S.retrievalSettingsError = null;
+        if (stateChanged && S.route === "settings" && S.settingsSection === "model" && S.modelTab === "embedding") {
+          renderSettingsPane();
+        }
+        if (rebuild.state === "complete") {
+          await refresh("settings", { quiet: true });
+          toast("索引重建成功，AI 问答已恢复");
+          return;
+        }
+        if (!["building", "verifying", "awaiting_confirmation"].includes(rebuild.state)) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
   function asrPane() {
-    const engine = S.settings.asr_engine === "local" ? "local" : "cloud";
+    const engine = modelDraftValue("speech", "asr_engine", S.settings.asr_engine || "cloud");
     const models = (S.asrLocalModels?.models || []).filter((item) => item.installed !== false);
-    const current = S.settings.asr_local_model || "";
+    const current = modelDraftValue("speech", "asr_local_model", S.settings.asr_local_model || "");
+    const apiUrl = modelDraftValue("speech", "asr_api_url", S.settings.asr_cloud_api_url || "");
+    const apiKey = modelDraftValue("speech", "asr_api_key", "");
+    const apiModel = modelDraftValue("speech", "asr_model", S.settings.asr_cloud_model || "");
+    const downloadRoot = modelDraftValue("speech", "asr_download_root", S.asrLocalModels?.asr_root || "");
+    const keyConfigured = Boolean(S.settings.asr_api_key_configured ?? S.settings.asr_cloud_api_key_configured ?? S.settings.asr_cloud_configured);
+    const provider = modelProvider("asr", apiUrl);
+    const asrResult = S.asrTestResult;
+    const asrResultText = asrResult?.result == null ? asrResult?.message || ""
+      : typeof asrResult.result === "string" ? asrResult.result : JSON.stringify(asrResult.result);
     const downloadOptions = (S.asrLocalModels?.models || []).map((model) =>
       `<option value="${esc(model.id)}"${model.id === current ? " selected" : ""}>${esc(model.label)} · ${esc(model.size)}</option>`).join("");
     const installing = Boolean(S.asrSetupProgress);
     const download = downloadOptions ? `
-      ${setField("保存位置", `<input class="set-input" id="asr-download-root" value="${esc(S.asrLocalModels.asr_root || "")}" ${installing ? "disabled" : ""} />
+      ${setField("保存位置", `<input class="set-input" id="asr-download-root" value="${esc(downloadRoot)}" ${installing ? "disabled" : ""} />
           <div class="set-field__actions"><button class="btn btn--mini" type="button" data-act="asr-root-save" ${installing ? "disabled" : ""}>更换保存位置</button></div>`)}
       ${setField("下载模型", `<select class="set-input" id="asr-download-model" ${installing ? "disabled" : ""}>${downloadOptions}</select>
         <div class="set-field__actions"><button class="btn btn--mini" type="button" data-act="asr-download" ${installing ? "disabled" : ""}>下载并启用</button></div>
@@ -7382,39 +9107,86 @@
         ${download}
       </div>
       <div class="set-branch" data-branch="cloud"${engine === "cloud" ? "" : " hidden"}>
-        ${setField("接口地址", providerPresetsHtml("asr_api_url", ASR_PROVIDER_PRESETS, S.settings.asr_cloud_api_url)
-          + settingInput("asr_api_url", S.settings.asr_cloud_api_url))}
-        ${setField("密钥", secretInput("asr_api_key", S.settings.asr_cloud_configured))}
-        ${setField("模型", modelPickerInput("asr_model", S.settings.asr_cloud_model)
+        ${setField("状态", `<div class="set-value">${S.settings.asr_cloud_configured ? "已配置" : "未配置"}</div>`)}
+        ${setField("接口地址", providerPresetsHtml("asr_api_url", ASR_PROVIDER_PRESETS, apiUrl, provider)
+          + settingInput("asr_api_url", apiUrl))}
+        ${setField("密钥", secretInput("asr_api_key", keyConfigured, apiKey))}
+        ${setField("模型", modelPickerInput("asr_model", apiModel)
           + `<div class="set-field__actions">
-               <button class="btn btn--mini" type="button" data-act="asr-models">识别模型</button>
+               <button class="btn btn--mini" type="button" data-act="asr-models">发现模型</button>
                <button class="btn btn--mini" type="button" data-act="asr-test">测试连接</button>
              </div>`)}
+        ${asrResult ? setField("测试结果", `<div class="set-value${asrResult.ok === false ? " set-value--error" : ""}">${esc(asrResultText)}</div>`) : ""}
       </div>`;
   }
-  function modelPane() {
-    const askKeyPlaceholder = S.settings.ai_ask_cloud_key_status === "invalid"
-      ? "密钥读取失败，请重新填写"
-      : S.settings.ai_ask_cloud_configured ? "已保存，留空不修改" : "未填写";
-    return setField("接口地址", providerPresetsHtml("summary_api_url", SUMMARY_PROVIDER_PRESETS, S.settings.summary_api_url)
-        + settingInput("summary_api_url", S.settings.summary_api_url))
-      + setField("密钥", secretInput("summary_api_key", S.settings.summary_api_key_configured))
-      + setField("硅基流动检索/重排密钥",
-        `<input class="set-input" type="password" autocomplete="off" data-setting-key="ai_ask_siliconflow_api_key" value="" placeholder="${esc(askKeyPlaceholder)}" />`)
-      + setField("模型", modelPickerInput("summary_model", S.settings.summary_model)
+  function llmPane() {
+    const apiUrl = modelDraftValue("llm", "summary_api_url", S.settings.summary_api_url || "");
+    const apiKey = modelDraftValue("llm", "summary_api_key", "");
+    const model = modelDraftValue("llm", "summary_model", S.settings.summary_model || "");
+    const prompt = modelDraftValue("llm", "summary_prompt", S.settings.summary_prompt || "");
+    const provider = modelProvider("summary", apiUrl);
+    return setField("状态", `<div class="set-value">${isSummaryModelReady() ? "已配置" : "未配置"}</div>`)
+      + setField("接口地址", providerPresetsHtml("summary_api_url", SUMMARY_PROVIDER_PRESETS, apiUrl, provider)
+        + settingInput("summary_api_url", apiUrl))
+      + setField("密钥", secretInput("summary_api_key", S.settings.summary_api_key_configured, apiKey))
+      + setField("模型", modelPickerInput("summary_model", model)
         + `<div class="set-field__actions">
-             <button class="btn btn--mini" type="button" data-act="summary-models">识别模型</button>
+             <button class="btn btn--mini" type="button" data-act="summary-models">发现模型</button>
              <button class="btn btn--mini" type="button" data-act="summary-test">测试连接</button>
            </div>`)
       + (S.settings.summary_prompt_editable === false ? "" : setField("总结 Prompt",
-        `<textarea class="set-input" rows="10" data-setting-key="summary_prompt" placeholder="未填写">${esc(S.settings.summary_prompt || "")}</textarea>`));
+        `<textarea class="set-input" rows="10" data-setting-key="summary_prompt" placeholder="未填写">${esc(prompt)}</textarea>`));
+  }
+  function retrievalPane(category) {
+    const saved = retrievalConfig(category);
+    const provider = modelDraftValue(category, "provider", saved.provider || RETRIEVAL_PROVIDER_PRESETS[category][0].provider);
+    const preset = retrievalProvider(category, provider);
+    const apiUrl = modelDraftValue(category, "api_url", saved.api_url || preset?.url || "");
+    const apiKey = modelDraftValue(category, "api_key", "");
+    const model = modelDraftValue(category, "model", saved.model || preset?.model || "");
+    const dimensions = modelDraftValue(category, "dimensions", saved.dimensions == null ? preset?.dimensions || "" : String(saved.dimensions));
+    const configured = retrievalStatus(saved);
+    const rebuild = retrievalRebuildState();
+    const rebuildLabels = {
+      awaiting_confirmation: "待确认", building: "构建中", verifying: "校验中",
+      ready: "已就绪", complete: "重建成功", failed: "失败", cancelled: "已取消",
+    };
+    const loadStatus = S.retrievalSettingsError
+      ? `<div class="set-value set-value--error">${esc(S.retrievalSettingsError)}</div><div class="set-field__actions"><button class="btn btn--mini" type="button" data-act="retrieval-retry">重试</button></div>`
+      : S.retrievalSettingsLoading || !S.retrievalSettings ? `<div class="set-value" role="status">加载中…</div>` : "";
+    const dimensionsField = category === "embedding"
+      ? setField("维度", `<input class="set-input" type="number" min="1" step="1" data-setting-key="dimensions" value="${esc(dimensions)}" placeholder="自动" />`) : "";
+    const rebuildState = category === "embedding" && rebuild.state
+      ? ` · ${esc(rebuildLabels[rebuild.state] || rebuild.state)}` : "";
+    const confirmRebuild = category === "embedding" && ["awaiting_confirmation", "failed"].includes(rebuild.state)
+      ? `<div class="set-field__actions"><button class="btn btn--mini" type="button" data-act="retrieval-rebuild-confirm">${rebuild.state === "failed" ? "重试重建" : "确认并开始重建"}</button></div>` : "";
+    return loadStatus
+      + setField("状态", `<div class="set-value">${configured ? "已配置" : "未配置"}${rebuildState}</div>`)
+      + setField("服务商", providerPresetsHtml("api_url", RETRIEVAL_PROVIDER_PRESETS[category], apiUrl, provider))
+      + setField("接口地址", settingInput("api_url", apiUrl))
+      + setField("密钥", `<input class="set-input" type="password" autocomplete="off" data-setting-key="api_key" value="${esc(apiKey)}" placeholder="${retrievalHasKey(saved) ? "已保存，留空不修改" : "未填写"}" />`)
+      + setField("模型", modelPickerInput("retrieval_model", model)
+        + `<div class="set-field__actions"><button class="btn btn--mini" type="button" data-act="retrieval-models" data-category="${category}">发现模型</button><button class="btn btn--mini" type="button" data-act="retrieval-test" data-category="${category}">测试连接</button></div>`)
+      + dimensionsField
+      + (category === "rerank" ? setField("请求数据", `<div class="set-value">问答时，当前问题与候选资料片段会发送至所选服务地址</div>`) : "")
+      + (S.retrievalTests[category]?.message ? setField("测试结果", `<div class="set-value">${esc(S.retrievalTests[category].message)}</div>`) : "")
+      + (rebuild.active || rebuild.pending || S.retrievalSettings?.active_profile_id ? setField("索引", `<div class="set-value">当前：${esc(retrievalTargetLabel(rebuild.active || S.retrievalSettings?.active_profile_id))}<br />待切换：${esc(retrievalTargetLabel(rebuild.pending))}</div>`) : "")
+      + confirmRebuild;
+  }
+  function modelPane() {
+    const tab = MODEL_TABS.some((item) => item.id === S.modelTab) ? S.modelTab : "speech";
+    const panel = tab === "speech" ? asrPane()
+      : tab === "llm" ? llmPane()
+        : retrievalPane(tab);
+    const tabs = MODEL_TABS.map((item) => `<button class="model-tabs__item${item.id === tab ? " is-current" : ""}" type="button" role="tab" aria-selected="${item.id === tab}" data-model-tab="${item.id}">${item.label}</button>`).join("");
+    return `<div class="model-tabs" role="tablist" aria-label="模型">${tabs}</div><section class="model-panel" data-model-panel="${tab}" role="tabpanel">${panel}</section>`;
   }
   function storagePane() {
     return setField("归档目录", settingInput("archive_root", S.settings.archive_root))
       + setField("已归档会话", '<div class="set-field__actions"><button class="btn btn--outline btn--mini" type="button" data-act="ask-archive-open">管理</button></div>');
   }
   function appearancePane() {
-    const current = S.uiSkin === "warm-blue" ? "warm-blue" : "default";
+    const current = ["warm-blue", "sky-magazine"].includes(S.uiSkin) ? S.uiSkin : "default";
     const theme = S.uiTheme === "night" ? "night" : "light";
     return setField("色彩模式", `<div class="set-field__actions">
       <button class="btn btn--mini${theme === "light" ? " is-current" : ""}" type="button" data-act="ui-theme-set" data-theme="light" aria-pressed="${theme === "light"}">浅色</button>
@@ -7423,7 +9195,11 @@
       + setField("配色", `<div class="set-field__actions">
       <button class="btn btn--mini${current === "default" ? " is-current" : ""}" type="button" data-act="ui-skin-set" data-skin="default">默认</button>
       <button class="btn btn--mini${current === "warm-blue" ? " is-current" : ""}" type="button" data-act="ui-skin-set" data-skin="warm-blue">晴空米白</button>
-    </div>`);
+      <button class="btn btn--mini${current === "sky-magazine" ? " is-current" : ""}" type="button" data-act="ui-skin-set" data-skin="sky-magazine">晴空杂志</button>
+    </div>`)
+      + setField("视图切换", `<div class="set-field__actions">${[
+        ["classic", "经典"], ["masonry", "瀑布流"], ["justified", "等高自适应"],
+      ].map(([layout, label]) => `<button class="btn btn--mini${S.libCoverLayout === layout ? " is-current" : ""}" type="button" data-act="lib-cover-layout-set" data-layout="${layout}" aria-pressed="${S.libCoverLayout === layout}">${label}</button>`).join("")}</div>`);
   }
 
   function renderArchivedSessionsList(sessions) {
@@ -7535,7 +9311,7 @@
     </div>`;
   }
   const SETTINGS_PANES = {
-    platform: platformPane, asr: asrPane, model: modelPane, storage: storagePane, appearance: appearancePane, access: accessPane, about: aboutPane,
+    platform: platformPane, model: modelPane, storage: storagePane, appearance: appearancePane, access: accessPane, about: aboutPane,
   };
   function currentSettingsFormSnapshot() {
     const pane = $("#set-pane");
@@ -7545,7 +9321,7 @@
       const key = `setting:${input.dataset.settingKey}`;
       values[key] = input.type === "checkbox" ? input.checked : input.value;
     });
-    if (S.settingsSection === "asr") {
+    if (S.settingsSection === "model" && S.modelTab === "speech") {
       values["asr:engine"] = $("input[name='asr-engine']:checked", pane)?.value || S.settings.asr_engine || "cloud";
       values["asr:model"] = $("#asr-local-model", pane)?.value || S.settings.asr_local_model || "";
       values["asr:download-root"] = $("#asr-download-root", pane)?.value || S.asrLocalModels?.asr_root || "";
@@ -7553,16 +9329,23 @@
     return Object.fromEntries(Object.entries(values).sort(([left], [right]) => left.localeCompare(right)));
   }
   function settingsFormIsDirty() {
-    if (!["model", "asr", "storage"].includes(S.settingsSection) || !S.settingsFormSnapshot) return false;
+    if (S.settingsSection === "model") return modelFormIsDirty();
+    if (S.settingsSection !== "storage" || !S.settingsFormSnapshot) return false;
     return JSON.stringify(currentSettingsFormSnapshot()) !== JSON.stringify(S.settingsFormSnapshot);
   }
   function acceptSettingsSnapshotValue(key, value) {
     if (!S.settingsFormSnapshot) return;
     S.settingsFormSnapshot[key] = value;
   }
-  function renderSettingsPane() {
+  function renderSettingsPane(captureModelDraft = true) {
     const pane = $("#set-pane");
     if (!pane) return;
+    if (captureModelDraft && S.settingsSection === "model") captureModelTabDraft();
+    if (S.settingsSection === "asr") {
+      S.settingsSection = "model";
+      S.modelTab = "speech";
+    }
+    if (!MODEL_TABS.some((item) => item.id === S.modelTab)) S.modelTab = "speech";
     $$(".set-nav__item").forEach((item) =>
       item.classList.toggle("is-current", item.dataset.section === S.settingsSection));
     const build = SETTINGS_PANES[S.settingsSection];
@@ -7570,10 +9353,12 @@
       ? `<button class="btn btn--mini" type="button" data-act="export-diagnostics">导出诊断包</button>
          <button class="btn btn--mini" type="button" data-act="conn-check-all">检查连接</button>
          <button class="btn btn--mini" type="button" data-act="conn-check"${S.environmentChecking ? " disabled" : ""}>${S.environmentChecking ? "检查中…" : "环境自检"}</button>` : "";
-    const saveLabel = S.settingsSection === "model" ? "保存大语言模型" : "保存更改";
+    const saveLabel = S.settingsSection === "model"
+      ? ({ speech: "保存语音模型", llm: "保存大语言模型", rerank: "保存重排模型", embedding: "保存嵌入模型" }[S.modelTab] || "保存")
+      : "保存更改";
     const save = ["platform", "access", "appearance", "about"].includes(S.settingsSection)
       ? "" : `<button class="btn btn--primary" type="button" data-act="settings-save">${saveLabel}</button>`;
-    const guideBack = S.setupGuideOrigin && isSummaryModelReady() && ["model", "asr", "platform"].includes(S.settingsSection)
+    const guideBack = S.setupGuideOrigin && isSummaryModelReady() && ["model", "platform"].includes(S.settingsSection)
       ? `<button class="btn btn--outline" type="button" data-act="settings-back">返回内容接入</button>` : "";
     const toolsHtml = (selfCheck || save || guideBack)
       ? `<div class="set-pane__tools">${selfCheck}${save}${guideBack}</div>` : "";
@@ -7584,8 +9369,11 @@
     syncSettingsActionState(pane);
     syncSetupGuide();
     enhanceProductSelect($("#asr-local-model", pane));
-    if (S.settingsSection === "asr" && S.asrLocalModels === null && !S.asrLocalModelsLoading && !S.asrLocalModelsError) {
+    if (S.settingsSection === "model" && S.modelTab === "speech" && S.asrLocalModels === null && !S.asrLocalModelsLoading && !S.asrLocalModelsError) {
       void loadAsrLocalModels({ localBranchOnly: true });
+    }
+    if (S.settingsSection === "model" && S.retrievalSettings === null && !S.retrievalSettingsLoading && !S.retrievalSettingsError) {
+      void loadRetrievalSettings({ quiet: true });
     }
   }
   async function installAsrModel() {
@@ -7643,7 +9431,7 @@
     catch (error) { S.asrLocalModelsError = error.message; }
     finally {
       S.asrLocalModelsLoading = false;
-      if (S.route === "settings" && S.settingsSection === "asr") {
+      if (S.route === "settings" && S.settingsSection === "model" && S.modelTab === "speech") {
         if (localBranchOnly) {
           const pane = $("#set-pane");
           const local = $('[data-branch="local"]', pane);
@@ -7665,6 +9453,16 @@
   function quickEntries() {
     const query = S.quickQuery.trim().toLowerCase();
     const ctx = S.quickContext;
+    if (ctx && Array.isArray(ctx.ids)) {
+      const byId = new Map(S.history.map((entry) => [idOf(entry), entry]));
+      return ctx.ids
+        .map((id) => byId.get(id))
+        .filter(Boolean)
+        .filter((entry) => {
+          const content = contentOf(entry);
+          return !query || String(content.title || "").toLowerCase().includes(query);
+        });
+    }
     return S.history.filter((entry) => {
       const content = contentOf(entry);
       if (ctx && !contentMatchesFilters(content, ctx)) return false;
@@ -7710,7 +9508,7 @@
     const duration = contentDurationLabel(content);
     return `<button class="quick-item ${current ? "is-current" : ""}" type="button" data-quick="${esc(content.id)}">
         ${thumb}<span class="quick-item__body"><span class="quick-item__title">${esc(content.title || "未命名内容")}</span>
-        <span class="quick-item__meta"><span>${esc(categoryOf(content))}</span>${duration ? `<span>${duration}</span>` : ""}</span></span></button>`;
+        <span class="quick-item__meta"><span>${esc(categoryOf(content))}</span>${content.starred ? '<span class="quick-item__star" aria-label="星标" title="星标">★</span>' : ""}${duration ? `<span>${duration}</span>` : ""}</span></span></button>`;
   }
   function renderQuickList() {
     const groups = quickGroups();
@@ -7725,9 +9523,49 @@
       const toggle = `<button class="quick-item__toggle ${open ? "is-open" : ""}" type="button" data-quick-group="${esc(group.key)}" aria-expanded="${open}" aria-label="${open ? "收起合集列表" : "展开合集列表"}"><svg class="ico"><use href="#i-down"/></svg></button>`;
       const panel = open
         ? `<div class="quick-group__panel" role="list">${group.items.map((item) => quickItemHtml(item.content, S.contentId === item.id)).join("")}</div>` : "";
-      return `<div class="quick-group"><div class="quick-item quick-item--group ${current ? "is-current" : ""}">${main}${toggle}</div>${panel}</div>`;
+      return `<div class="quick-group" data-quick-group-key="${esc(group.key)}"><div class="quick-item quick-item--group ${current ? "is-current" : ""}">${main}${toggle}</div>${panel}</div>`;
     }).join("") : `<p style="color:var(--ink-3);font-size:11px">没有匹配的内容</p>`;
     renderDocPager();
+  }
+  function syncQuickGroup(groupKey) {
+    const list = $("#doc-quick-list");
+    if (!list) return;
+    const groups = quickGroups();
+    $$(".quick-group[data-quick-group-key]", list).forEach((box) => {
+      const key = box.dataset.quickGroupKey;
+      const group = groups.find((item) => item.key === key);
+      if (!group) return;
+      const open = S.quickOpen === key;
+      const mainBtn = $(".quick-item__main", box);
+      const toggleBtn = $(".quick-item__toggle", box);
+      if (mainBtn) mainBtn.setAttribute("aria-expanded", String(open));
+      if (toggleBtn) {
+        toggleBtn.classList.toggle("is-open", open);
+        toggleBtn.setAttribute("aria-expanded", String(open));
+        toggleBtn.setAttribute("aria-label", open ? "收起合集列表" : "展开合集列表");
+      }
+      const panel = $(".quick-group__panel", box);
+      if (!open) {
+        if (panel) panel.remove();
+      } else if (!panel) {
+        box.insertAdjacentHTML("beforeend", `<div class="quick-group__panel" role="list">${group.items.map((item) => quickItemHtml(item.content, S.contentId === item.id)).join("")}</div>`);
+      }
+    });
+  }
+  function syncQuickItemStar(contentId) {
+    const list = $("#doc-quick-list");
+    if (!list) return;
+    const starred = contentOf(S.historyById.get(contentId)).starred === true;
+    $$(`[data-quick="${CSS.escape(contentId)}"] .quick-item__meta`, list).forEach((meta) => {
+      const existing = $(".quick-item__star", meta);
+      if (starred && !existing) {
+        const first = meta.firstElementChild;
+        if (first) first.insertAdjacentHTML("afterend", '<span class="quick-item__star" aria-label="星标" title="星标">★</span>');
+        else meta.insertAdjacentHTML("beforeend", '<span class="quick-item__star" aria-label="星标" title="星标">★</span>');
+      } else if (!starred && existing) {
+        existing.remove();
+      }
+    });
   }
   function locateQuickContent(contentId) {
     const group = quickGroups().find((item) => item.type === "group"
@@ -7750,8 +9588,12 @@
     if (!prev || !next) return;
     prev.disabled = index <= 0;
     next.disabled = index < 0 || index >= list.length - 1;
-    $("#doc-back-bottom").textContent = S.contentReturn?.route === "tasks" ? "返回任务"
+    const backLabel = S.contentReturn?.route === "tasks" ? "返回任务"
+      : S.contentReturn?.route === "ask" ? "返回 AI 问答"
       : S.contentReturn?.route === "ai-triage" ? "返回 AI 分拣台" : "返回知识库";
+    $("#doc-back-bottom").textContent = backLabel;
+    const backTop = $("#doc-back-top");
+    if (backTop) backTop.textContent = `‹ ${backLabel}`;
   }
   function renderOutline() {
     const headings = String(S.markdown || "").split(/\r?\n/)
@@ -7773,7 +9615,12 @@
       renderResummarizeStatus();
       const job = S.jobs.find((item) => item.id === jobId);
       const state = job ? jobState(job)?.key : null;
-      if (["completed", "failed", "cancelled"].includes(state)) return;
+      if (state === "completed") {
+        invalidateContentSnapshots([contentId], "resummarize-completed");
+        if (S.route === "content" && S.contentId === contentId) void openContent(contentId);
+        return;
+      }
+      if (["failed", "cancelled"].includes(state)) return;
       S.restylePollTimer = setTimeout(poll, 2000);
     };
     void poll();
@@ -7781,14 +9628,15 @@
   function renderResummarizeStatus() {
     const status = $("#doc-resummarize-status");
     if (!status) return;
-    if (!S.restylePendingContentId || S.restylePendingContentId !== S.contentId) {
-      status.hidden = true;
-      return;
-    }
-    const job = S.restyleJobId ? S.jobs.find((item) => item.id === S.restyleJobId) : null;
+    const pendingHere = S.restylePendingContentId && S.restylePendingContentId === S.contentId;
+    const job = pendingHere && S.restyleJobId
+      ? S.jobs.find((item) => item.id === S.restyleJobId) : null;
     const state = job ? jobState(job) : null;
-    if (state?.key === "completed" || state?.key === "cancelled") {
-      status.hidden = true;
+    if (!pendingHere || state?.key === "completed" || state?.key === "cancelled") {
+      const warnings = S.versionIndex === 0 && !S.contentLoading
+        ? xhsVideoMaterialWarnings(S.content?.xhs_video_material) : {};
+      status.textContent = [warnings.vision, warnings.asr].filter(Boolean).join(" · ");
+      status.hidden = !status.textContent;
       return;
     }
     status.hidden = false;
@@ -7796,6 +9644,43 @@
       : state?.key === "paused" ? "重新总结已暂停"
         : state?.key === "failed" ? "重新总结失败"
           : "重新总结已提交";
+  }
+  async function findOrCreateContentTag(name, tags) {
+    const findTag = (items) => items.find((item) => String(item.name || "").trim().toLowerCase() === name.toLowerCase());
+    const existing = findTag(tags);
+    if (existing) return existing;
+    let tag;
+    try {
+      tag = await post("/tags", { name });
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      tag = findTag(await api("/tags"));
+      if (!tag) throw error;
+    }
+    tags.push(tag);
+    return tag;
+  }
+  function renderDocPropertyEditor(content) {
+    const editor = $("#doc-property-editor");
+    if (!editor) return;
+    editor.hidden = !S.docPropertiesEditing;
+    if (editor.hidden) return;
+    const selectedDomains = new Set(content.domain_ids || []);
+    const selectedTags = new Set(content.tag_ids || []);
+    const selectedPurposes = new Set(content.purposes || []);
+    const autoDomains = !["manual", "cleared"].includes(content.domain_override_state);
+    editor.innerHTML = `<fieldset class="doc-property-editor__group"><legend>用处</legend>
+        <div class="doc-property-editor__options">${PURPOSE_OPTIONS.map((item) => `<label class="doc-property-editor__option"><input type="checkbox" data-doc-purpose="${esc(item.id)}" ${selectedPurposes.has(item.id) ? "checked" : ""}>${esc(item.name)}</label>`).join("")}</div>
+      </fieldset>
+      <fieldset class="doc-property-editor__group"><legend>标签</legend>
+        <input class="input" id="doc-tag-input" placeholder="新增标签" />
+        <div class="doc-property-editor__options">${(S.tags || []).map((item) => `<label class="doc-property-editor__option"><input type="checkbox" data-doc-tag="${esc(item.id)}" ${selectedTags.has(item.id) ? "checked" : ""}>${esc(item.name)}</label>`).join("")}</div>
+      </fieldset>
+      <fieldset class="doc-property-editor__group"><legend>领域</legend>
+        <label class="doc-property-editor__option"><input id="doc-domain-auto" type="checkbox" ${autoDomains ? "checked" : ""}>自动</label>
+        <div class="doc-property-editor__options">${(S.topics || []).map((item) => `<label class="doc-property-editor__option"><input type="checkbox" data-doc-domain="${esc(item.id)}" ${selectedDomains.has(item.id) ? "checked" : ""} ${autoDomains ? "disabled" : ""}>${esc(item.name)}</label>`).join("")}</div>
+      </fieldset>
+      <div class="doc-property-editor__actions"><button class="btn" type="button" data-act="doc-cancel-properties">取消</button><button class="btn btn--primary" type="button" data-act="doc-save-properties">保存</button></div>`;
   }
   function renderContentBody() {
     const content = S.content || {};
@@ -7805,22 +9690,31 @@
     renderResummarizeStatus();
     const editBtn = $("#doc-edit-btn");
     if (editBtn) editBtn.textContent = S.editing ? "取消" : "编辑简介";
-    const regenBtn = $("#doc-intro-regen-btn");
-    if (regenBtn) {
-      regenBtn.disabled = Boolean(S.introRegenerating || S.contentLoading || !String(S.markdown || "").trim());
-      regenBtn.dataset.tip = S.introRegenerating ? "生成中…" : "重新生成简介";
-      regenBtn.setAttribute("aria-label", regenBtn.dataset.tip);
+    $("#doc-tags").innerHTML = (content.tag_names || []).filter(Boolean)
+      .map((name) => `<span class="chip--tag">${esc(name)}</span>`).join("");
+    const domainNames = (content.domain_names || []).length ? content.domain_names
+      : (content.domain_ids || []).map((id) => S.topics.find((item) => item.id === id)?.name || id);
+    const purposeNames = (content.purposes || []).map((id) => PURPOSE_OPTIONS.find((item) => item.id === id)?.name || id);
+    const organizationGroup = (label, values) => values.length
+      ? `<div class="doc-organization__group"><span class="doc-organization__label">${esc(label)}</span><div class="doc-organization__items">${values.map((name) => `<span class="doc-organization__chip">${esc(name)}</span>`).join("")}</div></div>`
+      : "";
+    $("#doc-organization").innerHTML = `${organizationGroup("用处", purposeNames)}${organizationGroup("领域", domainNames)}`;
+    renderDocPropertyEditor(content);
+    const starButton = $("#doc-star-btn");
+    if (starButton) {
+      starButton.dataset.contentId = S.contentId || "";
+      if (S.contentId) syncContentStarButtons(S.contentId);
     }
-    const names = (content.tag_names || []).filter(Boolean);
-    // 6-05：无 tag_names 时按内容真实 category 回退显示蓝色标签（真实数据，不写死「教程」）。
-    const fallback = String(content.category || "").trim();
-    const shown = names.length ? names : (fallback ? [fallback] : []);
-    $("#doc-tags").innerHTML = shown.map((name) => `<span class="chip--tag">${esc(name)}</span>`).join("");
     const article = $("#doc-article");
     const articleHtml = mdToHtml(S.markdown, { tables: true }).replace(
       /\[\[article-source:([1-9]\d*)\]\]/g, (_, number) => {
         const id = S.articleSources?.[Number(number) - 1]?.content_id;
         return id ? `<button class="link-btn link-btn--primary" type="button" data-act="source-open" data-arg="${esc(id)}">打开来源</button>` : "";
+      },
+    ).replace(
+      /\[\[source:(\d+)\]\]/g, (_, number) => {
+        const id = S.articleSources?.[Number(number) - 1]?.content_id;
+        return id ? `<sup><button class="answer__sources" type="button" data-act="source-open" data-arg="${esc(id)}" aria-label="打开来源 ${number}">${number}</button></sup>` : "";
       },
     );
     article.setAttribute("aria-busy", String(S.contentLoading));
@@ -7842,13 +9736,67 @@
     renderOutline();
     renderDocPager();
   }
+  function contentLoadTargetIsCurrent(contentId, loaded) {
+    return loaded.requestSequence === contentLoadSequence
+      && S.route === "content" && S.contentId === contentId;
+  }
+  function contentLoadEpochsAreCurrent(contentId, epochs) {
+    return getContentEpoch(contentId) === epochs.content && globalCacheEpoch === epochs.global;
+  }
+  async function requestContentSnapshot(contentId, {
+    force = false, requestSequence = ++contentLoadSequence,
+  } = {}) {
+    const epochs = { content: getContentEpoch(contentId), global: globalCacheEpoch };
+    if (!force) {
+      const cached = getValidContentSnapshot(contentId);
+      if (cached) return { snapshot: cached, requestSequence, epochs, cacheHit: true };
+    }
+    let result;
+    try {
+      result = await api(`/contents/${contentId}/result`);
+    } catch (error) {
+      if (error.status !== 409
+        || !["result_not_ready", "archive_not_available"].includes(error.detail)) throw error;
+      const [versions, content] = await Promise.all([
+        api(`/contents/${contentId}/summary-versions`), api(`/contents/${contentId}`),
+      ]);
+      if (requestSequence !== contentLoadSequence || !contentLoadEpochsAreCurrent(contentId, epochs)) {
+        return { snapshot: null, requestSequence, epochs, cacheHit: false };
+      }
+      const snapshot = putContentSnapshot(contentId, {
+        content, versions, markdown: versions[0]?.markdown || "", articleSources: [],
+        activeVersionId: versions[0]?.id || content?.active_version_id || null,
+      }, epochs);
+      return { snapshot, requestSequence, epochs, cacheHit: false };
+    }
+    const versions = Array.isArray(result.versions)
+      ? result.versions : await api(`/contents/${contentId}/summary-versions`);
+    if (requestSequence !== contentLoadSequence || !contentLoadEpochsAreCurrent(contentId, epochs)) {
+      return { snapshot: null, requestSequence, epochs, cacheHit: false };
+    }
+    const snapshot = putContentSnapshot(contentId, {
+      content: {
+        ...result.content,
+        xhs_video_note: result.job?.xhs_video_note === true,
+        xhs_video_material: result.xhs_video_material,
+        has_reusable_storyboard: result.has_reusable_storyboard === true,
+        has_summary_image: result.has_summary_image === true,
+      },
+      versions,
+      markdown: result.markdown || "",
+      articleSources: result?.record?.source_contents || [],
+      activeVersionId: versions[0]?.id || result.content?.active_version_id || null,
+    }, epochs);
+    return { snapshot, requestSequence, epochs, cacheHit: false };
+  }
   async function openContent(contentId) {
     if (!contentId) return;
     const loadSequence = ++contentLoadSequence;
-    const cachedEntry = S.history.find((item) => idOf(item) === contentId);
+    const cachedEntry = S.historyById.get(contentId);
     const cachedContent = cachedEntry ? contentOf(cachedEntry) : null;
     S.contentId = contentId;
     S.editing = false;
+    S.docPropertiesEditing = false;
     S.content = cachedContent;
     S.markdown = "";
     S.articleSources = [];
@@ -7870,35 +9818,37 @@
     const isFilteredFind = Boolean(
       fromLibrary && (
         S.libQuery.trim()
+        || S.activeDomainIds.length
         || S.activeTagIds.length
-        || S.activeFolderIds.length
+        || S.activePurposeCodes.length || S.starredOnly
         || Object.values(S.libFilters || {}).some(Boolean)
       )
     );
     try {
-      let resultFailed = false;
-      const [entry, versions] = await Promise.all([
-        api(`/contents/${contentId}/result`).catch(() => { resultFailed = true; return null; }),
-        api(`/contents/${contentId}/summary-versions`).catch(() => []),
-      ]);
-      if (loadSequence !== contentLoadSequence) return;
-      const loadedContent = entry?.content || cachedContent
-        || (await api(`/contents/${contentId}`).catch(() => null)) || {};
-      if (loadSequence !== contentLoadSequence) return;
-      S.content = loadedContent;
-      S.articleSources = entry?.record?.source_contents || [];
-      S.versions = Array.isArray(versions) ? versions : [];
-      S.versionIndex = 0;
-      S.markdown = S.versions[S.versionIndex]?.markdown || entry?.summary_markdown || entry?.markdown || "";
-      S.contentError = resultFailed || !S.content?.id;
+      const loaded = await requestContentSnapshot(contentId, { requestSequence: loadSequence });
+      if (!contentLoadTargetIsCurrent(contentId, loaded)) return;
+      if (!contentLoadEpochsAreCurrent(contentId, loaded.epochs) || !loaded.snapshot) {
+        void openContent(contentId);
+        return;
+      }
+      const snapshot = loaded.snapshot;
+      S.content = snapshot.content || {};
+      S.articleSources = snapshot.articleSources;
+      S.versions = snapshot.versions;
+      const selectedIndex = S.versions.findIndex((version) => version.id === snapshot.activeVersionId);
+      S.versionIndex = selectedIndex >= 0 ? selectedIndex : 0;
+      S.markdown = S.versions[S.versionIndex]?.markdown || snapshot.markdown || "";
+      S.contentError = !S.content?.id;
+      S.contentLoading = false;
       if (S.contentError) toast("读取内容失败，请重试");
       else trackUsage({}, { content_opened_id: contentId, is_filtered_find: isFilteredFind });
     } catch (error) {
-      if (loadSequence !== contentLoadSequence) return;
+      if (loadSequence !== contentLoadSequence || S.route !== "content" || S.contentId !== contentId) return;
       S.content = {}; S.markdown = ""; S.versions = [];
       S.contentError = true;
       toast(`读取内容失败：${error.message}`);
     }
+    if (S.route !== "content" || S.contentId !== contentId) return;
     S.contentLoading = false;
     renderContentBody();
     renderQuickList();
@@ -7931,6 +9881,15 @@
       aiTriageRestoreReturn();
       return;
     }
+    if (context.route === "ask") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("content_id");
+      window.history.replaceState({}, "", url);
+      go("ask");
+      const stream = $("#ask-stream");
+      if (stream && context.scrollTop != null) stream.scrollTop = context.scrollTop;
+      return;
+    }
     if (context.route === "tasks") {
       S.jobFilter = context.jobFilter || "all";
       go("tasks");
@@ -7947,33 +9906,83 @@
     const currentVersionId = S.versions[S.versionIndex]?.id;
     const button = $("#doc-refresh-btn");
     S.contentRefreshing = true;
-    button.disabled = true;
-    button.textContent = "刷新中…";
+    if (button) {
+      button.disabled = true;
+      button.textContent = "刷新中…";
+    }
+    S.contentLoading = true;
+    S.contentError = false;
+    renderContentBody();
+    let loadSequence = 0;
     try {
-      const [content, result, versions, historyRefreshed] = await Promise.all([
-        api(`/contents/${contentId}`), api(`/contents/${contentId}/result`).catch(() => null),
-        api(`/contents/${contentId}/summary-versions`), refresh("history", { quiet: true }),
-      ]);
-      if (S.route !== "content" || S.contentId !== contentId) return;
-      S.content = content;
-      S.versions = Array.isArray(versions) ? versions : [];
-      const currentVersionIndex = S.versions.findIndex((version) => version.id === currentVersionId);
+      invalidateContentSnapshots([contentId], "manual-refresh");
+      loadSequence = ++contentLoadSequence;
+      const loaded = await requestContentSnapshot(contentId, { force: true, requestSequence: loadSequence });
+      if (!contentLoadTargetIsCurrent(contentId, loaded)) return;
+      if (!contentLoadEpochsAreCurrent(contentId, loaded.epochs) || !loaded.snapshot) {
+        void openContent(contentId);
+        return;
+      }
+      const historyRefreshed = await refresh("history", { quiet: true });
+      if (!contentLoadTargetIsCurrent(contentId, loaded)) return;
+      if (!contentLoadEpochsAreCurrent(contentId, loaded.epochs)) {
+        void openContent(contentId);
+        return;
+      }
+      const versions = loaded.snapshot.versions;
+      const currentVersionIndex = versions.findIndex((version) => version.id === currentVersionId);
       S.versionIndex = currentVersionIndex >= 0 ? currentVersionIndex : 0;
-      S.markdown = S.versions[S.versionIndex]?.markdown || result?.markdown || S.markdown;
+      const activeVersionId = versions[S.versionIndex]?.id || null;
+      const snapshot = putContentSnapshot(contentId, {
+        ...loaded.snapshot, activeVersionId,
+      }, loaded.epochs);
+      if (!snapshot) {
+        void openContent(contentId);
+        return;
+      }
+      S.content = snapshot.content;
+      S.articleSources = snapshot.articleSources;
+      S.versions = snapshot.versions;
+      S.markdown = S.versions[S.versionIndex]?.markdown || snapshot.markdown || "";
+      S.contentError = !S.content?.id;
+      S.contentLoading = false;
       renderContentBody();
       renderQuickList();
       toast(historyRefreshed ? "笔记已刷新" : "笔记已刷新，列表未能更新");
     } catch (error) {
-      if (S.contentId === contentId) toast(`笔记刷新失败：${error.message}`);
+      if (loadSequence === contentLoadSequence && S.route === "content" && S.contentId === contentId) {
+        S.contentLoading = false;
+        S.contentError = true;
+        S.markdown = "";
+        S.versions = [];
+        renderContentBody();
+        toast(`笔记刷新失败：${error.message}`);
+      }
     } finally {
       S.contentRefreshing = false;
-      button.disabled = false;
-      button.textContent = "刷新笔记";
+      if (button) {
+        button.disabled = false;
+        button.textContent = "刷新笔记";
+      }
     }
   }
   /* R5：重新总结先选风格与强度；取消不建任务，提交中禁重复提交，失败保留选择。 */
   function openRestyle() {
     if (!S.contentId) return toast("请先选择内容");
+    const content = S.content;
+    const visionControl = $("#restyle-vision-control");
+    const showVision = content?.kind === "video"
+      || content?.kind === "image"
+      || content?.xhs_video_note === true
+      || content?.platform === "xiaohongshu"
+      || content?.has_summary_image === true;
+    visionControl.hidden = !showVision;
+    $("#restyle-vision-enabled").checked = false;
+    const visionHint = $("#restyle-vision-hint");
+    if (visionHint) {
+      visionHint.hidden = true;
+      visionHint.textContent = "";
+    }
     $("#restyle-sheet").hidden = false;
     $("#restyle-error").hidden = true;
     $("#restyle-extra-instruction").value = "";
@@ -7984,26 +9993,118 @@
     if (S.restyleSubmitting) return;
     $("#restyle-sheet").hidden = true;
   }
+  function needsXhsVisionRefetch(content) {
+    if (content?.platform !== "xiaohongshu") return false;
+    if (content?.kind === "video" || content?.xhs_video_note === true) {
+      return content?.has_reusable_storyboard !== true;
+    }
+    return content?.has_summary_image !== true && content?.has_reusable_storyboard !== true;
+  }
+  function renderRestyleVisionHint() {
+    const hint = $("#restyle-vision-hint");
+    if (!hint) return;
+    const enabled = !$("#restyle-vision-control")?.hidden && $("#restyle-vision-enabled")?.checked === true;
+    if (!enabled) {
+      hint.hidden = true;
+      hint.textContent = "";
+      return;
+    }
+    const content = S.content;
+    let message = "";
+    if (content?.platform === "xiaohongshu") {
+      if (needsXhsVisionRefetch(content)) {
+        const hasUrl = Boolean(content?.access_url || content?.canonical_url);
+        if (!hasUrl) {
+          message = "缺少原帖链接，无法补抓画面；若继续提交将使用现有文字重新总结。";
+        } else if (window.chrome?.webview?.postMessage) {
+          message = "当前归档暂无画面，提交时将自动重新读取原小红书笔记并识别画面。";
+        } else {
+          message = "当前归档暂无画面，需在桌面应用中补抓原帖画面；若直接提交将使用现有文字。";
+        }
+      } else {
+        message = "将直接使用已归档画面重新总结，无需重新抓取。";
+      }
+    } else if (content?.kind === "video") {
+      message = content?.has_reusable_storyboard
+        ? "将复用已归档抽帧重新总结，无需重新下载视频。"
+        : "当前归档暂无抽帧，提交时将重新读取原视频画面，耗时可能较长。";
+    } else if (content?.kind === "image" || content?.has_summary_image) {
+      message = "将使用已归档图片重新总结。";
+    }
+    hint.textContent = message;
+    hint.hidden = !message;
+  }
+  async function fetchXhsSourceForResummarize(content) {
+    const url = content?.access_url || content?.canonical_url || "";
+    if (!url || !window.chrome?.webview?.postMessage) return null;
+    try {
+      const read = await requestDesktopShell("xiaohongshu", "read_note_link", null, {
+        url, operationId: xhsOperationId(), intakePreRead: true,
+      }, { accepted: ["CONNECTED", "INACCESSIBLE"], timeoutMs: 45000 });
+      if (read.status === "INACCESSIBLE") {
+        throw new Error(read.message || "原小红书笔记不可访问，无法补抓画面");
+      }
+      const note = read.note;
+      if (!note || !["video", "image", "article"].includes(note.media_type)
+        || (note.media_type === "video" && !String(note.video_url || "").trim())) {
+        throw new Error("无法读取原小红书笔记画面，请重试");
+      }
+      return {
+        url: note.url || url,
+        title: note.title || content.title || "",
+        author: note.author || content.author || null,
+        text: note.text || "",
+        thumbnail_url: note.thumbnail_url || content.thumbnail_url || null,
+        image_urls: Array.isArray(note.image_urls) ? note.image_urls : [],
+        video_url: note.video_url || null,
+        media_type: note.media_type || "unknown",
+      };
+    } catch (error) {
+      if (["VERIFY_REQUIRED", "RISK_CONTROLLED"].includes(error?.status)) {
+        throw new Error("请在小红书窗口完成验证后重试");
+      }
+      throw error;
+    }
+  }
   async function submitRestyle() {
     if (S.restyleSubmitting || !S.contentId) return;
+    const contentId = S.contentId;
     const button = $("#restyle-submit");
     const errorLine = $("#restyle-error");
+    const visionRequested = !$("#restyle-vision-control")?.hidden
+      && $("#restyle-vision-enabled")?.checked === true;
     S.restyleSubmitting = true;
     button.disabled = true;
     button.textContent = "提交中…";
     errorLine.hidden = true;
     try {
-      const result = await post(`/contents/${S.contentId}/resummarize`, {
+      let refetchedXhsSource = null;
+      if (visionRequested && needsXhsVisionRefetch(S.content) && window.chrome?.webview?.postMessage) {
+        button.textContent = "读取画面中…";
+        refetchedXhsSource = await fetchXhsSourceForResummarize(S.content);
+        button.textContent = "提交中…";
+      }
+      const payload = {
         summary_style: $("#restyle-style").value,
         strength: $("#restyle-strength").value,
-        extra_instruction: $("#restyle-extra-instruction").value,
+        extra_instruction: $("#restyle-extra-instruction").value.slice(0, 2000),
+        vision_enabled: $("#restyle-vision-enabled")?.checked === true,
         reuse_content: true,
-      });
-      S.restylePendingContentId = S.contentId;
+      };
+      if (refetchedXhsSource) payload.xiaohongshu_source = refetchedXhsSource;
+      const result = await post(`/contents/${contentId}/resummarize`, payload);
+      invalidateContentSnapshots([contentId], "resummarize-submitted");
+      S.restylePendingContentId = contentId;
       S.restyleJobId = result?.job?.id || null;
       $("#restyle-sheet").hidden = true;
       trackUsage({ resummarize_submit_count: 1 });
-      toast("已提交重新总结");
+      const visionUnavailable = result?.job?.xhs_video_material?.vision_status === "unavailable"
+        || result?.job?.vision_status === "unavailable";
+      toast(visionUnavailable
+        ? "没有可用画面，请重新导入。已用现有文字提交重新总结"
+        : refetchedXhsSource
+          ? "已重新读取原帖画面并提交重新总结"
+          : "已提交重新总结");
       await refresh("jobs");
       renderResummarizeStatus();
       watchResummarizeJob(S.restyleJobId);
@@ -8062,7 +10163,13 @@
     $("#doc-export-btn")?.classList.remove("is-active");
     $("#doc-export-btn")?.setAttribute("aria-expanded", "false");
   }
-  function closePopmenu() { const menu = $("#popmenu"); menu.hidden = true; menu.classList.remove("is-sources", "is-library-actions"); }
+  function closePopmenu() {
+    const menu = $("#popmenu");
+    menu.hidden = true;
+    menu.classList.remove("is-sources", "is-library-actions", "is-card-meta");
+    libraryCardMetaAnchor?.setAttribute("aria-expanded", "false");
+    libraryCardMetaAnchor = null;
+  }
   function openSheet(anchor) {
     const sheet = $("#export-sheet");
     sheet.hidden = false;
@@ -8126,14 +10233,11 @@
       if (format === "markdown" || format === "text") {
         const ext = format === "markdown" ? "md" : "txt";
         const filename = `content-${S.contentId}.${ext}`;
+        const text = format === "text" ? plainText(S.markdown) : S.markdown;
         if (where === "download") {
-          const anchor = document.createElement("a");
-          anchor.href = `${API}/contents/${S.contentId}/export?format=${format}&destination=download`;
-          anchor.download = filename;
-          document.body.append(anchor); anchor.click(); anchor.remove();
-          toast(`已下载 ${filename}`);
+          downloadBlob(text, filename, format === "markdown" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8");
+          toast(`已导出 ${filename}`);
         } else {
-          const text = format === "text" ? plainText(S.markdown) : S.markdown;
           const result = await writeArchive(filename, text, subdir);
           toast(`已导出到 ${result.path}`);
         }
@@ -8158,11 +10262,30 @@
   function openPopmenu(anchor, items) {
     const menu = $("#popmenu");
     menu.classList.remove("is-sources", "is-library-actions");
-    menu.innerHTML = items.map((item) => `<button type="button" data-act="${item.act}" ${item.disabled ? "disabled" : ""} ${item.arg ? `data-arg="${esc(item.arg)}"` : ""}>${esc(item.label)}</button>`).join("");
+    menu.innerHTML = items.map((item) => {
+      if (item.divider) return `<div class="popmenu__divider"></div>`;
+      const iconHtml = item.icon ? `<svg class="ico" aria-hidden="true"><use href="#${esc(item.icon)}"/></svg>` : "";
+      if (Array.isArray(item.submenu)) {
+        const subHtml = item.submenu.map((sub) => {
+          const dotHtml = sub.dot ? `<i class="tile__dot tile__dot--${esc(sub.dot)}" aria-hidden="true"></i>` : "";
+          return `<button type="button" class="popmenu__sub-item ${sub.selected ? "is-selected" : ""}" data-act="${sub.act}" ${sub.arg ? `data-arg="${esc(sub.arg)}"` : ""} aria-pressed="${Boolean(sub.selected)}">${dotHtml}<span class="popmenu__sub-label">${esc(sub.label)}</span><span class="popmenu__sub-check" aria-hidden="true">✓</span></button>`;
+        }).join("");
+        return `<div class="popmenu__sub-wrap" data-popmenu-sub><button type="button" class="popmenu__sub-trigger" aria-haspopup="menu">${iconHtml}<span>${esc(item.label)}</span><svg class="ico popmenu__arrow" aria-hidden="true"><use href="#i-chev-right"/></svg></button><div class="popmenu__submenu" role="menu">${subHtml}</div></div>`;
+      }
+      return `<button type="button" class="${item.danger ? "is-danger" : ""}" data-act="${item.act}" ${item.disabled ? "disabled" : ""} ${item.arg ? `data-arg="${esc(item.arg)}"` : ""}>${iconHtml}<span>${esc(item.label)}</span></button>`;
+    }).join("");
     menu.hidden = false;
     const rect = anchor.getBoundingClientRect();
-    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 180))}px`;
-    menu.style.top = `${rect.bottom + 6}px`;
+    const mw = menu.offsetWidth || 152;
+    const mh = menu.offsetHeight || 112;
+    const left = Math.max(8, Math.min(rect.right - mw, window.innerWidth - mw - 8));
+    const top = rect.bottom + 6 + mh > window.innerHeight - 8
+      ? Math.max(8, rect.top - mh - 6)
+      : rect.bottom + 6;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    const flipLeft = left + mw + 150 > window.innerWidth - 8;
+    $$(".popmenu__submenu", menu).forEach((sub) => sub.classList.toggle("is-left", flipLeft));
   }
 
   /* ------------------------- 事件委托 ------------------------- */
@@ -8208,7 +10331,11 @@
     const key = action === "conn-toggle" ? `${action}:${button.dataset.platform}` : action;
     const backfillBusy = action === "settings-save" && S.settingsBusyActions.has("ask-index-backfill");
     const busy = S.settingsBusyActions.has(key) || backfillBusy;
-    const platformBlocked = action === "conn-check-all" && S.platformConnectionBusy.size > 0 && !busy;
+    const allPlatforms = (S.connections || []).filter((item) => PLATFORM_LABELS[item.platform]);
+    const platformBlocked = action === "conn-check-all"
+      && allPlatforms.length > 0
+      && allPlatforms.every((item) => S.platformConnectionBusy.has(item.platform))
+      && !busy;
     button.disabled = busy || platformBlocked || button.dataset.settingsIdleDisabled === "true";
     updateSettingsActionLabel(button, backfillBusy ? "补建中…" : busy ? busyLabel : platformBlocked ? "连接中…" : button.dataset.settingsIdleLabel);
   }
@@ -8236,8 +10363,7 @@
       /* 图一 */
       case "account-import-start": {
         const source = target.dataset.source;
-        return withButtonBusy(`account-import-start:${source}`, target, "扫描中…",
-          () => startAccountImport(source));
+        return startAccountImport(source);
       }
       case "account-import-folder": {
         const state = S.accountImport;
@@ -8322,9 +10448,10 @@
         if (batch?.phase !== "needs_verification" || !item || batch.interventionObservation !== "phone_qr_prompt") return;
         item.status = "failed";
         item.reason = "该笔记仅支持在小红书 App 查看";
-        item.importError = { stage: "笔记读取失败", message: item.reason };
-        item.sourceItem.importError = item.importError;
-        item.sourceItem.duplicate_status = "failed";
+        item.importError = { stage: "笔记读取失败", label: "仅限 App 查看", message: item.reason };
+        const sourceItem = item.sourceItem || item;
+        sourceItem.importError = item.importError;
+        sourceItem.duplicate_status = "failed";
         batch.failures.push({ candidateId: item.candidateId, key: item.key, url: item.url, title: item.title, message: item.reason });
         batch.nextIndex += 1;
         if (!batch.retryRun) batch.processed += 1;
@@ -8380,8 +10507,10 @@
         renderAccountImportProgress();
         return;
       }
-      case "account-import-bili-reconcile":
-        return reconcileBilibiliUnknown(target.dataset.source, target.dataset.candidateId);
+      case "account-import-reconcile":
+        return target.dataset.source === "xiaohongshu"
+          ? reconcileXhsUnknown(target.dataset.candidateId)
+          : reconcileBilibiliUnknown(target.dataset.source, target.dataset.candidateId);
       case "account-import-rescan": {
         const source = target.dataset.source;
         if (source === "xiaohongshu") {
@@ -8440,7 +10569,7 @@
         const ids = visible.map((item) => accountImportCandidateKey(state, item)).filter(Boolean);
         const allSelected = ids.length > 0 && ids.every((id) => state.selected.has(id));
         ids.forEach((id) => allSelected ? state.selected.delete(id) : state.selected.add(id));
-        return renderAccountImport();
+        return syncAccountImportSelectionUi();
       }
       case "account-import-progress-open":
         $("#account-import-progress-dialog").hidden = false;
@@ -8466,9 +10595,11 @@
       case "account-import-submit": return submitAccountImport();
       case "intake-query": return intakeQuery();
       case "intake-clear":
-        $("#intake-links").value = ""; invalidateIntakePreview(); renderIntakeCount();
+        $("#intake-links").value = ""; invalidateIntakePreview(); renderIntakeCount(); renderIntakeControls();
         return toast("已清空");
       case "intake-submit": return intakeSubmit();
+      case "import-settings-confirm": finishImportSettings(true); return;
+      case "import-settings-cancel": finishImportSettings(false); return;
       case "confirm-cancel": closeConfirmation(); return;
       case "access-token-reveal":
         return requestConfirmation("显示访问令牌？持有令牌的设备都能读写知识库。", "显示", async () => {
@@ -8501,7 +10632,12 @@
       }
       case "model-candidate": {
         const input = $(`[data-model-picker='${target.dataset.settingKey}']`, $("#set-pane"));
-        return selectModelCandidate(input, target.dataset.modelValue);
+        selectModelCandidate(input, target.dataset.modelValue);
+        if (S.settingsSection === "model") {
+          if (["rerank", "embedding"].includes(S.modelTab)) S.retrievalTests[S.modelTab] = null;
+          captureModelTabDraft();
+        }
+        return;
       }
       /* 11-22 R5：双主动作——先关弹窗再执行分流；dismiss 不执行任何分流。 */
       case "triage-import": {
@@ -8527,7 +10663,7 @@
       case "jobs-edit":
         S.jobEditMode = !S.jobEditMode;
         if (!S.jobEditMode) S.selectedJobs.clear();
-        return renderJobs();
+        return syncJobsSelectionUi();
       case "jobs-pause": return jobAction("pause");
       case "jobs-resume": return jobAction("resume");
       case "jobs-retry": return jobAction("retry");
@@ -8539,7 +10675,7 @@
         const visible = visibleJobIds();
         const allPicked = visible.length > 0 && visible.every((id) => S.selectedJobs.has(id));
         visible.forEach((id) => (allPicked ? S.selectedJobs.delete(id) : S.selectedJobs.add(id)));
-        return renderJobs();
+        return syncJobsSelectionUi();
       }
       case "job-expand": {
         // R3：展开父集只补前 4 条，已展开数量在状态刷新后不回缩。
@@ -8549,19 +10685,19 @@
           expandedCollections.add(key);
           if (!jobViewLimit.has(key)) jobViewLimit.set(key, JOB_PAGE_SIZE);
         }
-        return renderJobs();
+        return syncJobCollectionGroup(key);
       }
       case "job-expand-more": {
         const key = target.dataset.groupKey;
         jobViewLimit.set(key, (jobViewLimit.get(key) || JOB_PAGE_SIZE) + JOB_PAGE_SIZE);
-        return renderJobs();
+        return syncJobCollectionGroup(key);
       }
       case "job-group-pause": {
         const key = target.dataset.groupKey;
         if (jobsBatchBusy || !jobCollections().some((item) => item.key === key)) return;
         jobsBatchBusy = true;
         jobGroupBusyAction = { key, action: "pause" };
-        renderJobs();
+        syncJobGroupPending(key);
         try {
           const result = await post(`/job-collections/${encodeURIComponent(key)}/pause`);
           await syncJobsAfterMutation();
@@ -8570,7 +10706,7 @@
         finally {
           jobsBatchBusy = false;
           jobGroupBusyAction = null;
-          renderJobs();
+          syncJobGroupPending(key);
         }
         return;
       }
@@ -8585,7 +10721,7 @@
             if (jobsBatchBusy) return;
             jobsBatchBusy = true;
             jobGroupBusyAction = { key, action: "delete" };
-            renderJobs();
+            syncJobGroupPending(key);
             try {
               const result = await post(`/job-collections/${encodeURIComponent(key)}/delete`);
               await syncJobsAfterMutation();
@@ -8594,17 +10730,17 @@
             finally {
               jobsBatchBusy = false;
               jobGroupBusyAction = null;
-              renderJobs();
+              syncJobGroupPending(key);
             }
           });
       }
       case "job-stage": {
         // R6：展开才拉真实阶段事件，不预先伪造阶段。
         const id = target.dataset.jobId;
-        if (expandedJobs.has(id)) { expandedJobs.delete(id); return renderJobs(); }
+        if (expandedJobs.has(id)) { expandedJobs.delete(id); return syncJobRowStage(id); }
         expandedJobs.add(id);
-        if (jobEvents.has(id)) return renderJobs();
-        renderJobs();
+        if (jobEvents.has(id)) return syncJobRowStage(id);
+        syncJobRowStage(id);
         return loadJobStages(id);
       }
       case "job-open": {
@@ -8618,7 +10754,8 @@
         return toast("该任务还没有生成可查看的内容");
       }
       case "job-settings":
-        S.settingsSection = target.dataset.section;
+        S.settingsSection = target.dataset.section === "asr" ? "model" : target.dataset.section;
+        if (target.dataset.section === "asr") S.modelTab = "speech";
         return go("settings");
       case "job-pause":
         return runJobRowAction(target.dataset.jobId, "正在暂停…",
@@ -8672,9 +10809,29 @@
       /* 图三 */
       case "lib-collection-back": S.libCollection = null; return renderLibrary();
       case "lib-refresh": {
+        closeLibraryMoreMenu();
         const refreshed = await syncLibraryData({ quiet: true });
         return toast(refreshed ? "知识库已刷新" : "知识库刷新失败，保留现有数据");
       }
+      case "lib-more-menu":
+        S.libMoreOpen = !S.libMoreOpen;
+        if (!S.libMoreOpen) S.libCardDisplayOpen = false;
+        closeLibraryGroupMenu();
+        closeLibraryFilterPanel();
+        return renderLibraryToolbar();
+      case "lib-card-display-toggle":
+        S.libCardDisplayOpen = !S.libCardDisplayOpen;
+        return renderCardDisplaySubmenu();
+      case "lib-card-meta-toggle": {
+        const field = target.dataset.cardMetaField;
+        if (!field || !(field in S.libCardMetaVisible)) return;
+        S.libCardMetaVisible[field] = !S.libCardMetaVisible[field];
+        localStorage.setItem("kb.libCardMetaVisible", JSON.stringify(S.libCardMetaVisible));
+        return renderLibrary();
+      }
+      case "lib-domain-others-toggle":
+        S.libDomainShowOthers = !S.libDomainShowOthers;
+        return renderLibraryGroupFilters();
       case "lib-view-menu":
         openPopmenu(target, [
           { label: "封面", act: "lib-view-set", arg: "cover" },
@@ -8682,11 +10839,14 @@
         ]);
         return;
       case "lib-view-set":
+        if (S.libView !== (target.dataset.arg === "intro" ? "intro" : "cover")) S.libCoverResetPending = true;
+        if (S.libView !== (target.dataset.arg === "intro" ? "intro" : "cover")) S.libCoverResetPending = true;
         S.libView = target.dataset.arg === "intro" ? "intro" : "cover";
         localStorage.setItem("kb.libView", S.libView);
         closePopmenu();
         return renderLibrary();
       case "lib-trash": case "trash-refresh": {
+        closeLibraryMoreMenu();
         const loadSequence = ++trashLoadSequence;
         S.trashLoading = true;
         S.trashLoadFailed = false;
@@ -8708,37 +10868,48 @@
         })();
       }
       case "lib-total":
-        S.activeTagIds = []; S.activeFolderIds = []; S.libCollection = null;
-        S.libFilters = { platform: null, kind: null, duration: null, introduction: null };
-        S.libFilterDimension = null; S.libFilterOpen = false;
+        S.starredOnly = false;
+        S.libCollection = null;
         closeLibraryGroupMenu();
         return renderLibrary();
       case "lib-group-menu-toggle":
-        S.libGroupMenu = S.libGroupMenu === target.dataset.kind ? null : target.dataset.kind;
-        return renderLibrary();
+        if (S.libGroupMenu === target.dataset.kind) closeLibraryGroupMenu();
+        else {
+          closeLibraryGroupMenu();
+          S.libGroupMenu = target.dataset.kind;
+        }
+        return renderLibraryGroupFilters();
       case "lib-group-select": {
-        const selectedIds = target.dataset.kind === "tag" ? S.activeTagIds : S.activeFolderIds;
+        const selectedIds = target.dataset.kind === "domain" ? S.activeDomainIds
+          : target.dataset.kind === "tag" ? S.activeTagIds : S.activePurposeCodes;
         const index = selectedIds.indexOf(target.dataset.id);
         if (index >= 0) selectedIds.splice(index, 1);
         else {
           selectedIds.push(target.dataset.id);
-          trackUsage({ [target.dataset.kind === "tag" ? "lib_filter_tag_count" : "lib_filter_folder_count"]: 1 });
+          const counter = {
+            domain: "lib_filter_domain_count", tag: "lib_filter_tag_count",
+            purpose: "lib_filter_purpose_count",
+          }[target.dataset.kind];
+          if (counter) trackUsage({ [counter]: 1 });
         }
         S.libCollection = null;
         return renderLibrary();
       }
       case "lib-group-clear":
-        if (target.dataset.kind === "tag") S.activeTagIds = [];
-        else S.activeFolderIds = [];
+        if (target.dataset.kind === "domain") S.activeDomainIds = [];
+        else if (target.dataset.kind === "tag") S.activeTagIds = [];
+        else S.activePurposeCodes = [];
         S.libCollection = null;
         return renderLibrary();
       case "lib-filter-clear-all":
-        S.activeTagIds = []; S.activeFolderIds = [];
+        S.activeDomainIds = []; S.activeTagIds = []; S.activePurposeCodes = [];
+        S.starredOnly = false;
         S.libFilters = { platform: null, kind: null, duration: null, introduction: null };
         S.libFilterDimension = null; S.libFilterOpen = false; S.libCollection = null;
         closeLibraryGroupMenu();
         return renderLibrary();
       case "lib-groups-open":
+        closeLibraryMoreMenu();
         S.libManageScrollTop = $("#lib-grid").scrollTop;
         S.libManageOpen = true;
         closeLibraryGroupMenu();
@@ -8753,33 +10924,38 @@
       case "lib-filter":
         S.libFilterOpen = !S.libFilterOpen;
         if (!S.libFilterOpen) S.libFilterDimension = null;
-        return renderLibrary();
+        renderFilterPanel();
+        return renderLibraryToolbar();
       case "lib-edit":
         S.libEditMode = !S.libEditMode;
         if (!S.libEditMode) S.selectedContents.clear();
-        return renderLibrary();
+        return syncLibrarySelectionUi();
       case "lib-select-all": {
         const visibleIds = visibleLibraryContentIds();
         const allSelected = visibleIds.length > 0 && visibleIds.every((id) => S.selectedContents.has(id));
         visibleIds.forEach((id) => (allSelected ? S.selectedContents.delete(id) : S.selectedContents.add(id)));
-        return renderLibrary();
+        return syncLibrarySelectionUi();
       }
       case "lib-batch-copy": {
         const ids = Array.from(S.selectedContents);
         if (!ids.length) return;
         closePopmenu();
-        return openGroupPick("append", ids);
+        return openGroupPick(ids);
       }
-      case "lib-batch-remove-current":
-        return removeFromCurrentGroup(Array.from(S.selectedContents));
       case "lib-delete": {
         const ids = Array.from(S.selectedContents);
         if (!ids.length) return toast("请先勾选内容");
-        return requestConfirmation(`确认将 ${ids.length} 条内容移入回收站？`, "移入回收站", async () => {
+        const visibleSet = new Set(visibleLibraryContentIds());
+        const hiddenCount = ids.filter((id) => !visibleSet.has(id)).length;
+        const message = hiddenCount > 0
+          ? `确认将 ${ids.length} 条内容移入回收站？（其中 ${hiddenCount} 条不在当前筛选范围）`
+          : `确认将 ${ids.length} 条内容移入回收站？`;
+        return requestConfirmation(message, "移入回收站", async () => {
           await withContentDeleteBusy(ids, $("#lib-delete-btn"), "删除中…", async () => {
             toast(`正在将 ${ids.length} 条内容移入回收站…`, { sticky: true });
             const report = await runLibraryBatches(ids, (batchIds) =>
               post("/contents/batch-delete", { ids: batchIds }));
+            invalidateContentSnapshots(report.succeeded, "batch-delete");
             S.selectedContents.clear();
             report.failed.forEach((item) => S.selectedContents.add(item.id));
             await Promise.all([refresh("history"), refresh("trash")]);
@@ -8789,12 +10965,11 @@
         });
       }
       case "lib-group-create": {
-        const isTag = target.dataset.kind === "tag";
-        return requestProductPrompt(isTag ? "新标签名称" : "新收藏夹名称", "名称", "", async (name) => {
+        return requestProductPrompt("新标签名称", "名称", "", async (name) => {
           if (!name.trim()) return;
           try {
-            await post(isTag ? "/tags" : "/favorite-folders", { name: name.trim() });
-            await refresh(isTag ? "tags" : "folders");
+            await post("/tags", { name: name.trim() });
+            await refresh("tags");
             renderLibrary();
             toast("已创建");
           } catch (error) { toast(error.message); }
@@ -8803,15 +10978,14 @@
       case "lib-group-rename": {
         closePopmenu();
         const [kind, id] = (target.dataset.arg || "").split(":", 2);
-        const isTag = kind === "tag";
-        const groups = isTag ? S.tags : S.folders;
+        const groups = S.tags;
         const group = groups.find((item) => item.id === id);
         if (!group) return;
-        return requestProductPrompt(`重命名${isTag ? "标签" : "收藏夹"}`, "名称", group.name, async (name) => {
+        return requestProductPrompt("重命名标签", "名称", group.name, async (name) => {
           if (!name.trim()) return;
           try {
-            await patch(`${isTag ? "/tags" : "/favorite-folders"}/${group.id}`, { name: name.trim() });
-            await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
+            await patch(`/tags/${group.id}`, { name: name.trim() });
+            await Promise.all([refresh("history"), refresh("tags")]);
             renderLibrary();
             toast("已重命名");
           } catch (error) { toast(error.message); }
@@ -8820,19 +10994,17 @@
       case "lib-group-delete": {
         closePopmenu();
         const [kind, id] = (target.dataset.arg || "").split(":", 2);
-        const isTag = kind === "tag";
-        const groups = isTag ? S.tags : S.folders;
+        const groups = S.tags;
         const group = groups.find((item) => item.id === id);
         if (!group) return;
         return requestConfirmation(
-          `确认删除${isTag ? "标签" : "收藏夹"}「${group.name}」？内容会保留在总库。`,
+          `确认删除标签「${group.name}」？内容会保留在总库。`,
           "删除分组",
           async () => {
             try {
-              await del(`${isTag ? "/tags" : "/favorite-folders"}/${group.id}`);
-              if (isTag) S.activeTagIds = S.activeTagIds.filter((id) => id !== group.id);
-              else S.activeFolderIds = S.activeFolderIds.filter((id) => id !== group.id);
-              await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
+              await del(`/tags/${group.id}`);
+              S.activeTagIds = S.activeTagIds.filter((id) => id !== group.id);
+              await Promise.all([refresh("history"), refresh("tags")]);
               renderLibrary();
               toast("已删除");
             } catch (error) { toast(error.message); }
@@ -8851,114 +11023,44 @@
         return closeGroupPickModal();
       case "group-pick-kind":
         if (S.groupPick) {
-          S.groupPick.kind = target.dataset.kind === "tag" ? "tag" : "folder";
+          const allowed = S.groupPick.allowedKinds || ["purpose", "tag", "domain"];
+          S.groupPick.kind = allowed.includes(target.dataset.kind)
+            ? target.dataset.kind : allowed[0];
           renderGroupPickModal();
         }
         return;
-      case "group-pick-create":
-        return createGroupPickGroup();
       case "group-pick-submit":
         return submitGroupPick();
-      case "tag-create": case "folder-create": {
-        const isTag = act === "tag-create";
-        return requestProductPrompt(isTag ? "新标签名称" : "新收藏夹名称", "名称", "", async (name) => {
-          if (!name) return;
-          try {
-            await post(isTag ? "/tags" : "/favorite-folders", { name });
-            await refresh(isTag ? "tags" : "folders"); renderLibrary();
-            return toast("已创建");
-          } catch (error) { return toast(error.message); }
-        });
-      }
-      case "tag-manage": case "folder-manage": {
-        const isTag = act === "tag-manage";
-        const selectedIds = isTag ? S.activeTagIds : S.activeFolderIds;
-        if (selectedIds.length !== 1) return toast("请先选择一个具体分组");
-        S.libMode = "remove"; S.libModeKind = isTag ? "tag" : "folder"; S.libModeTargetId = selectedIds[0];
-        S.pickedContents.clear();
-        return renderLibrary();
-      }
-      case "tag-add": case "folder-add": {
-        const isTag = act === "tag-add";
-        const selectedIds = isTag ? S.activeTagIds : S.activeFolderIds;
-        if (selectedIds.length !== 1) return toast("请先选择一个具体分组");
-        S.libMode = "add"; S.libModeKind = isTag ? "tag" : "folder"; S.libModeTargetId = selectedIds[0];
-        S.pickedContents.clear();
-        return renderLibrary();
-      }
-      case "lib-mode-cancel":
-        S.libMode = null; S.libModeKind = null; S.libModeTargetId = null; S.pickedContents.clear();
-        return renderLibrary();
-      case "lib-mode-add": {
-        if (S.libraryModeBusy) return;
-        const ids = Array.from(S.pickedContents);
-        if (!ids.length) return toast("请先选择内容");
-        const isTag = S.libModeKind === "tag";
-        const scopeId = S.libModeTargetId;
-        const scopeName = (isTag ? S.tags : S.folders).find((item) => item.id === scopeId)?.name || "分组";
-        const operation = isTag ? "add_tag" : "add_folder";
-        S.libraryModeBusy = true;
-        renderLibraryModeBar();
-        try {
-          const report = await runLibraryBatches(ids, (batchIds) => post("/contents/batch-organize", {
-            ids: batchIds,
-            operation,
-            tag_id: isTag ? scopeId : undefined,
-            folder_ids: isTag ? [] : [scopeId],
-          }));
-          if (report.succeeded.length) {
-            trackUsage({ lib_batch_organize_submit: 1 });
-            await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
-          }
-          S.libMode = null; S.libModeKind = null; S.libModeTargetId = null;
-          S.pickedContents.clear();
-          report.failed.forEach((item) => S.pickedContents.add(item.id));
-          renderLibrary();
-          return toast(`已添加 ${report.succeeded.length} 条到「${scopeName}」，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
-        } finally {
-          S.libraryModeBusy = false;
-          if (S.libMode) renderLibraryModeBar();
+      case "group-pick-reset-domains":
+        if (S.groupPick) {
+          S.groupPick.resetDomains = !S.groupPick.resetDomains;
+          if (S.groupPick.resetDomains) S.groupPick.changes.domain.clear();
+          renderGroupPickModal();
         }
+        return;
+      case "lib-batch-edit":
+        return openGroupPick(Array.from(S.selectedContents));
+      case "lib-set-starred":
+        return applyLibraryStarOperation(true);
+      case "lib-unset-starred":
+        return applyLibraryStarOperation(false);
+      case "lib-batch-retry":
+        return retryLibraryBatch();
+      case "lib-starred-filter":
+        S.starredOnly = !S.starredOnly;
+        S.libCollection = null;
+        return renderLibrary();
+      case "ai-triage-open": {
+        const ids = visibleLibraryContentIds();
+        const hasFilter = ids.length !== S.history.length;
+        return openAiTriage(ids, !hasFilter);
       }
-      case "lib-mode-remove": {
-        if (S.libraryModeBusy) return;
-        const ids = Array.from(S.pickedContents);
-        if (!ids.length) return toast("请先选择内容");
-        const isTag = S.libModeKind === "tag";
-        const scopeId = S.libModeTargetId;
-        const scopeName = (isTag ? S.tags : S.folders).find((item) => item.id === scopeId)?.name || "分组";
-        const scopeKind = isTag ? "标签" : "收藏夹";
-        return requestConfirmation(`确认将 ${ids.length} 条内容从${scopeKind}「${scopeName}」移除？内容仍保留在总库。`, "移出分组", async () => {
-          if (S.libraryModeBusy) return;
-          S.libraryModeBusy = true;
-          renderLibraryModeBar();
-          try {
-            const operation = isTag ? "remove_tag" : "remove_folder";
-            const report = await runLibraryBatches(ids, (batchIds) => post("/contents/batch-organize", {
-              ids: batchIds,
-              operation,
-              tag_id: isTag ? scopeId : undefined,
-              folder_ids: isTag ? [] : [scopeId],
-            }));
-            if (report.succeeded.length) {
-              trackUsage({ lib_batch_organize_submit: 1 });
-              await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]);
-            }
-            S.pickedContents.clear();
-            report.failed.forEach((item) => S.pickedContents.add(item.id));
-            S.libMode = null; S.libModeKind = null; S.libModeTargetId = null;
-            renderLibrary();
-            toast(`已从「${scopeName}」移出 ${report.succeeded.length} 条，跳过 ${report.skipped.length} 条，失败 ${report.failed.length} 条`);
-          } finally {
-            S.libraryModeBusy = false;
-            if (S.libMode) renderLibraryModeBar();
-          }
-        });
-      }
-      case "ai-triage-open":
-        return openAiTriage(S.history.map(idOf), true);
       case "ai-triage-open-selected":
         return openAiTriage(Array.from(S.selectedContents), false);
+      case "lib-ask-selected":
+        return startAskWithContents(Array.from(S.selectedContents));
+      case "doc-ask":
+        return startAskWithContents(S.contentId ? [S.contentId] : []);
       case "ai-triage-exit":
         return aiTriageExit();
       case "ai-triage-scope-toggle":
@@ -8970,7 +11072,6 @@
         const id = target.dataset.aiTriageGroupId;
         if (S.aiTriage.scopeGroupIds.has(id)) S.aiTriage.scopeGroupIds.delete(id);
         else S.aiTriage.scopeGroupIds.add(id);
-        S.aiTriage.scopeContents = new Set(aiTriageScopeEntries().map(idOf));
         return renderAiTriage();
       }
       case "ai-triage-scope-all":
@@ -8981,6 +11082,14 @@
         return renderAiTriageSetup();
       case "ai-triage-kind-switch":
         return aiTriageSetKind(target.dataset.aiTriageKind);
+      case "ai-triage-domain-mode":
+        if (["append", "replace"].includes(target.dataset.mode)) {
+          S.aiTriage.domainMode = target.dataset.mode;
+          renderAiTriage();
+        }
+        return;
+      case "ai-triage-targets-all":
+        return aiTriageSelectAllExistingGroups();
       case "ai-triage-targets-clear": {
         const draft = aiTriageCurrentDraft();
         draft.existingIds.clear();
@@ -9012,11 +11121,25 @@
         return aiTriageCancelSuggest();
       case "ai-triage-cand-edit": {
         const draft = aiTriageCurrentDraft();
-        draft.editingCandidateId = target.dataset.aiTriageCandidateId;
+        const candidateId = target.dataset.aiTriageCandidateId;
+        const candidate = draft.candidates.find((item) => item.id === candidateId);
+        if (candidate && !candidate._savedName && String(candidate.name || "").trim()) {
+          candidate._savedName = String(candidate.name).trim().slice(0, 120);
+        }
+        draft.editingCandidateId = candidateId;
         return renderAiTriage();
       }
       case "ai-triage-cand-save": {
         const draft = aiTriageCurrentDraft();
+        const candidateId = target.dataset.aiTriageCandidateId || draft.editingCandidateId;
+        const candidate = draft.candidates.find((item) => item.id === candidateId);
+        if (candidate) {
+          const cleanName = String(candidate.name || "").trim().slice(0, 120);
+          if (!cleanName) return toast("组名不能为空");
+          candidate.name = cleanName;
+          candidate._savedName = cleanName;
+          candidate.criterion = String(candidate.criterion || "").trim().slice(0, 120);
+        }
         draft.editingCandidateId = null;
         return renderAiTriage();
       }
@@ -9087,10 +11210,10 @@
         return aiTriageOpenContent(target.dataset.aiTriageContentId);
       case "lib-filter-dim":
         S.libFilterDimension = target.dataset.dim;
-        return renderLibrary();
+        return renderFilterPanel();
       case "lib-filter-back":
         S.libFilterDimension = null;
-        return renderLibrary();
+        return renderFilterPanel();
       case "lib-filter-value": {
         if (target.disabled || (target.dataset.dim === "kind" && target.dataset.value === "web")) return;
         const activating = S.libFilters[target.dataset.dim] !== target.dataset.value;
@@ -9113,16 +11236,17 @@
         const id = target.dataset.id;
         if (jobsBatchBusy || jobActionsInFlight.has(id)) return;
         jobActionsInFlight.set(id, "提交中…");
-        renderJobs();
+        syncJobRowPending(id);
         try {
           await post(`/jobs/${id}/embedding/retry`, {});
           await refresh("jobs");
+          syncJobRowStage(id);
           toast("已重新提交嵌入");
         } catch (error) {
           toast(error.message);
         } finally {
           jobActionsInFlight.delete(id);
-          renderJobs();
+          syncJobRowPending(id);
         }
         return;
       }
@@ -9132,6 +11256,7 @@
         renderTrash();
         try {
           const result = await post("/trash/restore-all", {});
+          invalidateContentSnapshots("all", "trash-restore-all");
           await Promise.all([refresh("history"), refresh("trash")]);
           const succeeded = Number(result?.succeeded || 0);
           const failedCount = Array.isArray(result?.failed) ? result.failed.length : 0;
@@ -9152,6 +11277,7 @@
           renderTrash();
           try {
             const result = await post("/trash/purge-all", {});
+            invalidateContentSnapshots("all", "trash-purge-all");
             await Promise.all([refresh("history"), refresh("trash")]);
             const succeeded = Number(result?.succeeded || 0);
             const failedCount = Array.isArray(result?.failed) ? result.failed.length : 0;
@@ -9169,6 +11295,7 @@
         await withTrashItemBusy(id, "restore", async () => {
           try {
             await post(`/contents/${id}/restore`, {});
+            invalidateContentSnapshots([id], "content-restore");
             await Promise.all([refresh("history"), refresh("trash")]);
             toast("已恢复");
           } catch (error) { toast(error.message); }
@@ -9183,37 +11310,58 @@
           await withTrashItemBusy(id, "purge", async () => {
             try {
               await del(`/contents/${id}/purge`);
+              invalidateContentSnapshots([id], "content-purge");
               await Promise.all([refresh("history"), refresh("trash")]);
               toast("已彻底删除");
             } catch (error) { toast(error.message); }
           });
         });
       }
-      case "tag-delete": case "folder-delete": {
-        const isTag = act === "tag-delete";
-        const item = (isTag ? S.tags : S.folders).find((entry) => entry.id === target.dataset.arg);
-        const label = isTag ? "标签" : "收藏夹";
-        return requestConfirmation(`确认删除${item?.name ? `「${item.name}」` : label}？`, "删除", async () => {
+      case "tag-delete": {
+        const item = S.tags.find((entry) => entry.id === target.dataset.arg);
+        return requestConfirmation(`确认删除${item?.name ? `「${item.name}」` : "标签"}？`, "删除", async () => {
           try {
-            await del(`${isTag ? "/tags" : "/favorite-folders"}/${target.dataset.arg}`);
-            await Promise.all([refresh("history"), refresh(isTag ? "tags" : "folders")]); renderLibrary();
+            await del(`/tags/${target.dataset.arg}`);
+            await Promise.all([refresh("history"), refresh("tags")]); renderLibrary();
             toast("已删除");
           } catch (error) { toast(error.message); }
         });
       }
       case "tag-more": return toast(`共 ${S.tags.length} 个标签`);
-      case "tile-more":
+      case "tile-more": {
+        const contentId = target.dataset.contentId;
+        const currentPurposes = contentOf(S.historyById.get(contentId)).purposes || [];
         return openPopmenu(target, [
-          { label: "打开内容", act: "tile-open", arg: target.dataset.contentId },
-          { label: "选择分组", act: "tile-edit-groups", arg: target.dataset.contentId },
-          ...(currentSingleGroup() ? [{ label: S.currentGroupRemoving ? "移出中…" : "移出当前分组", act: "tile-remove-current", arg: target.dataset.contentId, disabled: S.currentGroupRemoving }] : []),
-          { label: "复制来源链接", act: "tile-copy", arg: target.dataset.contentId },
-          { label: "删除", act: "tile-delete", arg: target.dataset.contentId },
+          {
+            label: "选择用处",
+            icon: "i-purpose-pick",
+            submenu: PURPOSE_OPTIONS.map((opt) => ({
+              label: opt.name,
+              act: "tile-toggle-purpose",
+              arg: `${contentId}:${opt.id}`,
+              dot: opt.id,
+              selected: currentPurposes.includes(opt.id),
+            })),
+          },
+          { label: "选择分组", act: "tile-edit-groups", arg: contentId, icon: "i-folder-pick" },
+          { label: "复制来源链接", act: "tile-copy", arg: contentId, icon: "i-link" },
+          { divider: true },
+          { label: "删除", act: "tile-delete", arg: contentId, icon: "i-trash", danger: true },
         ]);
+      }
+      case "tile-toggle-purpose": {
+        const raw = target.dataset.arg || "";
+        const sep = raw.lastIndexOf(":");
+        if (sep <= 0) return;
+        return toggleContentPurpose(raw.slice(0, sep), raw.slice(sep + 1), target);
+      }
       case "tile-edit-groups":
-        return openGroupPick("sync", [target.dataset.arg]);
-      case "tile-remove-current":
-        return removeFromCurrentGroup([target.dataset.arg]);
+        closePopmenu();
+        return openGroupPick([target.dataset.arg], { scope: "group" });
+      case "tile-star":
+        return toggleContentStar(target.dataset.contentId);
+      case "doc-star":
+        return toggleContentStar(S.contentId);
       case "tile-open":
         S.quickContext = currentQuickContext();
         go("content");
@@ -9236,8 +11384,8 @@
           await withContentDeleteBusy([deletedId], target, "删除中…", async () => {
             try {
               await del(`/contents/${deletedId}`);
+              invalidateContentSnapshots([deletedId], "content-delete");
               S.selectedContents.delete(deletedId);
-              S.pickedContents.delete(deletedId);
               await refresh("history");
               renderLibrary();
               toast("已移入回收站");
@@ -9260,7 +11408,9 @@
         const contentId = target.dataset.arg;
         if (!contentId) return;
         closePopmenu();
-        S.contentReturn = { route: "library", scrollTop: S.libGridScrollTop };
+        S.contentReturn = S.route === "ask"
+          ? { route: "ask", sessionId: S.sessionId, scrollTop: $("#ask-stream")?.scrollTop || 0 }
+          : { route: "library", scrollTop: S.libGridScrollTop };
         S.quickContext = null;
         S.quickQuery = "";
         $("#doc-quick-search").value = "";
@@ -9280,6 +11430,7 @@
       }
       case "ask-expand": return setAskState("expanded");
       case "ask-collapse": return setAskState("collapsed");
+      case "ask-toggle-scope": return setAskState(S.askState === "expanded" ? "collapsed" : "expanded");
       case "ask-open-settings": return go("settings");
       case "ask-new":
         if (S.askCreating) return;
@@ -9311,8 +11462,11 @@
         return;
       }
       case "ask-apply": {
-        S.applied = { kind: S.scopeKind, tags: new Set(S.scopeTags),
-          folders: new Set(S.scopeFolders), contents: new Set(S.scopeContents) };
+        const kind = scopeDraftKind();
+        if (!kind) return;
+        S.applied = { kind, domains: new Set(S.scopeDomains), tags: new Set(S.scopeTags),
+          purposes: new Set(S.scopePurposes), contents: new Set(S.scopeContents) };
+        if (S.sessionId) S.askScopeOverrides.set(S.sessionId, scopePayload());
         const n = S.applied.contents.size;
         updateScopeSummary();
         return toast(n ? `已应用 ${n} 条内容` : "范围已应用");
@@ -9373,16 +11527,11 @@
             if (!$("#ask-archive-dialog").hidden) renderArchivedSessionsList(S.askArchivedSessions || []);
           }
         });
-      case "scope-back":
-        S.scopeLevel = null;
-        S.scopeTags.clear();
-        S.scopeFolders.clear();
-        S.scopeContents.clear();
-        renderScopeList();
-        return updateScopeSummary();
       case "scope-select-all": {
         const boxes = $$("[data-scope-content]");
-        const allOn = boxes.length > 0 && boxes.every((box) => box.checked);
+        if (!boxes.length) return;
+        S.scopeSelectingContents = true;
+        const allOn = boxes.every((box) => box.checked);
         boxes.forEach((box) => {
           box.checked = !allOn;
           if (!allOn) S.scopeContents.add(box.dataset.scopeContent);
@@ -9412,6 +11561,9 @@
         return;
       }
       case "settings-save": {
+        if (S.settingsSection === "model" && ["rerank", "embedding"].includes(S.modelTab)) {
+          return saveRetrievalCategory(S.modelTab);
+        }
         const pane = $("#set-pane");
         const saved = S.settings;
         const field = (key) => $(`[data-setting-key='${key}']`, pane);
@@ -9419,7 +11571,7 @@
         const archive = field("archive_root")?.value.trim();
         if (archive && archive !== (saved.archive_root || "")) body.archive_root = archive;
         let asrTouched = false;
-        if (S.settingsSection === "asr") {
+        if (S.settingsSection === "model" && S.modelTab === "speech") {
           const engine = $("input[name='asr-engine']:checked", pane)?.value || saved.asr_engine || "cloud";
           if (engine === "local") {
             const model = $("#asr-local-model", pane)?.value || "";
@@ -9433,32 +11585,41 @@
             const apiUrl = field("asr_api_url")?.value.trim() || "";
             const asrModel = field("asr_model")?.value.trim() || "";
             const asrKey = field("asr_api_key")?.value.trim() || "";
+            const asrProvider = modelProvider("asr", apiUrl);
+            const savedAsrProvider = saved.asr_provider || saved.asr_cloud_provider || "";
+            const savedAsrIdentityProvider = canonicalModelProvider("asr", savedAsrProvider)
+              || providerForUrl("asr", saved.asr_cloud_api_url || "");
             if (field("asr_model") && !asrModel && (asrKey || apiUrl)) {
               return toast("请先选择或填写云端 ASR 模型");
             }
             if (apiUrl && apiUrl !== (saved.asr_cloud_api_url || "")) { body.asr_api_url = apiUrl; asrTouched = true; }
             if (asrModel && asrModel !== (saved.asr_cloud_model || "")) { body.asr_model = asrModel; asrTouched = true; }
             if (asrKey) { body.asr_api_key = asrKey; asrTouched = true; }
+            if (asrProvider && asrProvider !== savedAsrIdentityProvider) { body.asr_provider = asrProvider; asrTouched = true; }
+            if (asrTouched && !requireModelApiKey("asr", apiUrl, asrKey, field("asr_api_key"), asrProvider)) return;
           }
         }
-        const summaryUrl = field("summary_api_url")?.value.trim() || "";
-        const summaryModel = field("summary_model")?.value.trim() || "";
-        const summaryKey = field("summary_api_key")?.value.trim() || "";
-        const askRetrievalKey = field("ai_ask_siliconflow_api_key")?.value.trim() || "";
-        if (askRetrievalKey) body.ai_ask_siliconflow_api_key = askRetrievalKey;
-        const summaryPrompt = field("summary_prompt");
-        if (summaryPrompt && summaryPrompt.value !== (saved.summary_prompt || "")) {
-          body.summary_prompt = summaryPrompt.value;
-        }
-        const summaryChanged = (summaryUrl && summaryUrl !== (saved.summary_api_url || ""))
-          || (summaryModel && summaryModel !== (saved.summary_model || ""))
-          || Boolean(summaryKey);
+        const summaryUrl = S.modelTab === "llm" ? field("summary_api_url")?.value.trim() || "" : "";
+        const summaryModel = S.modelTab === "llm" ? field("summary_model")?.value.trim() || "" : "";
+        const summaryKey = S.modelTab === "llm" ? field("summary_api_key")?.value.trim() || "" : "";
+        const summaryProvider = S.modelTab === "llm" ? modelProvider("summary", summaryUrl) : "";
+        const savedSummaryIdentityProvider = canonicalModelProvider("summary", saved.summary_provider)
+          || providerForUrl("summary", saved.summary_api_url || "");
+        const summaryPrompt = S.modelTab === "llm" ? field("summary_prompt") : null;
+        if (summaryPrompt && summaryPrompt.value !== (saved.summary_prompt || "")) body.summary_prompt = summaryPrompt.value;
+        const summaryChanged = S.settingsSection === "model" && S.modelTab === "llm"
+          && ((summaryUrl && summaryUrl !== (saved.summary_api_url || ""))
+            || (summaryModel && summaryModel !== (saved.summary_model || ""))
+            || Boolean(summaryKey)
+            || Boolean(summaryProvider && summaryProvider !== savedSummaryIdentityProvider));
         const summaryIdentity = summaryValidationIdentity(summaryUrl, summaryModel, summaryKey);
         if (summaryChanged) {
           if (!summaryUrl || !summaryModel) return toast("请填写总结接口地址和模型");
+          if (!requireModelApiKey("summary", summaryUrl, summaryKey, field("summary_api_key"), summaryProvider)) return;
           if (summaryUrl) body.summary_api_url = summaryUrl;
           if (summaryModel) body.summary_model = summaryModel;
           if (summaryKey) body.summary_api_key = summaryKey;
+          if (summaryProvider && summaryProvider !== savedSummaryIdentityProvider) body.summary_provider = summaryProvider;
         }
         if (!Object.keys(body).length) return toast("没有需要保存的修改");
         const save = async () => {
@@ -9467,6 +11628,7 @@
               body.summary_validation_token = cachedSummaryValidationToken(summaryIdentity);
               if (!body.summary_validation_token) {
                 const tested = await post("/settings/summary/test", {
+                  summary_provider: summaryProvider || undefined,
                   summary_api_url: summaryUrl || undefined,
                   summary_api_key: summaryKey || undefined,
                   summary_model: summaryModel || undefined,
@@ -9481,35 +11643,14 @@
           try {
             const result = await api("/settings", { method: "PUT", body });
             S.settings = result;
-            await renderSettingsPane();
+            if (S.settingsSection === "model") resetModelDrafts(S.modelTab);
+            await renderSettingsPane(false);
             syncSetupGuide();
             if (result?.archive_migration_note) return toast(result.archive_migration_note);
             if (asrTouched && S.settings.asr_engine === "cloud" && !S.settings.asr_cloud_configured) {
               return toast(S.settings.asr_local_configured
                 ? "云端 ASR 未配置，已按本地识别"
                 : "云端 ASR 未配置完整，本地 ASR 未就绪");
-            }
-            if (body.ai_ask_siliconflow_api_key && S.settings.ai_ask_cloud_configured && (S.history || []).length > 0) {
-              requestConfirmation(
-                "检索与重排配置已就绪，是否立即启用 AI 问答并为已有归档补建嵌入索引？",
-                "启用并补建",
-                async () => {
-                  if (S.settingsBusyActions.has("ask-index-backfill")) return;
-                  S.settingsBusyActions.add("ask-index-backfill");
-                  if (S.route === "settings") syncSettingsActionState($("#set-pane"));
-                  try {
-                    await post("/ask/index/backfill", {});
-                    S.askIndexStatus = await api("/ask/index/status").catch(() => null);
-                    await refresh("settings");
-                    await renderSettingsPane();
-                    toast("已启用 AI 问答并在后台补建索引");
-                  } catch (error) { toast(error.message); }
-                  finally {
-                    S.settingsBusyActions.delete("ask-index-backfill");
-                    if (S.route === "settings") syncSettingsActionState($("#set-pane"));
-                  }
-                },
-              );
             }
             if (summaryChanged && isSummaryModelReady()) return toast("大语言模型已保存");
             toast("设置已保存");
@@ -9525,9 +11666,15 @@
       }
       case "summary-models": {
         try {
+          const summaryUrl = settingValue("summary_api_url");
+          const summaryKey = settingValue("summary_api_key");
+          const summaryProvider = modelProvider("summary", summaryUrl);
+          const keyInput = $("[data-setting-key='summary_api_key']", $("#set-pane"));
+          if (!requireModelApiKey("summary", summaryUrl, summaryKey, keyInput, summaryProvider)) return;
           const result = await post("/settings/summary/models", {
-            summary_api_url: settingValue("summary_api_url") || undefined,
-            summary_api_key: settingValue("summary_api_key") || undefined,
+            summary_provider: summaryProvider || undefined,
+            summary_api_url: summaryUrl || undefined,
+            summary_api_key: summaryKey || undefined,
           });
           const models = result.models || [];
           if (!models.length) return toast(result.message || "未获取到模型");
@@ -9543,9 +11690,13 @@
           const summaryUrl = settingValue("summary_api_url");
           const summaryKey = settingValue("summary_api_key");
           const summaryModel = settingValue("summary_model");
+          const summaryProvider = modelProvider("summary", summaryUrl);
           const identity = summaryValidationIdentity(summaryUrl, summaryModel, summaryKey);
+          if (!summaryModel) return toast("请填写模型");
+          if (!requireModelApiKey("summary", summaryUrl, summaryKey, $("[data-setting-key='summary_api_key']", $("#set-pane")), summaryProvider)) return;
           S.summaryValidation = null;
           const result = await post("/settings/summary/test", {
+            summary_provider: summaryProvider || undefined,
             summary_api_url: summaryUrl || undefined,
             summary_api_key: summaryKey || undefined,
             summary_model: summaryModel || undefined,
@@ -9557,12 +11708,23 @@
       }
       case "asr-models": {
         try {
-          const result = await post("/settings/asr/models", {
-            asr_api_url: settingValue("asr_api_url") || undefined,
-            asr_api_key: settingValue("asr_api_key") || undefined,
-          });
+          const asrUrl = settingValue("asr_api_url");
+          const asrKey = settingValue("asr_api_key");
+          const asrProvider = modelProvider("asr", asrUrl);
+          if (!requireModelApiKey("asr", asrUrl, asrKey, $("[data-setting-key='asr_api_key']", $("#set-pane")), asrProvider)) return;
+          const extensionProvider = modelExtensionProvider("asr", asrUrl);
+          const result = extensionProvider
+            ? await post(`/settings/model-extensions/asr/${encodeURIComponent(extensionProvider)}/models`, {
+              api_url: asrUrl, ...(asrKey ? { api_key: asrKey } : {}),
+              ...(settingValue("asr_model") ? { model: settingValue("asr_model") } : {}),
+            })
+            : await post("/settings/asr/models", {
+              asr_api_url: asrUrl || undefined,
+              asr_api_key: asrKey || undefined,
+            });
           const models = result.models || [];
-          if (!models.length) return toast(result.message || "未获取到模型");
+          if (result.ok === false) return toast(result.message || "模型发现失败");
+          if (!models.length) return toast(result.message || (result.models_supported === false ? "模型目录不可用，可手动填写" : "未获取到模型"));
           S.asrModels = models.map(String);
           const input = $("#asr-model-input");
           if (input) renderModelCandidates(input, true);
@@ -9572,15 +11734,70 @@
       }
       case "asr-test": {
         try {
-          const result = await post("/settings/asr/test", {
-            asr_api_url: settingValue("asr_api_url") || undefined,
-            asr_api_key: settingValue("asr_api_key") || undefined,
-            asr_model: settingValue("asr_model") || undefined,
-          });
-          toast(result.message || "连接成功");
+          const asrUrl = settingValue("asr_api_url");
+          const asrKey = settingValue("asr_api_key");
+          const asrModel = settingValue("asr_model");
+          const asrProvider = modelProvider("asr", asrUrl);
+          if (!asrModel) return toast("请填写模型");
+          if (!requireModelApiKey("asr", asrUrl, asrKey, $("[data-setting-key='asr_api_key']", $("#set-pane")), asrProvider)) return;
+          const extensionProvider = modelExtensionProvider("asr", asrUrl);
+          const result = extensionProvider
+            ? await post(`/settings/model-extensions/asr/${encodeURIComponent(extensionProvider)}/test`, {
+              api_url: asrUrl, ...(asrKey ? { api_key: asrKey } : {}), model: asrModel,
+            })
+            : await post("/settings/asr/test", {
+              asr_api_url: asrUrl || undefined,
+              asr_api_key: asrKey || undefined,
+              asr_model: asrModel || undefined,
+            });
+          if (extensionProvider) {
+            S.asrTestResult = result;
+            if (S.route === "settings" && S.settingsSection === "model") renderSettingsPane(false);
+            toast(result.ok === false ? result.message || "连接失败" : result.message || "测试完成");
+          } else toast(result.message || "连接成功");
         } catch (error) { toast(error.message); }
         return;
       }
+      case "retrieval-models": {
+        const category = target.dataset.category;
+        if (!["rerank", "embedding"].includes(category)) return;
+        const draft = retrievalDraft(category);
+        if (!draft.provider || !draft.api_url) return toast("请填写服务商和接口地址");
+        if (!requireRetrievalApiKey(category, draft)) return;
+        try {
+          const result = await post(`/settings/retrieval/${category}/models`, retrievalRequestBody(draft, false));
+          const models = result.models || [];
+          if (!models.length) return toast(result.message || "未获取到模型");
+          S.retrievalModels[category] = models.map(String);
+          const input = $("#retrieval-model-input");
+          if (input) renderModelCandidates(input, true);
+          toast(`已获取 ${models.length} 个模型`);
+        } catch (error) { toast(error.message); }
+        return;
+      }
+      case "retrieval-test": {
+        const category = target.dataset.category;
+        if (!["rerank", "embedding"].includes(category)) return;
+        const draft = retrievalDraft(category);
+        if (!draft.model) return toast("请填写模型");
+        if (!requireRetrievalApiKey(category, draft)) return;
+        try {
+          const result = await post(`/settings/retrieval/${category}/test`, retrievalRequestBody(draft));
+          S.retrievalTests[category] = result || {};
+          const testedDimensions = Number(result?.dimensions ?? result?.result?.dimensions);
+          if (category === "embedding" && result?.ok !== false && Number.isInteger(testedDimensions) && testedDimensions > 0) {
+            S.modelDrafts.embedding = { ...(S.modelDrafts.embedding || {}), dimensions: String(testedDimensions) };
+          }
+          if (S.route === "settings" && S.settingsSection === "model") renderSettingsPane(false);
+          toast(result?.message || "测试完成");
+        } catch (error) { toast(error.message); }
+        return;
+      }
+      case "retrieval-retry":
+        S.retrievalSettingsError = null;
+        return loadRetrievalSettings();
+      case "retrieval-rebuild-confirm":
+        return retrievalRebuildConfirmation();
       case "asr-download": return installAsrModel();
       case "asr-root-save": {
         if (S.asrSetupProgress) return;
@@ -9632,7 +11849,10 @@
         return;
       case "setup-guide-go":
         S.setupGuideOrigin = true;
-        S.settingsSection = target.dataset.section || "model";
+        S.settingsSection = target.dataset.section === "asr" ? "model" : (target.dataset.section || "model");
+        if (S.settingsSection === "model") {
+          S.modelTab = target.dataset.modelTab || (target.dataset.section === "asr" ? "speech" : "llm");
+        }
         return go("settings");
       case "settings-preset": {
         const targetKey = target.dataset.target;
@@ -9640,8 +11860,38 @@
         const pane = $("#set-pane");
         const input = $(`[data-setting-key='${targetKey}']`, pane);
         if (!input) return;
+        const provider = target.dataset.provider || "";
+        const category = targetKey === "summary_api_url" ? "summary"
+          : targetKey === "asr_api_url" ? "asr"
+            : ["rerank", "embedding"].includes(S.modelTab) ? S.modelTab : "";
+        const draftTab = category === "summary" ? "llm" : category === "asr" ? "speech" : category;
+        const currentProvider = category === "summary" || category === "asr"
+          ? modelProvider(category, input.value)
+          : (S.modelDrafts[draftTab]?.provider || retrievalConfig(draftTab).provider || "");
+        const changedTarget = input.value !== presetUrl || Boolean(provider && provider !== currentProvider);
         input.value = presetUrl;
-        syncPresetHighlight(pane, targetKey, presetUrl);
+        if (input.dataset) input.dataset.lastValue = presetUrl;
+        if (provider && draftTab) S.modelDrafts[draftTab] = { ...(S.modelDrafts[draftTab] || {}), provider };
+        if (changedTarget) {
+          const keyName = category === "summary" ? "summary_api_key" : category === "asr" ? "asr_api_key" : "api_key";
+          const keyInput = $(`[data-setting-key='${keyName}']`, pane);
+          if (keyInput) keyInput.value = "";
+          if (draftTab) S.modelDrafts[draftTab] = { ...(S.modelDrafts[draftTab] || {}), [keyName]: "" };
+        }
+        if (target.dataset.model !== undefined && draftTab) {
+          const modelInput = $(category === "rerank" || category === "embedding"
+            ? "[data-setting-key='retrieval_model']" : `[data-setting-key='${category === "asr" ? "asr_model" : "summary_model"}']`, pane);
+          if (modelInput) modelInput.value = target.dataset.model;
+        }
+        if (target.dataset.dimensions !== undefined && draftTab === "embedding") {
+          const dimensionInput = $("[data-setting-key='dimensions']", pane);
+          if (dimensionInput) dimensionInput.value = target.dataset.dimensions;
+        }
+        if (provider) {
+          const group = $(`[data-preset-group='${targetKey}']`, pane);
+          $$('[data-act="settings-preset"]', group).forEach((button) =>
+            button.classList.toggle("is-current", button.dataset.provider === provider));
+        } else syncPresetHighlight(pane, targetKey, presetUrl);
         if (targetKey === "summary_api_url") {
           S.summaryModels = [];
           S.summaryValidation = null;
@@ -9649,8 +11899,16 @@
             const keyInput = $("[data-setting-key='summary_api_key']", pane);
             if (keyInput && !keyInput.value.trim()) keyInput.focus();
           }
-        } else if (targetKey === "asr_api_url") {
+        } else if (targetKey === "api_url" && draftTab) {
+          S.retrievalModels[draftTab] = [];
+          S.retrievalTests[draftTab] = null;
+        }
+        if (draftTab === "llm") captureModelTabDraft();
+        else if (draftTab === "speech") captureModelTabDraft();
+        else if (["rerank", "embedding"].includes(draftTab)) captureModelTabDraft();
+        if (targetKey === "asr_api_url") {
           S.asrModels = [];
+          S.asrTestResult = null;
           if (!S.settings.asr_cloud_configured) {
             const keyInput = $("[data-setting-key='asr_api_key']", pane);
             if (keyInput && !keyInput.value.trim()) keyInput.focus();
@@ -9666,8 +11924,27 @@
         S.platformConnectionBusy.add(platform);
         try {
           try {
-            if (target.dataset.on === "true") await del(`/platform-connections/${platform}`);
-            else if (platform === "xiaohongshu") {
+            if (target.dataset.on === "true") {
+              if (platform === "xiaohongshu") {
+                const activeXhs = [...S.accountImportBatches.values()].find(
+                  (batch) => batch.source === "xiaohongshu"
+                    && !["completed", "failed", "stopped", "cancelled", "scan_expired"].includes(batch.phase),
+                );
+                if (activeXhs) {
+                  toast("请先结束当前小红书扫描或导入任务后再断开");
+                  return;
+                }
+                if (window.chrome?.webview?.postMessage) {
+                  const cleared = await requestDesktopShell("xiaohongshu", "disconnect_session", null, {}, {
+                    accepted: XHS_SESSION_STATUSES,
+                  });
+                  if (cleared.status !== "NOT_CONNECTED") {
+                    throw new Error(cleared.message || "小红书会话未能清除，连接记录已保留");
+                  }
+                }
+              }
+              await del(`/platform-connections/${platform}`);
+            } else if (platform === "xiaohongshu") {
               await connectXiaohongshu();
               renderSettingsPane();
               return;
@@ -9773,8 +12050,8 @@
           await withContentDeleteBusy([deletedId], target, null, async () => {
             try {
               await del(`/contents/${deletedId}`);
+              invalidateContentSnapshots([deletedId], "content-delete");
               S.selectedContents.delete(deletedId);
-              S.pickedContents.delete(deletedId);
               await refresh("history");
               toast("已删除");
               if (S.contentId === deletedId) {
@@ -9790,9 +12067,13 @@
         });
       }
       case "doc-more": return openPopmenu(target, [
+        { label: "重新总结", act: "doc-regenerate" },
         { label: "复制来源链接", act: "doc-copy-link" },
-        { label: "查看版本", act: "doc-versions" },
+        { label: "刷新笔记", act: "doc-refresh" },
+        { divider: true },
         { label: "切换外观", act: "doc-theme" },
+        { divider: true },
+        { label: "移入回收站", act: "doc-delete", danger: true },
       ]);
       case "doc-copy-link":
         {
@@ -9812,16 +12093,43 @@
       case "doc-version-pick":
         S.versionIndex = Number(target.dataset.arg) || 0;
         S.markdown = S.versions[S.versionIndex]?.markdown || "";
+        {
+          const snapshot = getValidContentSnapshot(S.contentId);
+          if (snapshot) putContentSnapshot(S.contentId, {
+            ...snapshot, activeVersionId: S.versions[S.versionIndex]?.id || null,
+          }, { content: getContentEpoch(S.contentId), global: globalCacheEpoch });
+        }
         trackUsage({ doc_version_switch_count: 1 });
         renderContentBody(); return toast("已切换版本");
-      case "doc-version": return openPopmenu(target, S.versions.length
-        ? S.versions.map((version, index) => ({ label: `v${version.version_number}`, act: "doc-version-pick", arg: String(index) }))
-        : [{ label: "仅有一个版本", act: "noop" }]);
+      case "doc-version": {
+        const items = S.versions.length
+          ? S.versions.map((version, index) => ({
+            label: `${index === S.versionIndex ? "✓ " : ""}v${version.version_number}`,
+            act: "doc-version-pick",
+            arg: String(index),
+          }))
+          : [{ label: "仅有一个版本", act: "noop" }];
+        items.push({ divider: true }, { label: "+ 重新总结", act: "doc-regenerate" });
+        return openPopmenu(target, items);
+      }
       case "doc-theme": {
         const next = S.uiTheme === "night" ? "light" : "night";
         applyUiTheme(next);
         return toast(`已切换为${next === "night" ? "深色" : "浅色"}`);
       }
+      case "lib-cover-layout-set": {
+        const layout = ["masonry", "justified"].includes(target.dataset.layout) ? target.dataset.layout : "classic";
+        if (layout === S.libCoverLayout) return;
+        S.libCoverLayout = layout;
+        S.libCoverResetPending = true;
+        S.libGridScrollTop = 0;
+        $("#lib-grid").scrollTop = 0;
+        localStorage.setItem("kb.libCoverLayout", layout);
+        renderSettingsPane();
+        return;
+      }
+      case "lib-card-meta-more":
+        return toggleLibraryCoverMetadata(target);
       case "ui-theme-set": {
         const next = target.dataset.theme === "night" ? "night" : "light";
         applyUiTheme(next);
@@ -9829,26 +12137,26 @@
         return toast(`已切换为${next === "night" ? "深色" : "浅色"}`);
       }
       case "ui-skin-set": {
-        const skin = target.dataset.skin === "warm-blue" ? "warm-blue" : "default";
+        const skin = ["warm-blue", "sky-magazine"].includes(target.dataset.skin) ? target.dataset.skin : "default";
         S.uiSkin = skin;
         localStorage.setItem("kb.uiSkin", skin);
         applyUiSkin(skin);
         renderSettingsPane();
-        return toast(skin === "warm-blue" ? "已切换为晴空米白" : "已切换为默认外观");
+        return toast(`已切换为${skin === "warm-blue" ? "晴空米白" : skin === "sky-magazine" ? "晴空杂志" : "默认外观"}`);
       }
-      case "doc-edit-tags": {
-        const editor = $("#doc-tag-editor");
-        editor.hidden = !editor.hidden;
-        if (!editor.hidden) {
-          editor.innerHTML = `<input class="input" id="doc-tag-input" placeholder="输入标签名，逗号分隔" value="${esc((S.content?.tag_names || []).join(", "))}" />
-            <button class="btn btn--primary" type="button" data-act="doc-save-tags">保存</button>`;
-        }
+      case "doc-edit-properties": {
+        S.docPropertiesEditing = !S.docPropertiesEditing;
+        renderDocPropertyEditor(S.content || {});
         return;
       }
-      case "doc-save-tags": {
+      case "doc-cancel-properties":
+        S.docPropertiesEditing = false;
+        renderDocPropertyEditor(S.content || {});
+        return;
+      case "doc-save-properties": {
         const targetContentId = S.contentId;
         if (!targetContentId) return;
-        return withButtonBusy(`doc-save-tags:${targetContentId}`, target, "保存中…", async () => {
+        return withButtonBusy(`doc-save-properties:${targetContentId}`, target, "保存中…", async () => {
         const rawNames = ($("#doc-tag-input")?.value || "").split(/[,，]/).map((v) => v.trim()).filter((v) => v && v !== "未分类");
         const seenNames = new Set();
         const names = [];
@@ -9861,48 +12169,43 @@
         }
         try {
           let allTags = Array.isArray(S.tags) ? [...S.tags] : [];
-          const findTag = (targetName) => allTags.find((t) => String(t.name || "").trim().toLowerCase() === targetName.toLowerCase());
-          const tagIds = [];
+          const tagIds = $$('[data-doc-tag]:checked', $("#doc-property-editor"))
+            .map((input) => input.dataset.docTag);
           for (const name of names) {
-            let tag = findTag(name);
-            if (!tag) {
-              try {
-                tag = await post("/tags", { name });
-                allTags.push(tag);
-              } catch (err) {
-                if (err?.status === 409) {
-                  allTags = await api("/tags");
-                  tag = findTag(name);
-                } else {
-                  throw err;
-                }
-              }
-            }
-            if (tag?.id && !tagIds.includes(tag.id)) tagIds.push(tag.id);
+            const tag = await findOrCreateContentTag(name, allTags);
+            if (!tagIds.includes(tag.id)) tagIds.push(tag.id);
           }
-          const updated = await patch(`/contents/${targetContentId}`, {
-            tag_ids: tagIds,
-            category: names[0] || "未分类",
-          });
-          const nextContent = updated || {
-            category: names[0] || "未分类", tag_ids: tagIds, tag_names: names,
+          const domainAuto = $("#doc-domain-auto")?.checked === true;
+          const domainIds = $$('[data-doc-domain]:checked', $("#doc-property-editor"))
+            .map((input) => input.dataset.docDomain);
+          if (!domainAuto && domainIds.length > 5) {
+            toast("单条内容最多设置 5 个领域");
+            return;
+          }
+          const purposes = $$('[data-doc-purpose]:checked', $("#doc-property-editor"))
+            .map((input) => input.dataset.docPurpose);
+          const payload = { tag_ids: tagIds, purposes };
+          if (domainAuto) payload.domain_reset_to_auto = true;
+          else payload.domain_ids = domainIds;
+          const nextContent = await patch(`/contents/${targetContentId}`, payload);
+          const nextDomainIds = nextContent?.domain_ids ?? (domainAuto ? S.content?.domain_ids || [] : domainIds);
+          const nextDomainNames = nextContent?.domain_names ?? (domainAuto ? S.content?.domain_names || []
+            : domainIds.map((id) => S.topics.find((item) => item.id === id)?.name || id));
+          const partialContent = {
+            tag_ids: [...(nextContent?.tag_ids || tagIds)],
+            tag_names: [...(nextContent?.tag_names || tagIds.map((id) => allTags.find((item) => item.id === id)?.name).filter(Boolean))],
+            purposes: [...(nextContent?.purposes || purposes)],
+            domain_ids: [...nextDomainIds],
+            domain_names: [...nextDomainNames],
+            domain_override_state: nextContent?.domain_override_state || (domainAuto ? "auto" : domainIds.length ? "manual" : "cleared"),
           };
-          const historyEntry = S.history.find((item) => idOf(item) === targetContentId);
-          if (historyEntry) {
-            const c = contentOf(historyEntry);
-            c.category = nextContent.category;
-            c.tag_ids = [...(nextContent.tag_ids || tagIds)];
-            c.tag_names = [...(nextContent.tag_names || names)];
-          }
+          const savedContent = patchContentInMemory(targetContentId, partialContent);
           try { S.tags = await api("/tags"); } catch (_) { S.tags = allTags; }
           if (S.contentId === targetContentId) {
-            if (S.content) {
-              S.content.category = nextContent.category;
-              S.content.tag_ids = [...(nextContent.tag_ids || tagIds)];
-              S.content.tag_names = [...(nextContent.tag_names || names)];
-            }
-            $("#doc-tag-editor").hidden = true;
+            if (S.content) Object.assign(S.content, savedContent);
+            S.docPropertiesEditing = false;
             renderContentBody();
+            renderQuickList();
           }
           renderLibrary();
           toast("已保存");
@@ -9931,16 +12234,23 @@
               } else if (event.key === "Escape") {
                 event.preventDefault();
                 S.editing = false;
-                renderContentBody();
+                $("#doc-intro").textContent = S.content?.introduction || "暂无简介";
+                if (editBtn) editBtn.textContent = "编辑简介";
               }
             });
           }
-        } else renderContentBody();
+        } else {
+          $("#doc-intro").textContent = S.content?.introduction || "暂无简介";
+          const editBtn = $("#doc-edit-btn");
+          if (editBtn) editBtn.textContent = "编辑简介";
+        }
         return;
       }
       case "doc-edit-cancel": {
         S.editing = false;
-        renderContentBody();
+        $("#doc-intro").textContent = S.content?.introduction || "暂无简介";
+        const editBtn = $("#doc-edit-btn");
+        if (editBtn) editBtn.textContent = "编辑简介";
         return;
       }
       case "doc-save": {
@@ -9951,8 +12261,7 @@
         try {
           const updated = await patch(`/contents/${targetContentId}`, { introduction: value });
           const nextIntro = updated?.introduction ?? value;
-          const historyEntry = S.history.find((item) => idOf(item) === targetContentId);
-          if (historyEntry) contentOf(historyEntry).introduction = nextIntro;
+          patchContentInMemory(targetContentId, { introduction: nextIntro });
           if (S.contentId === targetContentId) {
             if (S.content) S.content.introduction = nextIntro;
             S.editing = false;
@@ -9962,35 +12271,6 @@
           toast("已保存");
         } catch (error) { toast(humanizeApiError(error.message)); }
         });
-      }
-      case "doc-intro-regen": {
-        if (S.introRegenerating || !S.contentId) return;
-        const contentId = S.contentId;
-        const regenBtn = $("#doc-intro-regen-btn");
-        S.introRegenerating = true;
-        if (regenBtn) {
-          regenBtn.disabled = true;
-          regenBtn.dataset.tip = "生成中…";
-          regenBtn.setAttribute("aria-label", "生成中…");
-        }
-        try {
-          const versionId = S.versions[S.versionIndex]?.id || null;
-          const updated = await post(`/contents/${contentId}/introduction/regenerate`, { version_id: versionId });
-          if (S.contentId !== contentId) return;
-          const nextIntro = updated?.introduction || "";
-          if (S.content) S.content.introduction = nextIntro;
-          const historyEntry = S.history.find((item) => idOf(item) === contentId);
-          if (historyEntry) contentOf(historyEntry).introduction = nextIntro;
-          S.editing = false;
-          renderContentBody();
-          toast("简介已更新");
-        } catch (error) {
-          if (S.contentId === contentId) toast(humanizeApiError(error.message));
-        } finally {
-          S.introRegenerating = false;
-          if (S.contentId === contentId) renderContentBody();
-        }
-        return;
       }
       case "doc-regenerate": return openRestyle();
       case "restyle-close": return closeRestyle();
@@ -10020,7 +12300,7 @@
 
   /* ------------------------- 图三/四：问答两态 + 双分隔线拖动（C10） ------------------------- */
   const ASK_RESIZER_RANGES = {
-    sessions: { varName: "--sess-w", min: 220, max: 360, dir: 1 },
+    sessions: { varName: "--sess-w", min: 180, max: 360, dir: 1 },
     settings: { varName: "--set-w", min: 260, max: 420, dir: -1 },
   };
   const ASK_MIN_CENTER = 420;   // 中央对话最小可读宽度
@@ -10052,6 +12332,51 @@
     if (S.askWidths.settings != null) {
       columns.style.setProperty("--set-w", `${S.askWidths.settings}px`);
     }
+    renderScopeList();
+  }
+  async function startAskWithContents(contentIds) {
+    const ids = Array.from(new Set((contentIds || []).filter(Boolean)));
+    if (!ids.length) return toast("请先选择内容");
+    S.scopeKind = "all";
+    S.scopeSelectingContents = true;
+    S.scopeDomains = new Set();
+    S.scopeTags = new Set();
+    S.scopePurposes = new Set();
+    S.scopeContents = new Set(ids);
+    S.applied = {
+      kind: "selected",
+      domains: new Set(),
+      tags: new Set(),
+      purposes: new Set(),
+      contents: new Set(ids),
+    };
+    const url = new URL(window.location.href);
+    url.searchParams.delete("content_id");
+    window.history.replaceState({}, "", url);
+    go("ask");
+    updateScopeSummary();
+    if (!S.askCreating) {
+      S.askCreating = true;
+      renderAsk();
+      try {
+        const session = await post("/ask/sessions", { title: "新会话", scope: scopePayload() });
+        S.sessionId = session.id;
+        S.sessionDetail = null;
+        S.lastQueryId = null;
+        S.askScopeOverrides.set(session.id, scopePayload());
+        $("#ask-talk-head").textContent = "今天 · 新会话";
+        renderAskStream();
+        await refresh("sessions");
+        renderAsk();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        S.askCreating = false;
+        if (S.route === "ask") renderAsk();
+      }
+    }
+    $("#ask-input")?.focus();
+    toast(`已选定 ${ids.length} 条内容作为问答范围`);
   }
   function initAskResizers() {
     const columns = askColumns();
@@ -10096,8 +12421,76 @@
   }
 
   function bindEvents() {
-    $("#lib-grid").addEventListener("scroll", () => { S.libGridScrollTop = $("#lib-grid").scrollTop; }, { passive: true });
+    const cardDisplaySub = $("#lib-card-display-submenu");
+    if (cardDisplaySub) {
+      let dragField = null;
+      cardDisplaySub.addEventListener("dragstart", (event) => {
+        const item = event.target.closest?.("[data-card-meta-field]");
+        if (!item) return;
+        dragField = item.dataset.cardMetaField;
+        item.classList.add("is-dragging");
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", dragField);
+        }
+      });
+      cardDisplaySub.addEventListener("dragover", (event) => {
+        const item = event.target.closest?.("[data-card-meta-field]");
+        if (!item || !dragField || item.dataset.cardMetaField === dragField) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        $$(".lib-card-display-item.is-drag-over", cardDisplaySub).forEach((el) => el.classList.remove("is-drag-over"));
+        item.classList.add("is-drag-over");
+      });
+      cardDisplaySub.addEventListener("dragleave", (event) => {
+        const item = event.target.closest?.("[data-card-meta-field]");
+        if (item) item.classList.remove("is-drag-over");
+      });
+      cardDisplaySub.addEventListener("drop", (event) => {
+        const item = event.target.closest?.("[data-card-meta-field]");
+        if (!item || !dragField) return;
+        event.preventDefault();
+        const targetField = item.dataset.cardMetaField;
+        if (targetField && targetField !== dragField) {
+          const next = S.libCardMetaOrder.filter((key) => key !== dragField);
+          const idx = next.indexOf(targetField);
+          next.splice(idx >= 0 ? idx : next.length, 0, dragField);
+          S.libCardMetaOrder = next;
+          localStorage.setItem("kb.libCardMetaOrder", JSON.stringify(S.libCardMetaOrder));
+          renderLibrary();
+        }
+        dragField = null;
+      });
+      cardDisplaySub.addEventListener("dragend", () => {
+        dragField = null;
+        $$(".lib-card-display-item", cardDisplaySub).forEach((el) => el.classList.remove("is-dragging", "is-drag-over"));
+      });
+    }
+    $("#lib-grid").addEventListener("scroll", () => {
+      S.libGridScrollTop = $("#lib-grid").scrollTop;
+      if ($("#popmenu").classList.contains("is-card-meta")) closePopmenu();
+    }, { passive: true });
+    const libGrid = $("#lib-grid");
+    libGrid.addEventListener("load", (event) => {
+      if (event.target.matches(".library-cover-card .cover__img")) rememberLibraryCover(event.target);
+    }, true);
+    new ResizeObserver(() => {
+      if (activeCoverLayout() && libGrid.clientWidth !== libCoverWidth) scheduleLibraryCover();
+    }).observe(libGrid);
+    const libCoverSize = $("#lib-cover-size");
+    libCoverSize.addEventListener("input", () => {
+      const layout = activeCoverLayout();
+      if (!layout) return;
+      S.libCoverSizes[layout] = libCoverSize.valueAsNumber;
+      scheduleLibraryCover();
+    });
+    libCoverSize.addEventListener("change", () => {
+      const layout = activeCoverLayout();
+      if (layout) localStorage.setItem(layout === "masonry" ? "kb.libMasonryColWidth" : "kb.libJustifiedRowHeight", S.libCoverSizes[layout]);
+    });
     window.addEventListener("resize", () => {
+      if ($("#popmenu").classList.contains("is-card-meta")) closePopmenu();
+      if (activeCoverLayout()) scheduleLibraryCover();
       if (S.route === "library" && !S.libManageOpen && !S.aiTriage && S.libView !== "intro"
           && currentLibCols() !== S.libRenderedCols) {
         renderLibrary();
@@ -10180,6 +12573,7 @@
       }
       if (S.libGroupMenu && !target.closest?.(".lib-group-filter")) closeLibraryGroupMenu();
       if (S.libFilterOpen && !target.closest?.(".lib-filter-anchor")) closeLibraryFilterPanel();
+      if (S.libMoreOpen && !target.closest?.(".lib-more-anchor")) closeLibraryMoreMenu();
       if (!target.closest?.(".model-picker")) closeAllModelCandidates();
       if (!target.closest?.(".product-select")) closeProductSelects();
       const selectTrigger = target.closest?.("[data-product-select-trigger]");
@@ -10202,7 +12596,7 @@
           item.setAttribute("aria-selected", String(current));
         });
         $$("[data-intake-panel]").forEach((panel) => { panel.hidden = panel.dataset.intakePanel !== S.intakeTab; });
-        return;
+        return renderIntakeControls();
       }
       const filter = target.closest?.("[data-job-filter]");
       if (filter) {
@@ -10214,10 +12608,23 @@
         });
         return renderJobs();
       }
+      const modelTab = target.closest?.("[data-model-tab]");
+      if (modelTab && S.settingsSection === "model") {
+        if (modelTab.dataset.modelTab === S.modelTab) return;
+        captureModelTabDraft();
+        S.modelTab = modelTab.dataset.modelTab;
+        return renderSettingsPane(false);
+      }
       const section = target.closest?.(".set-nav__item[data-section]");
       if (section) {
-        if (section.dataset.section === S.settingsSection) return;
-        const changeSection = () => { S.settingsSection = section.dataset.section; return renderSettingsPane(); };
+        const nextSection = section.dataset.section === "asr" ? "model" : section.dataset.section;
+        if (nextSection === S.settingsSection) return;
+        const changeSection = () => {
+          if (S.settingsSection === "model") resetModelDrafts();
+          S.settingsSection = nextSection;
+          if (section.dataset.section === "asr") S.modelTab = "speech";
+          return renderSettingsPane(false);
+        };
         if (settingsFormIsDirty()) {
           return requestSettingsDiscard(() => {
             S.settingsFormSnapshot = currentSettingsFormSnapshot();
@@ -10229,37 +12636,36 @@
       const kind = target.closest?.("[data-scope-kind]");
       if (kind) {
         S.scopeKind = kind.dataset.scopeKind;
-        S.scopeLevel = null;
-        S.scopeTags.clear();
-        S.scopeFolders.clear();
-        S.scopeContents.clear();
+        S.scopeSelectingContents = false;
+        if (S.scopeKind === "all") {
+          S.scopeDomains.clear(); S.scopeTags.clear(); S.scopePurposes.clear(); S.scopeContents.clear();
+        } else S.scopeContents.clear();
         $$("[data-scope-kind]").forEach((item) => item.classList.toggle("is-current", item === kind));
         renderScopeList(); return updateScopeSummary();
       }
       const group = target.closest?.("[data-scope-group]");
       if (group) {
         const groupId = group.dataset.scopeGroup;
-        S.scopeLevel = { kind: S.scopeKind, id: groupId, name: group.dataset.scopeGroupName };
-        S.scopeTags.clear();
-        S.scopeFolders.clear();
+        const selected = S.scopeKind === "domain" ? S.scopeDomains
+          : S.scopeKind === "tag" ? S.scopeTags : S.scopePurposes;
+        if (selected.has(groupId)) selected.delete(groupId); else selected.add(groupId);
+        S.scopeSelectingContents = false;
         S.scopeContents.clear();
-        if (S.scopeKind === "tag" && groupId) S.scopeTags.add(groupId);
-        if (S.scopeKind === "folder" && groupId) S.scopeFolders.add(groupId);
         renderScopeList(); return updateScopeSummary();
       }
       const collectionTile = target.closest?.("[data-collection-id]");
       if (collectionTile && !target.closest("[data-act]")) {
         if (target.closest("[data-collection-pick]")) return;
-        if (S.libMode || S.libEditMode) {
+        if (S.libEditMode) {
           const group = libraryGroups().collections.find((item) => item.id === collectionTile.dataset.collectionId);
           if (!group) return;
-          const selected = S.libMode ? S.pickedContents : S.selectedContents;
+          const selected = S.selectedContents;
           const allSelected = group.entries.every((entry) => selected.has(idOf(entry)));
           group.entries.forEach((entry) => {
             if (allSelected) selected.delete(idOf(entry));
             else selected.add(idOf(entry));
           });
-          return renderLibrary();
+          return syncLibrarySelectionUi();
         }
         S.libCollection = collectionTile.dataset.collectionId;
         trackUsage({ collection_drilldown_open: 1 });
@@ -10267,17 +12673,11 @@
       }
       const tile = target.closest?.(".tile[data-content-id]");
       if (tile && !target.closest("[data-act]") && !target.closest(".tile__pick")) {
-        if (S.libMode) {
-          const id = tile.dataset.contentId;
-          if (S.pickedContents.has(id)) S.pickedContents.delete(id);
-          else S.pickedContents.add(id);
-          return renderLibrary();
-        }
         if (S.libEditMode) {
           const id = tile.dataset.contentId;
           if (S.selectedContents.has(id)) S.selectedContents.delete(id);
           else S.selectedContents.add(id);
-          return renderLibrary();
+          return syncLibrarySelectionUi();
         }
         S.contentReturn = { route: "library", scrollTop: $("#lib-grid").scrollTop };
         S.quickContext = currentQuickContext();
@@ -10290,7 +12690,7 @@
       if (quickGroup) {
         const key = quickGroup.dataset.quickGroup;
         S.quickOpen = S.quickOpen === key ? null : key;
-        return renderQuickList();
+        return syncQuickGroup(key);
       }
       const quick = target.closest?.("[data-quick]");
       if (quick) {
@@ -10327,28 +12727,43 @@
         const id = jobRow.dataset.jobRow;
         if (S.selectedJobs.has(id)) S.selectedJobs.delete(id);
         else S.selectedJobs.add(id);
-        return renderJobs();
+        return syncJobsSelectionUi();
       }
       if (!target.closest("#confirm-dialog") && !target.closest("#export-sheet") && !target.closest("#doc-export-btn")) closeSheet();
       if (!target.closest("#popmenu")) closePopmenu();
     });
     document.addEventListener("change", (event) => {
       const target = event.target;
+      if (S.settingsSection === "model" && target.closest?.("[data-model-panel]")) captureModelTabDraft();
+      if (target.id === "doc-domain-auto") {
+        $$("[data-doc-domain]", $("#doc-property-editor")).forEach((input) => {
+          input.disabled = target.checked;
+        });
+        return;
+      }
+      if (target.id === "restyle-vision-enabled") {
+        renderRestyleVisionHint();
+        return;
+      }
       if (target.id === "intake-file") {
         renderLocalFileList();
         return renderIntakeControls();
       }
       const groupPickId = target.dataset?.groupPickId;
       if (groupPickId && S.groupPick) {
-        const selected = S.groupPick.kind === "tag" ? S.groupPick.tagIds : S.groupPick.folderIds;
-        if (target.checked) selected.add(groupPickId); else selected.delete(groupPickId);
-        return renderGroupPickModal();
+        const state = S.groupPick;
+        const count = state.counts[state.kind].get(groupPickId) || 0;
+        const changes = state.changes[state.kind];
+        const matchesAll = target.checked ? count === state.contentIds.length : count === 0;
+        if (matchesAll) changes.delete(groupPickId);
+        else changes.set(groupPickId, target.checked);
+        return syncGroupPickSummary();
       }
       const importedPick = target.dataset?.importPick;
       if (importedPick && S.accountImport) {
         if (target.checked) S.accountImport.selected.add(importedPick);
         else S.accountImport.selected.delete(importedPick);
-        return renderAccountImport();
+        return syncAccountImportSelectionUi();
       }
       if (target.hasAttribute?.("data-import-new-only") && S.accountImport) {
         S.accountImport.onlyNew = target.checked;
@@ -10368,42 +12783,43 @@
           group.jobs.forEach((job) =>
             (allPicked ? S.selectedJobs.delete(job.id) : S.selectedJobs.add(job.id)));
         }
-        return renderJobs();
+        return syncJobsSelectionUi();
       }
       const pick = target.dataset?.jobPick;
       if (pick) {
         if (target.checked) S.selectedJobs.add(pick); else S.selectedJobs.delete(pick);
-        return renderJobs();
+        return syncJobsSelectionUi();
       }
       const collectionPick = target.dataset?.collectionPick;
       if (collectionPick) {
         const group = libraryGroups().collections.find((item) => item.id === collectionPick);
         if (group) {
-          const selected = S.libMode ? S.pickedContents : S.selectedContents;
+          const selected = S.selectedContents;
           group.entries.forEach((entry) =>
             (target.checked ? selected.add(idOf(entry)) : selected.delete(idOf(entry))));
         }
-        return renderLibrary();
+        return syncLibrarySelectionUi();
+      }
+      const triageFilter = target.dataset?.aiTriageFilter;
+      if (triageFilter && S.aiTriage) {
+        S.aiTriage.scopeFilters[triageFilter] = target.value;
+        return renderAiTriageScopeList();
       }
       const contentCheck = target.dataset?.scopeContent;
       if (contentCheck) {
+        S.scopeSelectingContents = true;
         if (target.checked) S.scopeContents.add(contentCheck); else S.scopeContents.delete(contentCheck);
         return updateScopeSummary();
-      }
-      const modePick = target.dataset?.modePick;
-      if (modePick && S.libMode) {
-        if (target.checked) S.pickedContents.add(modePick); else S.pickedContents.delete(modePick);
-        return renderLibrary();
       }
       const contentPick = target.dataset?.contentPick;
       if (contentPick) {
         if (target.checked) S.selectedContents.add(contentPick); else S.selectedContents.delete(contentPick);
-        return renderLibrary();
+        return syncLibrarySelectionUi();
       }
       if (target.dataset?.act === "ai-triage-scope-item") {
         const id = target.dataset.aiTriageContentId;
         if (target.checked) S.aiTriage.scopeContents.add(id); else S.aiTriage.scopeContents.delete(id);
-        return renderAiTriageSetup();
+        return syncAiTriageScopeStats();
       }
       if (target.dataset?.act === "ai-triage-cand-toggle") {
         return setAiTriageCandidateSelected(target.dataset.aiTriageCandidateId, target.checked);
@@ -10417,6 +12833,10 @@
         if (target.checked) ids.add(contentId);
         else ids.delete(contentId);
         return renderAiTriageReviewStats();
+      }
+      if (target.id === "restyle-vision-enabled") {
+        renderRestyleVisionHint();
+        return;
       }
       if (target.id === "intake-file") {
         $("#intake-local-count").textContent = `识别 ${target.files.length} 个`;
@@ -10435,6 +12855,57 @@
       }
     });
     document.addEventListener("input", (event) => {
+      if (event.target.id === "group-pick-new-tag" && S.groupPick) {
+        S.groupPick.newTag = event.target.value;
+        return syncGroupPickSummary();
+      }
+      const modelPanel = event.target.closest?.("[data-model-panel]");
+      if (modelPanel) {
+        const targetCategory = event.target.dataset?.targetCategory;
+        if (["rerank", "embedding"].includes(S.modelTab)
+          && ["api_key", "retrieval_model", "dimensions"].includes(event.target.dataset?.settingKey)) {
+          S.retrievalTests[S.modelTab] = null;
+        }
+        if (targetCategory && event.target.value !== event.target.dataset.lastValue) {
+          const keyName = targetCategory === "summary" ? "summary_api_key"
+            : targetCategory === "asr" ? "asr_api_key" : "api_key";
+          const keyInput = $(`[data-setting-key='${keyName}']`, modelPanel);
+          if (keyInput) keyInput.value = "";
+          if (targetCategory === "summary") {
+            S.summaryModels = [];
+            S.summaryValidation = null;
+          } else if (targetCategory === "asr") {
+            S.asrModels = [];
+            S.asrTestResult = null;
+          }
+          else {
+            S.retrievalModels[targetCategory] = [];
+            S.retrievalTests[targetCategory] = null;
+          }
+          if (targetCategory === "summary" || targetCategory === "asr") {
+            const provider = providerForUrl(targetCategory, event.target.value);
+            const draftTab = targetCategory === "summary" ? "llm" : "speech";
+            if (provider) S.modelDrafts[draftTab].provider = provider;
+          }
+          event.target.dataset.lastValue = event.target.value;
+        }
+        captureModelTabDraft();
+      }
+      const groupSearch = event.target.closest?.("[data-lib-group-search]");
+      if (groupSearch) {
+        const kind = groupSearch.dataset.libGroupSearch;
+        const query = groupSearch.value.trim().toLowerCase();
+        S.libGroupSearch[kind] = groupSearch.value;
+        const menu = groupSearch.closest(".lib-group-filter__menu");
+        let visible = 0;
+        menu.querySelectorAll(".lib-group-filter__option").forEach((option) => {
+          option.hidden = !String(option.dataset.filterLabel || "").toLowerCase().includes(query);
+          if (!option.hidden) visible += 1;
+        });
+        const empty = menu.querySelector(".lib-group-filter__empty-search");
+        if (empty) empty.hidden = visible > 0;
+        return;
+      }
       if (event.target.id === "ai-triage-scope-title-filter" && S.aiTriage) {
         S.aiTriage.scopeTitleFilter = event.target.value;
         return renderAiTriageScopeList();
@@ -10450,7 +12921,7 @@
       const candidateField = event.target.dataset?.aiTriageCandidateField;
       if (candidateField && S.aiTriage) {
         const candidate = aiTriageCurrentDraft().candidates.find((item) => item.id === event.target.dataset.aiTriageCandidateId);
-        if (candidate) candidate[candidateField] = event.target.value;
+        if (candidate) candidate[candidateField] = String(event.target.value || "").slice(0, 120);
         return;
       }
       const modelPicker = event.target.closest?.("[data-model-picker]");
@@ -10461,6 +12932,7 @@
       if (event.target.id === "intake-links") {
         invalidateIntakePreview();
         renderIntakeCount();
+        renderIntakeControls();
         clearTimeout(intakeProbeTimer);
         if (intakeRows().length) intakeProbeTimer = setTimeout(() => intakeQuery(), 350);
       }
@@ -10468,8 +12940,21 @@
         S.libQuery = event.target.value;
         S.libCollection = null;
         clearTimeout(libSearchTrackTimer);
-        if (S.libQuery.trim()) {
+        clearTimeout(libSearchFetchTimer);
+        const seq = ++libSearchSeq;
+        const query = S.libQuery.trim();
+        S.libSearchRemoteQuery = "";
+        S.libSearchRemoteIds = null;
+        if (query) {
           libSearchTrackTimer = setTimeout(() => trackUsage({ lib_search_count: 1 }), 800);
+          libSearchFetchTimer = setTimeout(async () => {
+            const entries = await api(`/history?archived_only=true&compact=true&limit=2000&q=${encodeURIComponent(query)}`).catch(() => null);
+            const normalizedQuery = query.toLowerCase();
+            if (!entries || seq !== libSearchSeq || normalizedQuery !== S.libQuery.trim().toLowerCase()) return;
+            S.libSearchRemoteIds = new Set(entries.map((entry) => contentOf(entry).id));
+            S.libSearchRemoteQuery = normalizedQuery;
+            renderLibrary();
+          }, 180);
         }
         renderLibrary();
       }
@@ -10489,6 +12974,11 @@
       if (event.target.closest?.('[data-act="model-candidate"]')) event.preventDefault();
     });
     document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !$("#import-settings-dialog").hidden) {
+        event.preventDefault();
+        finishImportSettings(false);
+        return;
+      }
       if (event.key === "Escape" && !$("#xhs-import-reminder").hidden) {
         event.preventDefault();
         closeXhsImportReminder();
@@ -10518,10 +13008,6 @@
         event.preventDefault();
         return aiTriageCreateGroup();
       }
-      if (event.target.id === "group-pick-name" && event.key === "Enter") {
-        event.preventDefault();
-        return createGroupPickGroup();
-      }
       if (event.key === "Escape" && S.groupPick) {
         event.preventDefault();
         return closeGroupPickModal();
@@ -10531,6 +13017,18 @@
         const trigger = $(`[data-act="lib-group-menu-toggle"][data-kind="${S.libGroupMenu}"]`);
         closeLibraryGroupMenu();
         trigger?.focus();
+        return;
+      }
+      if (event.key === "Escape" && S.libMoreOpen) {
+        event.preventDefault();
+        if (S.libCardDisplayOpen) {
+          S.libCardDisplayOpen = false;
+          renderCardDisplaySubmenu();
+          $("#lib-card-display-btn")?.focus();
+        } else {
+          closeLibraryMoreMenu();
+          $("#lib-more-btn")?.focus();
+        }
         return;
       }
       if (event.key === "Escape" && S.libFilterOpen) {
@@ -10642,7 +13140,7 @@
     applyUiTheme(S.uiTheme);
     initTooltip();
     bindEvents();
-    ["intake-style", "intake-strength", "restyle-style", "restyle-strength"]
+    ["import-settings-style", "import-settings-strength", "restyle-style", "restyle-strength"]
       .forEach((id) => enhanceProductSelect(document.getElementById(id)));
     initAskState();
     initAskResizers();

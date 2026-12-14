@@ -19,6 +19,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -47,6 +48,16 @@ class ContentRow(Base):
     # ``category`` remains a legacy compatibility column. New UI writes tags.
     category: Mapped[str] = mapped_column(String(120), nullable=False, default="未分类")
     favorite: Mapped[bool] = mapped_column(nullable=False, default=False)
+    starred: Mapped[bool] = mapped_column(nullable=False, default=False, server_default="0")
+    purposes: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default=text("'[]'")
+    )
+    domain_override_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="auto", server_default="auto"
+    )
+    manual_domain_ids: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default=text("'[]'")
+    )
     introduction: Mapped[str] = mapped_column(Text, nullable=False, default="")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     processing_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -157,6 +168,18 @@ class JobRow(Base):
     __table_args__ = (
         Index("ix_jobs_created_at", created_at.desc()),
     )
+
+
+class SubmissionItemReceiptRow(Base):
+    """Durable idempotency keys for submissions that create jobs or skip them."""
+
+    __tablename__ = "submission_item_receipts"
+
+    submission_item_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    binding_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    response_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    job_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class JobEventRow(Base):

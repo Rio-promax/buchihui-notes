@@ -35,7 +35,10 @@ def install_fake_summary(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def make_client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app("sqlite:///:memory:", tmp_path / "knowledge-root"))
+    client = TestClient(create_app("sqlite:///:memory:", tmp_path / "knowledge-root"))
+    configure_summary(client)
+    client.app.state.workflow.on_archived = lambda *_args, **_kwargs: None
+    return client
 
 
 def configure_summary(client: TestClient) -> None:
@@ -305,6 +308,23 @@ def test_collection_link_is_not_treated_as_single_content() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("media_types", "expected"),
+    [(["video"], "video"), (["video", "video"], "video"),
+     (["video", "image"], "unknown"), (["video", "unknown"], "unknown")],
+)
+def test_source_probe_projects_media_types(tmp_path, monkeypatch, media_types, expected):
+    url = "https://www.bilibili.com/video/BV1xx411c7mD"
+    monkeypatch.setattr(main, "preview_link_import", lambda _url: [
+        {"source_url": url, "platform": "bilibili", "title": "条目", "media_type": kind}
+        for kind in media_types
+    ])
+    response = make_client(tmp_path).post("/api/v1/imports/probe", json={"url": url})
+    assert response.status_code == 200, response.text
+    assert response.json()["media_type"] == expected
+    assert [item["media_type"] for item in response.json()["items"]] == media_types
+
+
 def test_source_probe_describes_single_and_collection_links(tmp_path: Path) -> None:
     client = make_client(tmp_path)
 
@@ -327,6 +347,7 @@ def test_source_probe_describes_single_and_collection_links(tmp_path: Path) -> N
     )
     assert collection.status_code == 200
     assert collection.json()["kind"] == "collection"
+    assert collection.json()["media_type"] == "unknown"
     assert collection.json()["can_import"] is False
     assert collection.json()["source_type"] == "creator"
     assert collection.json()["object_label"] == "UP 主主页"
@@ -375,28 +396,28 @@ def test_link_query_validates_each_item_before_confirm_and_keeps_thumbnail(
     assert query.status_code == 200
     query_payload = wait_for_link_query(client, query)
     assert [item["status"] for item in query_payload["items"]] == ["ready", "ready", "failed"]
+    assert [item["media_type"] for item in query_payload["items"]] == ["article", "article", "unknown"]
     assert query_payload["items"][0]["thumbnail_url"] == "https://img.example.test/one.jpg"
     assert client.get("/api/v1/history").json() == []
 
-    folder = client.post("/api/v1/favorite-folders", json={"name": "课程"}).json()
+    tag = client.post("/api/v1/tags", json={"name": "课程"}).json()
     ready_ids = [item["item_id"] for item in query_payload["items"] if item["selectable"]]
     confirmed = client.post(
         "/api/v1/imports/query/confirm",
         json={
             "query_id": query_payload["query_id"],
             "item_ids": ready_ids,
-            "classify": True,
-            "category": "课程",
-            "favorite_folder_ids": [folder["id"]],
+            "tag_ids": [tag["id"]],
+            "vision_enabled": False,
         },
     )
 
     assert confirmed.status_code == 201
     confirmed_payload = confirmed.json()
     assert len(confirmed_payload["accepted"]) == 2
-    assert confirmed_payload["content"]["category"] == "课程"
-    assert confirmed_payload["content"]["favorite_folder_ids"] == [folder["id"]]
     assert confirmed_payload["accepted"][0]["job"]["thumbnail_url"].endswith(".jpg")
+    assert confirmed_payload["accepted"][0]["content"]["tag_ids"] == [tag["id"]]
+    assert "favorite_folder_ids" not in confirmed_payload["accepted"][0]["content"]
     assert confirmed_payload["failed"] == []
     for accepted_item in confirmed_payload["accepted"]:
         stored_job = client.app.state.store.get_job(accepted_item["job"]["id"])
@@ -735,7 +756,7 @@ def test_r8_mixed_query_isolates_success_from_failed_source(
     assert len(client.app.state.store.list_jobs()) == 1
 
 
-def test_r10_source_collection_name_never_auto_maps_product_folder(
+def test_r10_bilibili_source_favorite_import_does_not_star_content(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def source_prepare(*, url, **_kwargs):
@@ -759,9 +780,6 @@ def test_r10_source_collection_name_never_auto_maps_product_folder(
 
     monkeypatch.setattr(main, "_prepare_link_sources", source_prepare)
     client = make_client(tmp_path)
-    product_folder = client.post(
-        "/api/v1/favorite-folders", json={"name": "同名来源收藏夹"}
-    ).json()
     client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
     query = client.post(
         "/api/v1/imports/query",
@@ -776,86 +794,21 @@ def test_r10_source_collection_name_never_auto_maps_product_folder(
 
     assert confirmed.status_code == 201
     content = confirmed.json()["accepted"][0]["content"]
-    assert content["favorite_folder_ids"] == []
-    folders = {folder["id"]: folder for folder in client.get("/api/v1/favorite-folders").json()}
-    assert folders[product_folder["id"]]["content_count"] == 0
+    assert content["starred"] is False
+    assert "favorite_folder_ids" not in content
 
 
-def test_link_query_exposes_folder_association_retry_without_creating_duplicate_task(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    install_fake_summary(monkeypatch)
-
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
-        return [
-            PreparedSource(
-                kind=ContentKind.ARTICLE,
-                title="需要归类的内容",
-                transcript=Transcript(
-                    "zh-CN",
-                    "test",
-                    "test",
-                    (TranscriptSegment(0, 2, "这是一段足够长的测试内容。"),),
-                ),
-                content_hash=url,
-                source_path=None,
-                source_url=url,
-                acquisition_method="test",
-                platform=SourcePlatform.WEB,
-            )
-        ]
-
-    monkeypatch.setattr(main, "_prepare_link_sources", fake_prepare)
+def test_link_confirm_rejects_removed_product_favorite_folder_field(tmp_path: Path) -> None:
     client = make_client(tmp_path)
-    folder = client.post("/api/v1/favorite-folders", json={"name": "重试归类"}).json()
-    query = client.post(
-        "/api/v1/imports/query",
-        json={"urls": ["https://example.test/association-retry"]},
-    )
-    item_id = query.json()["items"][0]["item_id"]
-
-    store = client.app.state.store
-    original_update = store.update_content
-    fail_once = True
-
-    def fail_folder_write(content_id, **kwargs):
-        nonlocal fail_once
-        if fail_once and kwargs.get("favorite_folder_ids") == [folder["id"]]:
-            fail_once = False
-            raise RuntimeError("模拟收藏夹关联失败")
-        return original_update(content_id, **kwargs)
-
-    monkeypatch.setattr(store, "update_content", fail_folder_write)
-    monkeypatch.setattr(client.app.state.job_queue, "submit", lambda *args, **kwargs: None)
-    first = client.post(
+    response = client.post(
         "/api/v1/imports/query/confirm",
         json={
-            "query_id": query.json()["query_id"],
-            "item_ids": [item_id],
-            "classify": True,
-            "favorite_folder_ids": [folder["id"]],
+            "query_id": "unused",
+            "item_ids": ["unused"],
+            "favorite_folder_ids": ["legacy-folder"],
         },
     )
-
-    assert first.status_code == 201
-    payload = first.json()
-    assert len(payload["accepted"]) == 1
-    assert payload["failed"] == []
-    assert len(payload["association_failures"]) == 1
-    failure = payload["association_failures"][0]
-    assert failure["content"]["id"] == payload["accepted"][0]["content"]["id"]
-    assert failure["job"]["id"] == payload["accepted"][0]["job"]["id"]
-    assert failure["folder_ids"] == [folder["id"]]
-    job_count = len(store.list_jobs())
-
-    restored = client.patch(
-        f"/api/v1/contents/{failure['content']['id']}",
-        json={"favorite_folder_ids": failure["folder_ids"]},
-    )
-
-    assert restored.status_code == 200
-    assert restored.json()["favorite_folder_ids"] == [folder["id"]]
-    assert len(store.list_jobs()) == job_count
+    assert response.status_code == 422
 
 def test_invalid_link_returns_a_clear_api_error(tmp_path: Path) -> None:
     client = make_client(tmp_path)
@@ -2041,6 +1994,7 @@ def test_link_query_marks_duplicate_as_selectable_and_imports_with_suffix(
         lambda _url: link.PublicPage(_url, _page_html()),
     )
     client = make_client(tmp_path)
+    client.app.state.job_queue.submit = lambda *_args, **_kwargs: None
     first = client.post(
         "/api/v1/imports/link",
         json={"url": "https://www.zhihu.com/question/1/answer/1", "strength": "quick"},
@@ -2064,6 +2018,8 @@ def test_link_query_marks_duplicate_as_selectable_and_imports_with_suffix(
     assert accepted["content"]["id"] != first["content"]["id"]
     assert accepted["content"]["title"].endswith("（1）")
     assert accepted["job"]["content_title"] == accepted["content"]["title"]
+    stored_content = client.get(f"/api/v1/contents/{accepted['content']['id']}").json()
+    assert stored_content["title"] == accepted["content"]["title"]
     history = client.get("/api/v1/history").json()
     assert len(history) == 2
     assert [entry["content"]["title"] for entry in history].count(
@@ -2212,6 +2168,7 @@ def test_link_query_shutdown_joins_registered_workers(
     monkeypatch.setattr(main, "_prepare_link_sources", slow_prepare)
     app = create_app("sqlite:///:memory:", tmp_path / "knowledge-root")
     with TestClient(app) as client:
+        configure_summary(client)
         response = client.post(
             "/api/v1/imports/query",
             json={"urls": ["https://example.test/shutdown"]},
@@ -2507,7 +2464,6 @@ def test_history_search_covers_summary_text(
     client.post(
         "/api/v1/imports/local",
         json={
-            "title": "本地学习笔记",
             "text": "第一段说明项目目标。\n\n第二段说明如何保存和检索知识，以及如何建立索引结构。",
             "strength": "standard",
             "max_chunk_tokens": 32,
@@ -2691,7 +2647,7 @@ def test_scan_jobs_acquire_only_when_running_and_continue_after_failure(tmp_path
     assert store.get_content(report["accepted"][1]["content"]["id"]).title == "Resolved title"
 
 
-def test_scan_multi_page_video_keeps_independent_jobs_and_folders(tmp_path, monkeypatch):
+def test_scan_multi_page_video_keeps_independent_jobs_and_archive_directories(tmp_path, monkeypatch):
     install_fake_summary(monkeypatch)
     monkeypatch.setattr(link, "fetch_public_page", lambda _: link.PublicPage(
         "https://www.bilibili.com/video/BVmulti123", _BILIBILI_MULTI_VIDEO_HTML,
@@ -2701,13 +2657,12 @@ def test_scan_multi_page_video_keeps_independent_jobs_and_folders(tmp_path, monk
     ))
     client = make_client(tmp_path)
     store = client.app.state.store
-    folder = store.create_favorite_folder("Test folder")
     client.app.state.favorite_scans["scan-test"] = {
         "candidates": [dict(candidate_id="video:multi", url="https://www.bilibili.com/video/BVmulti123",
                             title="Series", selectable=True)],
     }
     response = client.post("/api/v1/imports/bilibili/scans/confirm", json={
-        "scan_id": "scan-test", "candidate_ids": ["video:multi"], "favorite_folder_ids": [folder.id],
+        "scan_id": "scan-test", "candidate_ids": ["video:multi"],
     })
     assert response.status_code == 201, response.text
     jobs = store.list_jobs()
@@ -2717,7 +2672,7 @@ def test_scan_multi_page_video_keeps_independent_jobs_and_folders(tmp_path, monk
     assert {content.source.canonical_url for content in contents} == {
         "https://www.bilibili.com/video/BVmulti123?p=1", "https://www.bilibili.com/video/BVmulti123?p=2",
     }
-    assert all(store.favorite_folder_ids(content.id) == [folder.id] for content in contents)
+    assert all(content.starred is False for content in contents)
     assert len({Path(job.metadata["archive_path"]).parent for job in jobs}) == 1
 
 

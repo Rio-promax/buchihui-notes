@@ -15,7 +15,11 @@ from fastapi.testclient import TestClient
 
 
 def _client(tmp_path: Path, database: str = "sqlite:///:memory:") -> TestClient:
-    return TestClient(create_app(database, tmp_path / "old-root"))
+    app = create_app(database, tmp_path / "old-root")
+    app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    app.state.store.set_setting("summary_api_key", "test-key")
+    app.state.store.set_setting("summary_model", "test-model")
+    return TestClient(app)
 
 
 def _create_content(client: TestClient, title: str) -> str:
@@ -270,6 +274,7 @@ def test_r7_successful_purge_leaves_no_staging(tmp_path: Path) -> None:
     assert client.delete(f"/api/v1/contents/{content_id}/purge").status_code == 200
 
     assert not any(directory.exists() for directory in directories)
+    purge.drain()
     assert not any((root / purge.STAGING_DIRECTORY).glob("*"))
 
 

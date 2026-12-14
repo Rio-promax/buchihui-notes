@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -24,10 +25,11 @@ from app.adapters.summary.openai_compatible import (
     SummaryProviderError,
     SummaryResult,
     SummarySettings,
+    _summary_input,
 )
 from app.db.store import SQLiteStore
 from app.domain.jobs import JobState
-from app.domain.models import AnalysisSettings, Chunk, SummaryStrength
+from app.domain.models import AnalysisSettings, Chunk, ContentKind, SummaryStrength, Transcript
 from app.workflows.analyze import AnalysisWorkflow
 
 
@@ -234,3 +236,340 @@ def test_workflow_persists_stitched_image_and_falls_back_when_model_rejects_imag
     assert finished.metadata["summary_image_path"] == str(archived_image)
     assert finished.metadata["summary_image_is_temp"] is False
     assert not staged_path.exists()
+
+
+def test_empty_body_photo_note_summarizes_from_image_without_asr(tmp_path: Path) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'pure-image.db').as_posix()}")
+    store.set_setting("summary_provider", "deepseek")
+    store.set_setting("summary_api_url", "https://api.example.com/v1/chat/completions")
+    store.set_setting("summary_model", "deepseek-chat")
+    store.set_secret_setting("summary_api_key", "sk-test-key", purpose="总结模型 API Key")
+    workflow = AnalysisWorkflow(store, tmp_path / "archive")
+    source = prepare_xhs_note(
+        url="https://www.xiaohongshu.com/explore/67f0abcd1234567890abcd90",
+        title="图片笔记",
+        author=None,
+        text="",
+        image_urls=["https://sns-webpic-qc.xhscdn.com/photo.jpg"],
+        image_output_dir=tmp_path / "archive" / ".xhs_images",
+        image_fetcher=lambda _url, _timeout: _make_png_bytes(640, 480),
+    )
+    settings = AnalysisSettings(
+        model="deepseek-chat",
+        summary_provider="deepseek",
+        strength=SummaryStrength.STANDARD,
+        summary_config={
+            "api_url": "https://api.example.com/v1/chat/completions",
+            "model": "deepseek-chat",
+            "timeout_seconds": 30,
+            "api_mode": SUMMARY_API_MODE_CHAT,
+        },
+    )
+    content, _run, job = workflow.submit(source, settings)
+    calls = []
+
+    def fake_summarize_chunks(self, chunks, **kwargs):
+        calls.append((chunks, kwargs))
+        return SummaryResult(markdown="# 图片说明\n\n画面展示了一张图。", overview="画面展示了一张图。", key_points=())
+
+    with (
+        patch.object(AnalysisWorkflow, "_transcribe", side_effect=AssertionError("image-only content must skip ASR")),
+        patch.object(OpenAICompatibleSummarizer, "summarize_chunks", fake_summarize_chunks),
+        patch.object(OpenAICompatibleSummarizer, "generate_introduction", return_value="图片说明"),
+    ):
+        workflow.run(job.id, None)
+
+    finished = store.get_job(job.id)
+    assert finished.state is JobState.COMPLETED
+    assert content.kind is ContentKind.IMAGE
+    assert len(calls) == 1
+    chunks, kwargs = calls[0]
+    assert chunks == ()
+    assert kwargs["text_material"] is True
+    assert len(kwargs["image_data_urls"]) == 1
+    assert "image-only content must skip ASR" not in (finished.error_message or "")
+
+
+def test_empty_body_video_uses_cover_only_preview_without_asr(tmp_path: Path) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'cover-video.db').as_posix()}")
+    store.set_setting("summary_provider", "deepseek")
+    store.set_setting("summary_api_url", "https://api.example.com/v1/chat/completions")
+    store.set_setting("summary_model", "deepseek-chat")
+    store.set_secret_setting("summary_api_key", "sk-test-key", purpose="总结模型 API Key")
+    workflow = AnalysisWorkflow(store, tmp_path / "archive")
+    source = prepare_xhs_note(
+        url="https://www.xiaohongshu.com/explore/67f0abcd1234567890abcd91",
+        title="视频封面测试",
+        author=None,
+        text="",
+        thumbnail_url="https://sns-webpic-qc.xhscdn.com/cover.jpg",
+        video_url="https://sns-video-bd.xhscdn.com/stream.mp4?token=fixture",
+        image_output_dir=tmp_path / "archive" / ".xhs_images",
+        image_fetcher=lambda _url, _timeout: _make_png_bytes(640, 960),
+    )
+    settings = AnalysisSettings(
+        model="deepseek-chat",
+        summary_provider="deepseek",
+        strength=SummaryStrength.STANDARD,
+        summary_config={
+            "api_url": "https://api.example.com/v1/chat/completions",
+            "model": "deepseek-chat",
+            "timeout_seconds": 30,
+            "api_mode": SUMMARY_API_MODE_CHAT,
+        },
+    )
+    _content, _run, job = workflow.submit(source, settings)
+    calls = []
+
+    def fake_summarize_chunks(self, chunks, **kwargs):
+        calls.append((chunks, kwargs))
+        return SummaryResult(markdown="# 封面预览\n\n画面展示一件物品。", overview="画面展示一件物品。", key_points=())
+
+    with (
+        patch.object(AnalysisWorkflow, "_transcribe", side_effect=AssertionError("cover-only content must skip ASR")),
+        patch.object(OpenAICompatibleSummarizer, "summarize_chunks", fake_summarize_chunks),
+        patch.object(OpenAICompatibleSummarizer, "generate_introduction", return_value="封面预览"),
+    ):
+        workflow.run(job.id, None)
+
+    finished = store.get_job(job.id)
+    assert finished.state is JobState.COMPLETED
+    assert finished.metadata["material_level"] == "M1"
+    assert len(calls) == 1 and calls[0][0] == ()
+    assert calls[0][1]["video_cover_only"] is True
+    assert calls[0][1]["image_data_urls"][0].startswith("data:image/jpeg;base64,")
+
+
+def test_visual_only_summary_prompts_name_the_only_material_and_scope(tmp_path: Path) -> None:
+    image_prompt = _summary_input(
+        "图片标题", SummaryStrength.STANDARD, (), None,
+        text_material=True, has_images=True, image_only=True,
+    )
+    cover_prompt = _summary_input(
+        "视频标题", SummaryStrength.STANDARD, (), None,
+        has_images=True, video_cover_only=True,
+    )
+
+    assert "图片是唯一材料" in image_prompt
+    assert "仅用于识别内容，不作为事实" in image_prompt
+    assert "当前只有视频封面预览" in cover_prompt
+    assert "不代表全片内容" in cover_prompt
+
+
+def test_multimodal_summarizer_accepts_empty_chunks_only_with_image() -> None:
+    summarizer = OpenAICompatibleSummarizer(
+        SummarySettings(
+            api_url="https://api.example.com/v1/chat/completions",
+            api_key="test-key",
+            model="gpt-4o-mini",
+            api_mode=SUMMARY_API_MODE_CHAT,
+        )
+    )
+    payloads = []
+
+    def fake_request(payload, *, api_mode):
+        payloads.append((payload, api_mode))
+        return {"choices": [{"message": {"content": "unused"}}]}
+
+    expected = SummaryResult(markdown="# 图片总结", overview="图片总结", key_points=())
+    with (
+        patch.object(summarizer, "_request_with_thinking_fallback", fake_request),
+        patch("app.adapters.summary.openai_compatible._parse_summary", return_value=expected),
+    ):
+        result = summarizer.summarize_chunks(
+            (),
+            title="图片笔记",
+            strength=SummaryStrength.STANDARD,
+            prompt="测试提示",
+            text_material=True,
+            image_data_urls=("data:image/jpeg;base64,fixture",),
+            image_only=True,
+        )
+
+    assert result is expected
+    assert len(payloads) == 1
+    message = payloads[0][0]["messages"][1]
+    assert message["content"][1]["type"] == "image_url"
+
+
+def test_pure_photo_model_rejection_creates_reasoned_preview_without_text_fallback(tmp_path: Path) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'pure-image-rejected.db').as_posix()}")
+    store.set_setting("summary_provider", "deepseek")
+    store.set_setting("summary_api_url", "https://api.example.com/v1/chat/completions")
+    store.set_setting("summary_model", "deepseek-chat")
+    store.set_secret_setting("summary_api_key", "sk-test-key", purpose="总结模型 API Key")
+    workflow = AnalysisWorkflow(store, tmp_path / "archive")
+    source = prepare_xhs_note(
+        url="https://www.xiaohongshu.com/explore/67f0abcd1234567890abcd92",
+        title="图片笔记",
+        author=None,
+        text="",
+        image_urls=["https://sns-webpic-qc.xhscdn.com/photo.jpg"],
+        image_output_dir=tmp_path / "archive" / ".xhs_images",
+        image_fetcher=lambda _url, _timeout: _make_png_bytes(480, 720),
+    )
+    settings = AnalysisSettings(
+        model="deepseek-chat",
+        summary_provider="deepseek",
+        strength=SummaryStrength.STANDARD,
+        summary_config={
+            "api_url": "https://api.example.com/v1/chat/completions",
+            "model": "deepseek-chat",
+            "timeout_seconds": 30,
+            "api_mode": SUMMARY_API_MODE_CHAT,
+        },
+    )
+    content, _run, job = workflow.submit(source, settings)
+    calls = []
+
+    def fake_summarize_chunks(self, chunks, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("image_data_urls"):
+            raise SummaryProviderError("HTTP 400: image input is unsupported")
+        raise AssertionError("visual-only content must not fall back to text")
+
+    with (
+        patch.object(OpenAICompatibleSummarizer, "summarize_chunks", fake_summarize_chunks),
+        patch.object(OpenAICompatibleSummarizer, "generate_introduction", return_value="图片预览"),
+    ):
+        workflow.run(job.id, None)
+
+    finished = store.get_job(job.id)
+    assert finished.state is JobState.COMPLETED
+    assert len(calls) == 1
+    assert finished.metadata["summary_kind"] == "source_preview"
+    assert finished.metadata["summary_image_fallback"] == "model_unsupported_image"
+    assert "总结模型不支持图片理解" in store.get_summary(content.id)
+
+
+def test_pure_photo_download_failure_returns_specific_preview_without_asr(tmp_path: Path, caplog) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'pure-image-missing.db').as_posix()}")
+    store.set_setting("summary_provider", "deepseek")
+    store.set_setting("summary_api_url", "https://api.example.com/v1/chat/completions")
+    store.set_setting("summary_model", "deepseek-chat")
+    store.set_secret_setting("summary_api_key", "sk-test-key", purpose="总结模型 API Key")
+    workflow = AnalysisWorkflow(store, tmp_path / "archive")
+    source = prepare_xhs_note(
+        url="https://www.xiaohongshu.com/explore/67f0abcd1234567890abcd93",
+        title="图片笔记",
+        author=None,
+        text="",
+        image_urls=["https://sns-webpic-qc.xhscdn.com/photo.jpg?token=private-image-token"],
+        image_output_dir=tmp_path / "archive" / ".xhs_images",
+        image_fetcher=lambda _url, _timeout: (_ for _ in ()).throw(OSError("offline fixture")),
+    )
+    content, _run, job = workflow.submit(
+        source,
+        AnalysisSettings(
+            model="deepseek-chat",
+            summary_provider="deepseek",
+            summary_config={
+                "api_url": "https://api.example.com/v1/chat/completions",
+                "model": "deepseek-chat",
+                "timeout_seconds": 30,
+                "api_mode": SUMMARY_API_MODE_CHAT,
+            },
+        ),
+    )
+
+    with patch.object(AnalysisWorkflow, "_transcribe", side_effect=AssertionError("image-only content must skip ASR")):
+        workflow.run(job.id, None)
+
+    finished = store.get_job(job.id)
+    assert finished.state is JobState.COMPLETED
+    assert finished.metadata["summary_kind"] == "source_preview"
+    assert "图片下载失败" in store.get_summary(content.id)
+    assert "private-image-token" not in caplog.text
+
+
+def test_video_without_audio_or_cover_returns_specific_preview(tmp_path: Path) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'video-no-material.db').as_posix()}")
+    store.set_setting("summary_provider", "deepseek")
+    store.set_setting("summary_api_url", "https://api.example.com/v1/chat/completions")
+    store.set_setting("summary_model", "deepseek-chat")
+    store.set_secret_setting("summary_api_key", "sk-test-key", purpose="总结模型 API Key")
+    workflow = AnalysisWorkflow(store, tmp_path / "archive")
+    source = prepare_xhs_note(
+        url="https://www.xiaohongshu.com/explore/67f0abcd1234567890abcd94",
+        title="无封面视频",
+        author=None,
+        text="",
+        video_url="https://sns-video-bd.xhscdn.com/stream.mp4?token=fixture",
+        image_output_dir=tmp_path / "archive" / ".xhs_images",
+    )
+    content, _run, job = workflow.submit(
+        source,
+        AnalysisSettings(
+            model="deepseek-chat",
+            summary_provider="deepseek",
+            summary_config={
+                "api_url": "https://api.example.com/v1/chat/completions",
+                "model": "deepseek-chat",
+                "timeout_seconds": 30,
+                "api_mode": SUMMARY_API_MODE_CHAT,
+            },
+        ),
+    )
+
+    with patch.object(AnalysisWorkflow, "_transcribe", side_effect=AssertionError("video without audio must skip ASR")):
+        workflow.run(job.id, None)
+
+    finished = store.get_job(job.id)
+    assert finished.state is JobState.COMPLETED
+    assert finished.metadata["material_level"] == "M0"
+    assert finished.metadata["summary_kind"] == "source_preview"
+    assert "封面不可用" in store.get_summary(content.id)
+
+
+def test_asr_no_speech_uses_the_video_cover_as_partial_material(tmp_path: Path) -> None:
+    store = SQLiteStore(f"sqlite:///{(tmp_path / 'video-no-speech.db').as_posix()}")
+    store.set_setting("summary_provider", "deepseek")
+    store.set_setting("summary_api_url", "https://api.example.com/v1/chat/completions")
+    store.set_setting("summary_model", "deepseek-chat")
+    store.set_secret_setting("summary_api_key", "sk-test-key", purpose="总结模型 API Key")
+    workflow = AnalysisWorkflow(store, tmp_path / "archive")
+    source = prepare_xhs_note(
+        url="https://www.xiaohongshu.com/explore/67f0abcd1234567890abcd95",
+        title="无人声视频",
+        author=None,
+        text="",
+        thumbnail_url="https://sns-webpic-qc.xhscdn.com/cover.jpg",
+        video_url="https://sns-video-bd.xhscdn.com/stream.mp4?token=fixture",
+        image_output_dir=tmp_path / "archive" / ".xhs_images",
+        image_fetcher=lambda _url, _timeout: _make_png_bytes(480, 720),
+    )
+    audio_path = tmp_path / "audio.wav"
+    audio_path.write_bytes(b"fixture")
+    source = replace(source, audio_path=str(audio_path))
+    settings = AnalysisSettings(
+        model="deepseek-chat",
+        summary_provider="deepseek",
+        summary_config={
+            "api_url": "https://api.example.com/v1/chat/completions",
+            "model": "deepseek-chat",
+            "timeout_seconds": 30,
+            "api_mode": SUMMARY_API_MODE_CHAT,
+        },
+    )
+    _content, _run, job = workflow.submit(source, settings)
+    calls = []
+
+    def fake_summarize_chunks(self, chunks, **kwargs):
+        calls.append((chunks, kwargs))
+        return SummaryResult(markdown="# 封面预览", overview="封面预览", key_points=())
+
+    empty_asr = Transcript(language="zh", source_kind="asr", engine="cloud", segments=())
+    with (
+        patch("app.workflows.analyze.cloud_asr_ready", return_value=True),
+        patch.object(AnalysisWorkflow, "_transcribe", return_value=empty_asr),
+        patch.object(OpenAICompatibleSummarizer, "summarize_chunks", fake_summarize_chunks),
+        patch.object(OpenAICompatibleSummarizer, "generate_introduction", return_value="封面预览"),
+    ):
+        workflow.run(job.id, None)
+
+    finished = store.get_job(job.id)
+    assert finished.state is JobState.COMPLETED
+    assert finished.metadata["material_level"] == "M1"
+    assert finished.metadata["video_cover_fallback_reason"] == "asr_no_speech"
+    assert len(calls) == 1 and calls[0][0] == ()
+    assert calls[0][1]["video_cover_only"] is True

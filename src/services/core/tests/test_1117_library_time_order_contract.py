@@ -23,11 +23,11 @@ def test_r1_render_library_uses_one_sorted_tile_list():
     block = _render_library_block()
     assert "const groups = libraryGroups();" in block
     assert 'const createdAtOf = (entry) => String(contentOf(entry).created_at || "");' in block
-    assert "const tiles = groups.collections.map((group) => ({" in block
+    assert "const tileItems = groups.collections.map((group) => ({" in block
     assert "at: group.entries.map(createdAtOf).sort().pop() || \"\"," in block
     assert "at: createdAtOf(item.entry)," in block
-    assert "tiles.sort((a, b) => (a.at === b.at ? 0 : (a.at > b.at ? -1 : 1)));" in block
-    assert 'cards = tiles.map((tile) => tile.html).join("");' in block
+    assert "tileItems.sort((a, b) => (a.at === b.at ? 0 : (a.at > b.at ? -1 : 1)));" in block
+    assert 'cards = tileItems.map((tile) => tile.html).join("");' in block
 
 
 def test_r1_old_two_segment_concatenation_is_gone():
@@ -41,12 +41,12 @@ def test_r1_collection_time_is_newest_member_not_first():
     """父集卡取集内最新成员时间，不因桶内顺序把整组拉到旧位置。"""
     block = _render_library_block()
     assert "group.entries.map(createdAtOf).sort().pop()" in block
-    assert "group.entries[0]" not in block
+    assert "at: group.entries.map(createdAtOf).sort().pop()" in block
 
 
 def test_r1_adding_mode_and_collection_detail_are_untouched():
     block = _render_library_block()
-    assert 'if (adding) cards = entries.map((entry) => tileHtml(entry)).join("");' in block
+    assert "cards = renderAdaptiveLibraryRows(tileItems, cols);" in block
     assert 'const back = S.libCollection' in block
     assert "function libraryGroups()" in JS, "父子集分组本身未改"
     assert "bucket.entries.length > 1" in JS

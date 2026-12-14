@@ -70,7 +70,7 @@ def test_r5_progress_message_wiring():
     """壳分批回传 progress 消息，前端继续监听而不是提前结束。"""
     assert "public bool Progress { get; }" in SHELL_TEXT, "R5：结果对象缺 progress 标记"
     assert "progress = result.Progress," in SHELL_TEXT, "R5：消息未序列化 progress"
-    assert "public event Action<string, IReadOnlyList<XhsFavoriteCandidate>> FavoriteScanProgress;" in SHELL_TEXT, \
+    assert "public event Action<string, IReadOnlyList<XhsFavoriteCandidate>, int> FavoriteScanProgress;" in SHELL_TEXT, \
         "R5：壳缺分批进度事件"
     assert "_xhsLoginForm.FavoriteScanProgress +=" in SHELL_TEXT, "R5：主壳未订阅分批进度"
     assert SHELL_TEXT.count("FavoriteScanProgress?.Invoke(requestId,") >= 4, "R5：目录/笔记分页未发进度"

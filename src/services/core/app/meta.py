@@ -5,7 +5,7 @@ APP_VERSION = "0.3.0"
 # Increment only when the frontend and backend request/response contract is no
 # longer compatible.  This is the single source of truth used by the API,
 # generated frontend script, startup script, and their tests.
-API_CONTRACT_VERSION = "2026-11-29.1"
+API_CONTRACT_VERSION = "2026-12-10.1"
 
 CHANGELOG = [
     {

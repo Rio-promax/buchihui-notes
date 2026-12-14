@@ -95,9 +95,9 @@ def test_batch_archive_directory_respects_windows_path_budget(tmp_path) -> None:
         item_number=3,
     )
 
-    # 259 是本机实测的全路径上限；再减去分隔符与最长临时名
-    # ".transcript.json.<8位随机>.tmp"（29），目录不得超过 229。
-    assert len(str(paths.directory)) <= 229
+    # 259 是本机实测的全路径上限；再减去分隔符与 storyboard 子目录中的
+    # 最长临时名（38），归档目录不得超过 220。
+    assert len(str(paths.directory)) <= 220
     assert paths.directory.name.startswith("03_")
     assert paths.directory.name.endswith(f"--{record['content_id']}")
     assert paths.index.exists() and paths.record.exists()

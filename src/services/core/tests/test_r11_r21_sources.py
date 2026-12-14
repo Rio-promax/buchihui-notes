@@ -129,7 +129,7 @@ def test_r11_watchlater_scan_stops_when_no_new_videos_and_buvid_wraps_network_er
         bilibili._buvid_cookies()
 
 
-def test_r21_rename_folder_wildcards_and_restore_soft_deleted_reuse(tmp_path: Path, monkeypatch) -> None:
+def test_r21_restore_soft_deleted_duplicate_reuse(tmp_path: Path, monkeypatch) -> None:
     app = create_app(
         database_url=f"sqlite:///{(tmp_path / 'r21.db').as_posix()}",
         archive_root=tmp_path / "archives",
@@ -138,11 +138,6 @@ def test_r21_rename_folder_wildcards_and_restore_soft_deleted_reuse(tmp_path: Pa
     client = TestClient(app)
     store = app.state.store
     _configure_summary(store)
-
-    f1 = store.create_favorite_folder("a_b")
-    f2 = store.create_favorite_folder("c")
-    renamed = store.rename_favorite_folder(f2.id, "axb")
-    assert renamed.name == "axb"
 
     # Soft-deleted duplicate in import_links reuse path must be restored
     deleted = store.create_content(

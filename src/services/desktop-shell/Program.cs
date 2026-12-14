@@ -71,6 +71,31 @@ namespace LoginShell
             catch (UnauthorizedAccessException) { }
         }
 
+        public static void XhsReadFailureSummary(
+            string operationId,
+            string requestId,
+            string status,
+            string observation,
+            long elapsedMs,
+            bool? titlePresent,
+            bool? bodyPresent,
+            bool? imagesPresent,
+            bool? videoPresent,
+            int? httpStatus)
+        {
+            string BoolValue(bool? value) => value.HasValue ? (value.Value ? "true" : "false") : "-";
+            LogAlways("xhs-read-result op=" + (IsXhsOperationId(operationId) ? operationId : "-")
+                + " request_id=" + XhsId(requestId)
+                + " status=" + XhsId(status)
+                + " observation=" + XhsId(observation)
+                + " elapsed_ms=" + Math.Max(0, elapsedMs)
+                + " title_present=" + BoolValue(titlePresent)
+                + " body_present=" + BoolValue(bodyPresent)
+                + " images_present=" + BoolValue(imagesPresent)
+                + " video_present=" + BoolValue(videoPresent)
+                + " http_status=" + (httpStatus.HasValue && httpStatus.Value > 0 ? httpStatus.Value.ToString() : "-"));
+        }
+
         private static void Write(string message)
         {
             try
@@ -437,6 +462,24 @@ namespace LoginShell
 
         private static readonly Color ProductChromeColor = Color.FromArgb(255, 255, 255);
         private static readonly Color ProductChromeText = Color.FromArgb(59, 64, 72);
+        private static readonly Color ProductChromeNameLight = Color.FromArgb(27, 29, 34);
+        private static readonly Color ProductChromeSubtitleLight = Color.FromArgb(92, 100, 112);
+        private static readonly Color ProductChromeRuleLight = Color.FromArgb(233, 236, 242);
+        private static readonly Color ProductChromeHoverLight = Color.FromArgb(238, 242, 248);
+        private static readonly Color ProductChromeDownLight = Color.FromArgb(233, 236, 242);
+
+        private static readonly Color ProductChromeDarkColor = Color.FromArgb(16, 17, 20);
+        private static readonly Color ProductChromeDarkCanvas = Color.FromArgb(24, 25, 29);
+        private static readonly Color ProductChromeDarkText = Color.FromArgb(180, 183, 191);
+        private static readonly Color ProductChromeDarkName = Color.FromArgb(244, 244, 246);
+        private static readonly Color ProductChromeDarkSubtitle = Color.FromArgb(125, 129, 139);
+        private static readonly Color ProductChromeDarkRule = Color.FromArgb(34, 36, 42);
+        private static readonly Color ProductChromeDarkHover = Color.FromArgb(39, 41, 48);
+        private static readonly Color ProductChromeDarkDown = Color.FromArgb(49, 52, 61);
+        private const int DwmwaUseImmersiveDarkMode = 20;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
@@ -532,7 +575,7 @@ namespace LoginShell
                 args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 Color glyphColor = Glyph == ProductChromeGlyphClose
                     && ClientRectangle.Contains(PointToClient(Cursor.Position))
-                    ? Color.White : ProductChromeText;
+                    ? Color.White : ForeColor;
                 using (var pen = new Pen(glyphColor, lineWidth))
                 {
                     switch (Glyph)
@@ -1130,12 +1173,14 @@ namespace LoginShell
         private readonly string _productUrl;
         private readonly ProductChromePanel _productChrome = new ProductChromePanel();
         private readonly ProductChromePanel _productChromeButtonPanel = new ProductChromePanel();
+        private readonly ProductChromePanel _productChromeRule = new ProductChromePanel();
         private readonly ProductChromeLabel _productChromeMark = new ProductChromeLabel();
         private readonly ProductChromeLabel _productChromeName = new ProductChromeLabel();
         private readonly ProductChromeLabel _productChromeSubtitle = new ProductChromeLabel();
         private readonly ProductChromeButton _productMinimizeButton = new ProductChromeButton();
         private readonly ProductChromeButton _productMaximizeButton = new ProductChromeButton();
         private readonly ProductChromeButton _productCloseButton = new ProductChromeButton();
+        private bool _isNightTheme;
         private Bitmap _productChromeIconBitmap;
         private Rectangle _productRestoreBounds;
         private long _lastProductChromeClickTicks;
@@ -1229,6 +1274,7 @@ namespace LoginShell
             {
                 if (_productMode)
                 {
+                    args.Cancel = false;
                     _closingProduct = true;
                     if (_xhsLoginForm != null)
                     {
@@ -1429,21 +1475,113 @@ namespace LoginShell
             _productChromeButtonPanel.Controls.Add(_productMaximizeButton);
             _productChromeButtonPanel.Controls.Add(_productCloseButton);
 
-            var bottomRule = new ProductChromePanel
-            {
-                Dock = DockStyle.Bottom,
-                Height = 1,
-                BackColor = Color.FromArgb(233, 236, 242),
-                ResizeHitTest = IsProductResizeBorder,
-            };
+            _productChromeRule.Dock = DockStyle.Bottom;
+            _productChromeRule.Height = 1;
+            _productChromeRule.BackColor = ProductChromeRuleLight;
+            _productChromeRule.ResizeHitTest = IsProductResizeBorder;
 
             _productChrome.Controls.Add(_productChromeButtonPanel);
             _productChrome.Controls.Add(_productChromeMark);
             _productChrome.Controls.Add(_productChromeName);
-            _productChrome.Controls.Add(bottomRule);
+            _productChrome.Controls.Add(_productChromeRule);
             Controls.Add(_productChrome);
             _productRestoreBounds = Bounds;
+            ApplyProductChromeTheme(LoadSavedShellNightTheme(), persist: false);
             UpdateProductChromeLayout();
+        }
+
+        private static string GetShellThemePreferencePath()
+        {
+            return Path.Combine(ProductHost.GetProductDataDirectory(), "shell-theme.txt");
+        }
+
+        private static bool LoadSavedShellNightTheme()
+        {
+            try
+            {
+                string path = GetShellThemePreferencePath();
+                if (File.Exists(path))
+                {
+                    return string.Equals(File.ReadAllText(path).Trim(), "night", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void ApplyProductChromeTheme(bool isNight, bool persist = true)
+        {
+            if (!_productMode || IsDisposed)
+            {
+                return;
+            }
+
+            _isNightTheme = isNight;
+            if (persist)
+            {
+                try
+                {
+                    string path = GetShellThemePreferencePath();
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    File.WriteAllText(path, isNight ? "night" : "light");
+                }
+                catch { }
+            }
+
+            Color chromeBg = isNight ? ProductChromeDarkColor : ProductChromeColor;
+            Color canvasBg = isNight ? ProductChromeDarkCanvas : ProductChromeColor;
+            Color glyphFg = isNight ? ProductChromeDarkText : ProductChromeText;
+            Color nameFg = isNight ? ProductChromeDarkName : ProductChromeNameLight;
+            Color subFg = isNight ? ProductChromeDarkSubtitle : ProductChromeSubtitleLight;
+            Color ruleBg = isNight ? ProductChromeDarkRule : ProductChromeRuleLight;
+            Color hoverBg = isNight ? ProductChromeDarkHover : ProductChromeHoverLight;
+            Color downBg = isNight ? ProductChromeDarkDown : ProductChromeDownLight;
+
+            BackColor = canvasBg;
+            try { _view.DefaultBackgroundColor = canvasBg; } catch { }
+            _productChrome.BackColor = chromeBg;
+            _productChromeButtonPanel.BackColor = chromeBg;
+            _productChromeName.ForeColor = nameFg;
+            _productChromeSubtitle.ForeColor = subFg;
+            _productChromeRule.BackColor = ruleBg;
+
+            foreach (ProductChromeButton button in new[] { _productMinimizeButton, _productMaximizeButton, _productCloseButton })
+            {
+                button.BackColor = chromeBg;
+                button.ForeColor = glyphFg;
+                if (button.Glyph != ProductChromeGlyphClose)
+                {
+                    button.FlatAppearance.MouseOverBackColor = hoverBg;
+                    button.FlatAppearance.MouseDownBackColor = downBg;
+                }
+                button.Invalidate();
+            }
+
+            if (IsHandleCreated)
+            {
+                try
+                {
+                    int useDark = isNight ? 1 : 0;
+                    DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkMode, ref useDark, sizeof(int));
+                }
+                catch { }
+            }
+
+            _productChrome.Invalidate(true);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (_productMode)
+            {
+                try
+                {
+                    int useDark = _isNightTheme ? 1 : 0;
+                    DwmSetWindowAttribute(Handle, DwmwaUseImmersiveDarkMode, ref useDark, sizeof(int));
+                }
+                catch { }
+            }
         }
 
         private void ConfigureProductChromeButton(
@@ -1971,6 +2109,12 @@ namespace LoginShell
                             }));
                             return;
                         }
+                        else if (action == "set_theme")
+                        {
+                            string theme = message.TryGetProperty("theme", out JsonElement themeVal) ? themeVal.GetString() : "light";
+                            ApplyProductChromeTheme(string.Equals(theme, "night", StringComparison.OrdinalIgnoreCase), persist: true);
+                            return;
+                        }
                         else if (action == "export_diagnostics")
                         {
                             string zipPath = ProductHost.ExportDiagnosticsToDesktop();
@@ -2130,7 +2274,12 @@ namespace LoginShell
                         ShowXhsWindow(taskWindow, mode);
                         if (action == "open_browser")
                         {
-                            SendProductMessage(requestId, await taskWindow.CheckSessionAsync());
+                            XhsSessionResult browserResult = await taskWindow.CheckSessionAsync();
+                            if (browserResult.Status == "CONNECTED" && !string.IsNullOrEmpty(_pendingLoginRequestId))
+                            {
+                                CompleteXhsLoginRequest(taskWindow, browserResult);
+                            }
+                            SendProductMessage(requestId, browserResult);
                         }
                         return;
                     }
@@ -2174,6 +2323,12 @@ namespace LoginShell
                             return;
                         }
                         _pendingLoginRequestId = requestId;
+                        if (login.HasConfirmedSession)
+                        {
+                            CompleteXhsLoginRequest(login, new XhsSessionResult(
+                                "CONNECTED", "小红书登录已通过账号响应确认", login.BrowserProfile));
+                            return;
+                        }
                         ShowXhsWindow(login);
                         return;
                     }
@@ -2251,7 +2406,13 @@ namespace LoginShell
                         bool verifyRecovery = message.TryGetProperty("verifyRecovery", out JsonElement recoveryValue)
                             && recoveryValue.ValueKind == JsonValueKind.True;
                         if (!currentPage && !verifyRecovery) ShowXhsWindow(login, "retracted");
-                        result = await login.ReadNoteLinkAsync(noteUrl, currentPage, verifyRecovery);
+                        result = await login.ReadNoteLinkAsync(
+                            xhsOperationId, requestId, noteUrl, currentPage, verifyRecovery);
+                        bool intakePreRead = message.TryGetProperty("intakePreRead", out JsonElement preReadValue)
+                            && preReadValue.ValueKind == JsonValueKind.True;
+                        if (intakePreRead && (result.Status == "VERIFY_REQUIRED" || result.Status == "LOGIN_REQUIRED")
+                            && !login.IsDisposed && ReferenceEquals(_xhsLoginForm, login))
+                            ShowXhsWindow(login);
                     }
                     else if (action == "read_note")
                     {
@@ -2261,16 +2422,18 @@ namespace LoginShell
                             ? noteScopeValue.GetString() : null;
                         string noteAlbumId = message.TryGetProperty("albumId", out JsonElement noteAlbumIdValue)
                             ? noteAlbumIdValue.GetString() : null;
-                        result = await login.ReadNoteAsync(xhsOperationId, noteUrl, noteScope, noteAlbumId);
+                        result = await login.ReadNoteAsync(
+                            xhsOperationId, requestId, noteUrl, noteScope, noteAlbumId);
                     }
                     else
                     {
                         return;
                     }
 
-                    if (action == "scan_favorites" || action == "read_note")
+                    if (action == "scan_favorites" || action == "read_note" || action == "read_note_link")
                     {
-                        string layer = action == "scan_favorites" ? "scan" : "note";
+                        string layer = action == "scan_favorites" ? "scan"
+                            : action == "read_note_link" ? "link-note" : "note";
                         Trace.LogAlways("xhs-" + layer + " op=" + xhsOperationId + " event=end status="
                             + result.Status + " candidates=" + (result.Candidates?.Count ?? 0)
                             + " albums=" + (result.Albums?.Count ?? 0) + " ms=" + started.ElapsedMilliseconds
@@ -2358,6 +2521,7 @@ namespace LoginShell
                 _xhsLoginForm.FormClosed += OnXhsLoginClosed;
                 _xhsLoginForm.ShellActionRequested += OnXhsShellActionRequested;
                 _xhsLoginForm.TaskStateChanged += SendXhsTaskState;
+                _xhsLoginForm.SessionConfirmed += OnXhsSessionConfirmed;
                 _xhsLoginForm.FavoriteScanProgress += (id, items, count) =>
                 {
                     _xhsLoginForm.UpdateFavoriteScanProgress(id, count);
@@ -2388,6 +2552,7 @@ namespace LoginShell
                 taskId = action.TaskId,
                 runId = action.RunId,
                 url = action.Url,
+                media_type = action.MediaType,
                 status = action.Status,
                 message = action.Message,
                 session_invalidated = action.SessionInvalidated,
@@ -2442,10 +2607,24 @@ namespace LoginShell
                 _zhihuLoginForm = new ZhihuLoginForm(_environment, "知乎 WebView2 会话");
                 _zhihuLoginForm.UserRequestedClose += OnZhihuLoginUserRequestedClose;
                 _zhihuLoginForm.FormClosed += OnZhihuLoginClosed;
+                _zhihuLoginForm.SessionConfirmed += OnZhihuSessionConfirmed;
             }
 
             await _zhihuLoginForm.InitializeAsync();
             return _zhihuLoginForm;
+        }
+
+        private void OnZhihuSessionConfirmed(ZhihuLoginForm login, ZhihuOperationResult result)
+        {
+            if (login == null || login.IsDisposed || _closingProduct
+                || !ReferenceEquals(_zhihuLoginForm, login)
+                || string.IsNullOrEmpty(_pendingZhihuLoginRequestId))
+            {
+                return;
+            }
+            CompleteZhihuLoginRequest(login, result);
+            if (!login.IsDisposed) login.CloseForShutdown();
+            if (ReferenceEquals(_zhihuLoginForm, login)) _zhihuLoginForm = null;
         }
 
         private async void OnZhihuLoginUserRequestedClose(object sender, EventArgs args)
@@ -2540,6 +2719,17 @@ namespace LoginShell
             }));
         }
 
+        private void OnXhsSessionConfirmed(XhsLoginForm login, XhsSessionResult result)
+        {
+            if (login == null || login.IsDisposed || _closingProduct
+                || !ReferenceEquals(_xhsLoginForm, login)
+                || string.IsNullOrEmpty(_pendingLoginRequestId))
+            {
+                return;
+            }
+            CompleteXhsLoginRequest(login, result);
+        }
+
         private async void OnXhsLoginUserRequestedClose(object sender, EventArgs args)
         {
             XhsLoginForm login = sender as XhsLoginForm;
@@ -2554,15 +2744,19 @@ namespace LoginShell
             {
                 if (!string.IsNullOrEmpty(_pendingLoginRequestId))
                 {
-                    XhsSessionResult result = await login.CheckSessionAsync();
+                    XhsSessionResult result = login.HasConfirmedSession
+                        ? new XhsSessionResult("CONNECTED", "小红书登录已通过账号响应确认", login.BrowserProfile)
+                        : new XhsSessionResult("NOT_CONNECTED", "已取消小红书登录", login.BrowserProfile);
                     CompleteXhsLoginRequest(login, result);
                 }
+                login.SetWindowMode("retracted");
+                await login.WaitForIdleBeforeCloseAsync(2000);
             }
             catch
             {
                 CompleteXhsLoginRequest(
                     login,
-                    new XhsSessionResult("REAUTH_REQUIRED", "小红书登录状态检查失败，请重试"));
+                    new XhsSessionResult("NOT_CONNECTED", "已取消小红书登录"));
             }
             finally
             {
@@ -2633,6 +2827,7 @@ namespace LoginShell
                     thumbnail_url = result.Note.ThumbnailUrl,
                     image_urls = result.Note.ImageUrls ?? new List<string>(),
                     video_url = result.Note.VideoUrl,
+                    media_type = result.Note.MediaType,
                 },
             }));
         }
@@ -4406,6 +4601,7 @@ namespace LoginShell
         public string TaskId { get; set; }
         public string RunId { get; set; }
         public string Url { get; set; }
+        public string MediaType { get; set; }
         internal string XsecToken { get; set; }
         internal string XsecSource { get; set; }
         public string Status { get; set; }
@@ -4431,6 +4627,7 @@ namespace LoginShell
         public string ThumbnailUrl { get; set; }
         public List<string> ImageUrls { get; set; }
         public string VideoUrl { get; set; }
+        public string MediaType { get; set; }
     }
 
     internal sealed class XhsFavoriteCandidate
@@ -4525,11 +4722,16 @@ namespace LoginShell
         private string _favoriteScanTaskId;
         private bool _favoriteScanPauseRequested;
         private bool _favoriteScanPaused;
+        private string _confirmedUserId;
+
+        public bool HasConfirmedSession => !string.IsNullOrWhiteSpace(_confirmedUserId);
+        public string BrowserProfile => _browserProfile;
 
         public event EventHandler UserRequestedClose;
         public event Action<string, IReadOnlyList<XhsFavoriteCandidate>, int> FavoriteScanProgress;
         public event Action<XhsShellActionRequest> ShellActionRequested;
         public event Action<XhsTaskState> TaskStateChanged;
+        public event Action<XhsLoginForm, XhsSessionResult> SessionConfirmed;
 
         protected override bool ShowWithoutActivation => _isRetracted;
 
@@ -4582,7 +4784,7 @@ namespace LoginShell
             ConfigureXhsToolbarButton(_windowMode, "收起", false);
             ConfigureXhsToolbarButton(_recheck, "检查登录", false);
             _taskControl.Click += (sender, args) => RequestTaskControl();
-            _windowMode.Click += (sender, args) => SetWindowMode("retracted");
+            _windowMode.Click += (sender, args) => { if (HasActiveTask()) SetWindowMode("retracted"); };
             _recheck.Click += RecheckSession;
             statusActions.Controls.Add(_taskControl);
             statusActions.Controls.Add(_windowMode);
@@ -4822,6 +5024,15 @@ namespace LoginShell
             };
         }
 
+        private bool HasActiveTask()
+        {
+            return !string.IsNullOrWhiteSpace(_activeTaskId)
+                && _taskPhase != "browsing"
+                && _taskPhase != "completed"
+                && _taskPhase != "failed"
+                && _taskPhase != "cancelled";
+        }
+
         private void UpdateTaskControls()
         {
             bool canControl = !string.IsNullOrWhiteSpace(_activeTaskId)
@@ -4830,6 +5041,7 @@ namespace LoginShell
                     || _taskPhase == "importing" || _taskPhase == "paused");
             _taskControl.Visible = canControl || _taskPhase == "pausing";
             _taskControl.Enabled = _taskPhase != "pausing";
+            _windowMode.Visible = HasActiveTask();
             _recheck.Enabled = !IsTaskRunning(_taskPhase);
             _taskControl.Text = _taskPhase == "paused" ? "继续"
                 : _taskPhase == "pausing" ? "正在暂停"
@@ -4887,7 +5099,24 @@ namespace LoginShell
                 _initializeTask = InitializeWebViewAsync();
             await _initializeTask;
             if (openHome && (string.IsNullOrEmpty(_core.Source) || _core.Source == "about:blank"))
-                await NavigateAndWaitAsync(ExploreUrl, pollLoginWall: true);
+            {
+                await _checkGate.WaitAsync();
+                try
+                {
+                    if (string.IsNullOrEmpty(_core.Source) || _core.Source == "about:blank")
+                        await NavigateAndWaitAsync(ExploreUrl, pollLoginWall: true);
+                }
+                finally
+                {
+                    _checkGate.Release();
+                }
+            }
+        }
+
+        public async Task WaitForIdleBeforeCloseAsync(int timeoutMilliseconds = 2000)
+        {
+            bool acquired = await _checkGate.WaitAsync(timeoutMilliseconds);
+            if (acquired) _checkGate.Release();
         }
 
         private async Task InitializeWebViewAsync()
@@ -4945,7 +5174,7 @@ namespace LoginShell
             await _checkGate.WaitAsync();
             try
             {
-                await InitializeAsync();
+                await InitializeAsync(openHome: false);
                 string previousPage = preserveCurrentPage ? _core.Source : null;
                 _riskControlled = false;
                 _userMeWaiter = NewWaiter<UserMeEvidence>();
@@ -5052,11 +5281,17 @@ namespace LoginShell
                 {
                     return await FinishFavoriteScan(requestId, null, scope == "album" ? "专辑" : "收藏");
                 }
-                await InitializeAsync();
+                await InitializeAsync(openHome: false);
                 _riskControlled = false;
                 _userMeWaiter = NewWaiter<UserMeEvidence>();
                 bool loaded = await NavigateAndWaitAsync(
                     ExploreUrl, pollLoginWall: true, requestId: requestId);
+                if (!loaded && !FavoriteScanCancelled(requestId) && !FavoriteScanPauseRequested(requestId)
+                    && !await IsLoginWallAsync())
+                {
+                    loaded = await NavigateAndWaitAsync(
+                        ExploreUrl, pollLoginWall: true, requestId: requestId);
+                }
                 if (!loaded)
                 {
                     if (FavoriteScanCancelled(requestId))
@@ -5400,7 +5635,7 @@ namespace LoginShell
       if (!entry || !entry.note) continue;
       var entryId = String((entry.note.noteId || entry.note.id || keys[i]) || '');
       if (!targetId || entryId !== targetId) continue;
-      if (entry.note.title || entry.note.desc || entry.note.imageList) {
+      if (entry.note.title || entry.note.desc || entry.note.imageList || entry.note.type === 'video' || entry.note.video) {
         note = entry.note;
         matchedId = entryId;
         break;
@@ -5437,9 +5672,11 @@ namespace LoginShell
       if (list && list.length) video = list[0].masterUrl || (list[0].backupUrls && list[0].backupUrls[0]) || '';
     }
   }
-  if (!video && detail) { var tag = detail.querySelector('video'); if (tag) video = tag.currentSrc || tag.src || ''; }
+  var tag = detail && detail.querySelector('video');
+  if (!video && tag) video = tag.currentSrc || tag.src || '';
+  var isVideo = Boolean(tag || (note && (note.type === 'video' || note.video)));
   var id = (note && (note.noteId || note.id)) || matchedId || pathId || '';
-  return JSON.stringify({id: id, title: title, text: desc, author: author, images: images, video: video});
+  return JSON.stringify({id: id, title: title, text: desc, author: author, images: images, video: video, isVideo: isVideo});
 })(/*TARGET_ID*/)";
 
         private const string FavoriteNoteActionScript = @"(function(targetId, reset){
@@ -5575,10 +5812,21 @@ namespace LoginShell
   var routeType = exploreMatch ? 'explore' : profileMatch ? 'profile' : 'other';
   var routeId = exploreMatch ? decodeURIComponent(exploreMatch[1])
     : profileMatch ? decodeURIComponent(profileMatch[1]) : '';
+  var state = window.__INITIAL_STATE__ || {};
+  var detailMap = state.note && state.note.noteDetailMap;
+  var stateEntry = detailMap && routeId && detailMap[routeId];
+  var stateNote = stateEntry && (stateEntry.note || stateEntry);
+  var stateStatus = String((stateNote && (stateNote.status || stateNote.noteStatus)) || '').toLowerCase();
+  var deletedEvidence = Boolean(stateNote && stateNote.isDeleted === true)
+    || ['deleted','not_found','notfound'].includes(stateStatus);
+  var deletedNode = document.querySelector(
+    ""[data-error-code='note_deleted'],[data-error-code='note_not_found'],""
+      + ""[data-note-status='deleted'],[data-note-status='not_found']"");
+  deletedEvidence = deletedEvidence || Boolean(deletedNode && visible(deletedNode));
   var titleVisible = visible(document.querySelector('#detail-title'));
   var bodyVisible = visible(document.querySelector('#detail-desc'));
   return {routeType:routeType, routeId:routeId, titleVisible:titleVisible, bodyVisible:bodyVisible,
-    visible:titleVisible || bodyVisible, phoneQrPrompt:phoneQrPrompt};
+    visible:titleVisible || bodyVisible, phoneQrPrompt:phoneQrPrompt, deletedEvidence:deletedEvidence};
 })()";
 
         private const string CloseFavoriteNoteDetailScript = @"(function(){
@@ -5641,88 +5889,182 @@ namespace LoginShell
             return true;
         }
 
-        public async Task<XhsSessionResult> ReadNoteLinkAsync(string url, bool currentPage, bool verifyRecovery = false)
+        public async Task<XhsSessionResult> ReadNoteLinkAsync(
+            string operationId, string requestId, string url, bool currentPage, bool verifyRecovery = false)
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri target)
-                || target.Scheme != Uri.UriSchemeHttps)
-                return Result("FAILED", "小红书笔记链接无法识别");
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            string observation = "invalid_link";
+            bool? titlePresent = null;
+            bool? bodyPresent = null;
+            bool? imagesPresent = null;
+            bool? videoPresent = null;
+            int? targetHttpStatus = null;
+            bool summaryLogged = false;
 
-            bool noteLink = TryGetXhsNoteRoute(target, out _, out string noteId);
-            bool shortLink = target.Host == "xhslink.com" || target.Host == "www.xhslink.com";
-            if (!noteLink && (!shortLink || currentPage))
-                return Result("FAILED", "请使用小红书笔记详情或分享链接");
+            XhsSessionResult Complete(XhsSessionResult result)
+            {
+                if (result.Status != "CONNECTED" && !summaryLogged)
+                {
+                    Trace.XhsReadFailureSummary(operationId, requestId, result.Status,
+                        result.Observation ?? observation, stopwatch.ElapsedMilliseconds,
+                        titlePresent, bodyPresent, imagesPresent, videoPresent, targetHttpStatus);
+                    summaryLogged = true;
+                }
+                return result;
+            }
 
-            await _checkGate.WaitAsync();
+            XhsSessionResult Failed(string status, string message, string failedObservation)
+            {
+                observation = failedObservation;
+                return Complete(new XhsSessionResult(
+                    status, message, _browserProfile, observation: failedObservation));
+            }
+
             try
             {
-                _riskControlled = false;
-                if (currentPage && !string.Equals(_core.Source, url, StringComparison.Ordinal))
-                    return Result("FAILED", "当前笔记已切换，请打开要导入的笔记后重试");
-                if (verifyRecovery && await HasVisibleRiskChallengeAsync())
-                    return Result("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续");
-                bool onTargetPage = verifyRecovery && noteLink
-                    && Uri.TryCreate(_core.Source, UriKind.Absolute, out Uri current)
-                    && TryGetXhsNoteRoute(current, out _, out string currentId)
-                    && string.Equals(noteId, currentId, StringComparison.Ordinal);
-                int statusCode = 0;
-                bool navigated = currentPage || onTargetPage || await NavigateAndWaitAsync(
-                    url, pollLoginWall: true, onHttpStatus: status => statusCode = status);
-                var deadline = DateTime.UtcNow.AddSeconds(4);
-                do
+                if (!Uri.TryCreate(url, UriKind.Absolute, out Uri target)
+                    || target.Scheme != Uri.UriSchemeHttps)
+                    return Failed("FAILED", "小红书笔记链接无法识别", "invalid_link");
+
+                bool noteLink = TryGetXhsNoteRoute(target, out _, out string noteId);
+                bool shortLink = target.Host == "xhslink.com" || target.Host == "www.xhslink.com";
+                if (!noteLink && (!shortLink || currentPage))
+                    return Failed("FAILED", "请使用小红书笔记详情或分享链接", "unsupported_link");
+
+                await _checkGate.WaitAsync();
+                try
                 {
-                    if (statusCode == 401 || await IsLoginWallAsync())
-                        return Result("LOGIN_REQUIRED", "请在小红书窗口登录后继续");
-                    if (await HasVisibleRiskChallengeAsync())
-                        return Result("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续");
-                    if (_riskControlled || statusCode == 412 || statusCode == 429)
-                        return Result("PLATFORM_LIMIT", "小红书暂时限制读取，请稍后重试");
-                    if (!navigated)
-                        return Result("FAILED", "未能打开小红书笔记链接");
+                    _riskControlled = false;
+                    if (currentPage && !string.Equals(_core.Source, url, StringComparison.Ordinal))
+                        return Failed("FAILED", "当前笔记已切换，请打开要导入的笔记后重试", "current_page_changed");
+                    if (verifyRecovery && await HasVisibleRiskChallengeAsync())
+                        return Failed("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续", "verification_required");
+                    bool onTargetPage = verifyRecovery && noteLink
+                        && Uri.TryCreate(_core.Source, UriKind.Absolute, out Uri current)
+                        && TryGetXhsNoteRoute(current, out _, out string currentId)
+                        && string.Equals(noteId, currentId, StringComparison.Ordinal);
+                    int statusCode = 0;
+                    bool navigated = currentPage || onTargetPage || await NavigateAndWaitAsync(
+                        url,
+                        pollLoginWall: true,
+                        onHttpStatus: status =>
+                        {
+                            statusCode = status;
+                            if (status > 0) targetHttpStatus = status;
+                        });
+                    var deadline = DateTime.UtcNow.AddSeconds(4);
+                    do
+                    {
+                        if (statusCode == 401 || await IsLoginWallAsync())
+                            return Failed("LOGIN_REQUIRED", "请在小红书窗口登录后继续", "login_required");
+                        if (await HasVisibleRiskChallengeAsync())
+                            return Failed("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续", "verification_required");
+                        if (_riskControlled || statusCode == 412 || statusCode == 429)
+                            return Failed("PLATFORM_LIMIT", "小红书暂时限制读取，请稍后重试", "platform_limit");
+                        if ((statusCode == 403 || statusCode == 404)
+                            && noteLink
+                            && Uri.TryCreate(_core.Source, UriKind.Absolute, out Uri failedTarget)
+                            && TryGetXhsNoteRoute(failedTarget, out _, out string failedTargetId)
+                            && string.Equals(noteId, failedTargetId, StringComparison.Ordinal))
+                        {
+                            string inaccessibleObservation = statusCode == 403
+                                ? "target_forbidden" : "target_not_found";
+                            return Failed("INACCESSIBLE",
+                                statusCode == 403 ? "目标笔记当前不可访问" : "目标笔记不存在",
+                                inaccessibleObservation);
+                        }
+                        if (!navigated)
+                            return Failed("FAILED", "未能打开小红书笔记链接", "target_navigation_failed");
 
-                    string source = _core.Source;
-                    if (!Uri.TryCreate(source, UriKind.Absolute, out Uri page)
-                        || page.Scheme != Uri.UriSchemeHttps
-                        || !TryGetXhsNoteRoute(page, out _, out string pageId)
-                        || (noteId != null && !string.Equals(noteId, pageId, StringComparison.Ordinal)))
-                        return Result("FAILED", "链接未打开目标笔记");
-                    noteId = pageId;
+                        string source = _core.Source;
+                        if (!Uri.TryCreate(source, UriKind.Absolute, out Uri page)
+                            || page.Scheme != Uri.UriSchemeHttps
+                            || !TryGetXhsNoteRoute(page, out _, out string pageId)
+                            || (noteId != null && !string.Equals(noteId, pageId, StringComparison.Ordinal)))
+                            return Failed("FAILED", "链接未打开目标笔记", "identity_mismatch");
+                        noteId = pageId;
 
-                    var read = await ReadNoteFromPageAsync(pageId, shortLink ? source : url, "xhs-link-note");
-                    if (read.Note != null && string.Equals(_core.Source, source, StringComparison.Ordinal))
-                        return new XhsSessionResult("CONNECTED", "已读取笔记正文", _browserProfile, note: read.Note);
-                    if (read.Observation == "phone_qr_prompt")
-                        return new XhsSessionResult("PHONE_QR_PROMPT",
-                            "小红书要求在手机上查看这篇笔记", _browserProfile,
-                            observation: "phone_qr_prompt");
-                    await Task.Delay(250);
-                } while (DateTime.UtcNow < deadline);
-                return Result("FAILED", "已打开目标笔记，但未读到正文");
+                        var read = await ReadNoteFromPageAsync(pageId, shortLink ? source : url, "xhs-link-note");
+                        observation = read.Observation;
+                        titlePresent = read.TitlePresent;
+                        bodyPresent = read.BodyPresent;
+                        imagesPresent = read.ImagesPresent;
+                        videoPresent = read.VideoPresent;
+                        if (read.Note != null && string.Equals(_core.Source, source, StringComparison.Ordinal))
+                            return new XhsSessionResult("CONNECTED", "已读取笔记正文", _browserProfile, note: read.Note);
+                        if (read.Observation == "app_only" || read.Observation == "target_deleted")
+                            return Complete(new XhsSessionResult("INACCESSIBLE",
+                                read.Observation == "app_only" ? "该笔记仅限小红书 App 查看" : "目标笔记已删除",
+                                _browserProfile, observation: read.Observation));
+                        if (read.Observation == "phone_qr_prompt")
+                            return Complete(new XhsSessionResult("PHONE_QR_PROMPT",
+                                "小红书要求在手机上查看这篇笔记", _browserProfile,
+                                observation: "phone_qr_prompt"));
+                        await Task.Delay(250);
+                    } while (DateTime.UtcNow < deadline);
+                    string failureMessage = observation == "body_empty"
+                        ? "已打开目标笔记，但未读到正文"
+                        : observation == "video_missing" ? "已打开目标笔记，但未读到视频"
+                        : "已打开目标笔记，但读取失败";
+                    return Failed("FAILED", failureMessage, observation);
+                }
+                finally
+                {
+                    _checkGate.Release();
+                }
             }
-            finally
+            catch
             {
-                _checkGate.Release();
+                if (!summaryLogged)
+                {
+                    Trace.XhsReadFailureSummary(operationId, requestId, "EXCEPTION", observation,
+                        stopwatch.ElapsedMilliseconds, titlePresent, bodyPresent, imagesPresent,
+                        videoPresent, targetHttpStatus);
+                    summaryLogged = true;
+                }
+                throw;
             }
         }
 
-        public async Task<XhsSessionResult> ReadNoteAsync(string operationId, string url, string scope, string albumId)
+        public async Task<XhsSessionResult> ReadNoteAsync(
+            string operationId, string requestId, string url, string scope, string albumId)
         {
-            Uri target;
-            string routeType;
-            string noteId;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out target)
-                || !TryGetXhsNoteRoute(target, out routeType, out noteId))
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            string observation = "invalid_link";
+            bool? titlePresent = null;
+            bool? bodyPresent = null;
+            bool? imagesPresent = null;
+            bool? videoPresent = null;
+            int? targetHttpStatus = null;
+            bool summaryLogged = false;
+            bool gateAcquired = false;
+
+            XhsSessionResult Complete(XhsSessionResult result)
             {
-                return new XhsSessionResult("REAUTH_REQUIRED", "小红书笔记链接无法识别");
+                if (result.Status != "CONNECTED" && !summaryLogged)
+                {
+                    Trace.XhsReadFailureSummary(operationId, requestId, result.Status,
+                        result.Observation ?? observation, stopwatch.ElapsedMilliseconds,
+                        titlePresent, bodyPresent, imagesPresent, videoPresent, targetHttpStatus);
+                    summaryLogged = true;
+                }
+                return result;
             }
-            if (string.IsNullOrWhiteSpace(noteId) || (scope != "notes" && scope != "album"))
-            {
-                return new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏范围无法确认");
-            }
-            string trace = "xhs-note op=" + operationId;
-            Trace.LogAlways(trace + " event=start scope=" + scope);
-            await _checkGate.WaitAsync();
+
             try
             {
+                if (!Uri.TryCreate(url, UriKind.Absolute, out Uri target)
+                    || !TryGetXhsNoteRoute(target, out _, out string noteId))
+                    return Complete(new XhsSessionResult("REAUTH_REQUIRED", "小红书笔记链接无法识别",
+                        _browserProfile, observation: "invalid_link"));
+                if (string.IsNullOrWhiteSpace(noteId) || (scope != "notes" && scope != "album"))
+                    return Complete(new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏范围无法确认",
+                        _browserProfile, observation: "scope_unconfirmed"));
+
+                string trace = "xhs-note op=" + Trace.XhsId(operationId);
+                Trace.LogAlways(trace + " event=start scope=" + scope);
+                await _checkGate.WaitAsync();
+                gateAcquired = true;
                 await InitializeAsync();
                 _riskControlled = false;
                 string collectionUrl;
@@ -5735,7 +6077,9 @@ namespace LoginShell
                     if (_favoriteScanActive || !sameScope || !_favoriteScanIds.Contains(noteId))
                     {
                         Trace.LogAlways(trace + " event=stop reason=scope_mismatch");
-                        return new XhsSessionResult("REAUTH_REQUIRED", "小红书笔记不属于当前收藏范围");
+                        return Complete(new XhsSessionResult("REAUTH_REQUIRED",
+                            "小红书笔记不属于当前收藏范围", _browserProfile,
+                            observation: "scope_mismatch"));
                     }
                     collectionUrl = _favoriteScanCollectionUrl;
                     candidateIndex = _favoriteScanCandidates.FindIndex(
@@ -5747,25 +6091,36 @@ namespace LoginShell
                 }
                 if (string.IsNullOrWhiteSpace(collectionUrl) || candidateIndex < 0)
                 {
+                    observation = "scope_invalid";
                     Trace.LogAlways(trace + " event=stop reason=collection_missing");
-                    return new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏范围已失效，请重新读取");
+                    return Complete(new XhsSessionResult("REAUTH_REQUIRED",
+                        "小红书收藏范围已失效，请重新读取", _browserProfile,
+                        observation: observation));
                 }
                 bool hasDirectLink = HasFavoriteDirectAccessUrl(url);
                 if (!hasDirectLink && candidateIndex >= 40)
-                    return new XhsSessionResult("REAUTH_REQUIRED",
+                {
+                    observation = "scope_invalid";
+                    return Complete(new XhsSessionResult("REAUTH_REQUIRED",
                         "深处笔记缺少直达链接，请重新扫描收藏，或打开笔记后使用导入当前笔记",
-                        _browserProfile, observation: "direct_link_missing");
+                        _browserProfile, observation: observation));
+                }
                 string originalListState = null;
                 if (!hasDirectLink)
                 {
                     int collectionStatusCode = 0;
                     if (!await EnsureFavoriteCollectionAsync(scope, collectionUrl,
                         onHttpStatus: status => collectionStatusCode = status))
-                        return await FavoriteReadInterventionAsync(httpStatus: collectionStatusCode)
-                            ?? new XhsSessionResult("REAUTH_REQUIRED", "小红书收藏列表未能打开");
+                    {
+                        XhsSessionResult blocked = await FavoriteReadInterventionAsync(httpStatus: collectionStatusCode);
+                        return Complete(blocked ?? new XhsSessionResult("REAUTH_REQUIRED",
+                            "小红书收藏列表未能打开", _browserProfile,
+                            observation: "collection_unavailable"));
+                    }
                     originalListState = await CaptureFavoriteListStateAsync();
                 }
                 string listState = null;
+                (string ListState, bool? CardFound) cardSearch = (null, null);
                 XhsNoteDetail note = null;
                 string detailObservation = "detail_not_observed";
                 bool directLinkAttempted = false;
@@ -5775,21 +6130,40 @@ namespace LoginShell
                     int statusCode = 0;
                     Trace.LogAlways(trace + " event=open method=direct_link");
                     bool navigated = await NavigateAndWaitAsync(url, pollLoginWall: true,
-                        onHttpStatus: status => statusCode = status);
-                    if (statusCode == 401 || statusCode == 403 || await IsLoginWallAsync())
-                    {
-                        return new XhsSessionResult("LOGIN_REQUIRED", "请在小红书窗口登录后继续",
-                            _browserProfile, observation: "login_required");
-                    }
+                        onHttpStatus: status =>
+                        {
+                            statusCode = status;
+                            if (status > 0) targetHttpStatus = status;
+                        });
+                    bool targetRouteMatches = Uri.TryCreate(_core.Source, UriKind.Absolute, out Uri failedTarget)
+                        && TryGetXhsNoteRoute(failedTarget, out _, out string failedTargetId)
+                        && string.Equals(failedTargetId, noteId, StringComparison.Ordinal);
+                    if (statusCode == 401 || statusCode == 403 && !targetRouteMatches || await IsLoginWallAsync())
+                        return Complete(new XhsSessionResult("LOGIN_REQUIRED",
+                            "请在小红书窗口登录后继续", _browserProfile,
+                            observation: "login_required"));
                     if (await HasVisibleRiskChallengeAsync())
-                    {
-                        return new XhsSessionResult("VERIFY_REQUIRED", "请在小红书窗口完成验证后继续",
-                            _browserProfile, observation: "verification_required");
-                    }
+                        return Complete(new XhsSessionResult("VERIFY_REQUIRED",
+                            "请在小红书窗口完成验证后继续", _browserProfile,
+                            observation: "verification_required"));
                     if (_riskControlled || statusCode == 412 || statusCode == 429)
+                        return Complete(new XhsSessionResult("PLATFORM_LIMIT",
+                            "小红书暂时限制读取，请稍后重试", _browserProfile,
+                            observation: "platform_limit"));
+                    if ((statusCode == 403 || statusCode == 404) && targetRouteMatches)
                     {
-                        return new XhsSessionResult("PLATFORM_LIMIT", "小红书暂时限制读取，请稍后重试",
-                            _browserProfile, observation: "platform_limit");
+                        bool targetRestored = await RestoreFavoriteListAsync(scope, collectionUrl, originalListState);
+                        if (!targetRestored) lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
+                        return Complete(new XhsSessionResult(
+                            targetRestored ? "INACCESSIBLE" : "REAUTH_REQUIRED",
+                            targetRestored
+                                ? statusCode == 403 ? "目标笔记当前不可访问" : "目标笔记不存在"
+                                : "目标笔记不可访问，且收藏列表恢复失败",
+                            _browserProfile,
+                            collectionRestored: targetRestored,
+                            observation: targetRestored
+                                ? statusCode == 403 ? "target_forbidden" : "target_not_found"
+                                : "list_restore_failed"));
                     }
                     if (navigated && TryGetXhsNoteRoute(new Uri(_core.Source), out _, out string openedNoteId)
                         && string.Equals(openedNoteId, noteId, StringComparison.Ordinal))
@@ -5797,12 +6171,29 @@ namespace LoginShell
                         for (int attempt = 0; attempt < 10 && note == null; attempt++)
                         {
                             await Task.Delay(600);
-                            (XhsNoteDetail Note, string Observation) read =
-                                await ReadNoteFromPageAsync(noteId, url, trace);
+                            var read = await ReadNoteFromPageAsync(noteId, url, trace);
                             note = read.Note;
                             detailObservation = read.Observation;
+                            observation = read.Observation;
+                            titlePresent = read.TitlePresent;
+                            bodyPresent = read.BodyPresent;
+                            imagesPresent = read.ImagesPresent;
+                            videoPresent = read.VideoPresent;
+                            if (read.Observation == "app_only" || read.Observation == "target_deleted")
+                            {
+                                bool detailRestored = await RestoreFavoriteListAsync(scope, collectionUrl, originalListState);
+                                if (!detailRestored) lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
+                                return Complete(new XhsSessionResult(
+                                    detailRestored ? "INACCESSIBLE" : "REAUTH_REQUIRED",
+                                    detailRestored
+                                        ? read.Observation == "app_only" ? "该笔记仅限小红书 App 查看" : "目标笔记已删除"
+                                        : "目标笔记不可访问，且收藏列表恢复失败",
+                                    _browserProfile,
+                                    collectionRestored: detailRestored,
+                                    observation: detailRestored ? read.Observation : "list_restore_failed"));
+                            }
                             XhsSessionResult blocked = await FavoriteReadInterventionAsync(detailObservation);
-                            if (blocked != null) return blocked;
+                            if (blocked != null) return Complete(blocked);
                         }
                     }
                     if (note != null)
@@ -5816,28 +6207,32 @@ namespace LoginShell
                         return new XhsSessionResult("CONNECTED", "小红书笔记已读取", _browserProfile,
                             note: note);
                     }
-                    if (note == null)
+                    if (candidateIndex >= 40)
                     {
-                        if (candidateIndex >= 40)
-                        {
-                            lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
-                            return new XhsSessionResult("REAUTH_REQUIRED",
-                                "深处笔记未能直达，请重新扫描收藏后重试", _browserProfile,
-                                observation: "direct_link_unobserved");
-                        }
-                        int collectionStatusCode = 0;
-                        if (!await EnsureFavoriteCollectionAsync(scope, collectionUrl,
-                            onHttpStatus: status => collectionStatusCode = status))
-                            return await FavoriteReadInterventionAsync(httpStatus: collectionStatusCode)
-                                ?? new XhsSessionResult("REAUTH_REQUIRED", "笔记直达失败且收藏列表未能打开",
-                                _browserProfile, observation: "direct_link_unobserved");
-                        originalListState = await CaptureFavoriteListStateAsync();
-                        listState = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
+                        lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
+                        bool bodyEmpty = detailObservation == "body_empty";
+                        return Complete(new XhsSessionResult("REAUTH_REQUIRED",
+                            bodyEmpty ? "深处笔记未读到正文，请重新扫描收藏后重试"
+                                : "深处笔记未能直达，请重新扫描收藏后重试", _browserProfile,
+                            observation: bodyEmpty ? "body_empty" : "direct_link_unobserved"));
                     }
+                    int collectionStatusCode = 0;
+                    if (!await EnsureFavoriteCollectionAsync(scope, collectionUrl,
+                        onHttpStatus: status => collectionStatusCode = status))
+                    {
+                        XhsSessionResult blocked = await FavoriteReadInterventionAsync(httpStatus: collectionStatusCode);
+                        return Complete(blocked ?? new XhsSessionResult("REAUTH_REQUIRED",
+                            "笔记直达失败且收藏列表未能打开", _browserProfile,
+                            observation: "direct_link_unobserved"));
+                    }
+                    originalListState = await CaptureFavoriteListStateAsync();
+                    cardSearch = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
+                    listState = cardSearch.ListState;
                 }
                 else if (candidateIndex < 40)
                 {
-                    listState = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
+                    cardSearch = await OpenFavoriteNoteAsync(noteId, resetToStart, trace);
+                    listState = cardSearch.ListState;
                 }
                 Trace.LogAlways(trace + " event=open method="
                     + (directLinkAttempted ? "direct_link" : "native_card")
@@ -5845,28 +6240,35 @@ namespace LoginShell
                 if (string.IsNullOrWhiteSpace(listState))
                 {
                     XhsSessionResult blocked = await FavoriteReadInterventionAsync();
-                    if (blocked != null) return blocked;
+                    if (blocked != null) return Complete(blocked);
                     lock (_favoriteScanLock) _favoriteReadCandidateIndex = -1;
                     bool listRestored = await RestoreFavoriteListAsync(scope, collectionUrl, originalListState);
+                    bool confirmedCardNotFound = cardSearch.CardFound == false;
+                    bool useCardNotFound = confirmedCardNotFound && listRestored;
+                    observation = useCardNotFound ? "card_not_found"
+                        : !listRestored ? "list_restore_failed" : "note_open_failed";
                     Trace.LogAlways(trace + " event=restore ok=" + listRestored);
-                    if (!listRestored)
-                    {
-                        Trace.LogAlways(trace + " event=stop reason=card_not_found collection_restored=False");
-                        return new XhsSessionResult("REAUTH_REQUIRED", "当前收藏列表中未找到笔记卡片；收藏列表恢复失败",
-                            _browserProfile, collectionRestored: listRestored);
-                    }
-                    Trace.LogAlways(trace + " event=stop reason=card_not_found collection_restored=True");
-                    return new XhsSessionResult("REAUTH_REQUIRED", "当前收藏列表中未找到该笔记卡片",
-                        _browserProfile, collectionRestored: listRestored);
+                    Trace.LogAlways(trace + " event=stop reason=" + observation);
+                    string message = useCardNotFound
+                        ? "当前收藏列表中未找到该笔记卡片"
+                        : !listRestored ? "收藏列表恢复失败，笔记卡片未能打开" : "已找到笔记卡片，但未能打开目标笔记";
+                    return Complete(new XhsSessionResult("REAUTH_REQUIRED", message,
+                        _browserProfile, collectionRestored: listRestored, observation: observation));
                 }
                 for (int attempt = 0; attempt < 10 && note == null; attempt++)
                 {
                     await Task.Delay(600);
-                    (XhsNoteDetail Note, string Observation) read = await ReadNoteFromPageAsync(noteId, url, trace);
+                    var read = await ReadNoteFromPageAsync(
+                        noteId, url, trace, targetCardVerified: cardSearch.CardFound == true);
                     note = read.Note;
                     detailObservation = read.Observation;
+                    observation = read.Observation;
+                    titlePresent = read.TitlePresent;
+                    bodyPresent = read.BodyPresent;
+                    imagesPresent = read.ImagesPresent;
+                    videoPresent = read.VideoPresent;
                     XhsSessionResult blocked = await FavoriteReadInterventionAsync(detailObservation);
-                    if (blocked != null) return blocked;
+                    if (blocked != null) return Complete(blocked);
                 }
                 bool restored = await RestoreFavoriteListAsync(scope, collectionUrl, listState);
                 Trace.LogAlways(trace + " event=restore ok=" + restored);
@@ -5876,12 +6278,18 @@ namespace LoginShell
                 }
                 if (note == null)
                 {
+                    if (restored && (detailObservation == "app_only" || detailObservation == "target_deleted"))
+                    {
+                        return Complete(new XhsSessionResult("INACCESSIBLE",
+                            detailObservation == "app_only" ? "该笔记仅限小红书 App 查看" : "目标笔记已删除",
+                            _browserProfile, collectionRestored: true, observation: detailObservation));
+                    }
                     string message = "没有读到目标笔记正文";
                     if (!restored) message += "；收藏列表恢复失败";
                     Trace.LogAlways(trace + " event=stop reason=" + detailObservation
                         + " collection_restored=" + restored);
-                    return new XhsSessionResult("REAUTH_REQUIRED", message, _browserProfile,
-                        collectionRestored: restored, observation: detailObservation);
+                    return Complete(new XhsSessionResult("REAUTH_REQUIRED", message, _browserProfile,
+                        collectionRestored: restored, observation: detailObservation));
                 }
                 if (restored)
                 {
@@ -5898,9 +6306,20 @@ namespace LoginShell
                 return new XhsSessionResult("CONNECTED", successMessage, _browserProfile,
                     note: note, collectionRestored: restored);
             }
+            catch
+            {
+                if (!summaryLogged)
+                {
+                    Trace.XhsReadFailureSummary(operationId, requestId, "EXCEPTION", observation,
+                        stopwatch.ElapsedMilliseconds, titlePresent, bodyPresent, imagesPresent,
+                        videoPresent, targetHttpStatus);
+                    summaryLogged = true;
+                }
+                throw;
+            }
             finally
             {
-                _checkGate.Release();
+                if (gateAcquired) _checkGate.Release();
             }
         }
 
@@ -5994,12 +6413,13 @@ namespace LoginShell
                 && string.Equals(current.Query, expected.Query, StringComparison.Ordinal);
         }
 
-        private async Task<string> OpenFavoriteNoteAsync(string noteId, bool resetToStart, string trace)
+        private async Task<(string ListState, bool? CardFound)> OpenFavoriteNoteAsync(
+            string noteId, bool resetToStart, string trace)
         {
             int idleRounds = 0;
             for (int attempt = 0; attempt < 8; attempt++)
             {
-                if (await FavoriteReadInterventionAsync() != null) return null;
+                if (await FavoriteReadInterventionAsync() != null) return (null, null);
                 string script = FavoriteNoteActionScript
                     .Replace("/*TARGET_ID*/", JsonSerializer.Serialize(noteId))
                     .Replace("/*RESET*/", resetToStart && attempt == 0 ? "true" : "false");
@@ -6011,7 +6431,7 @@ namespace LoginShell
                     if (root.GetProperty("found").GetBoolean())
                     {
                         string listState = await CaptureFavoriteListStateAsync();
-                        if (string.IsNullOrWhiteSpace(listState)) return null;
+                        if (string.IsNullOrWhiteSpace(listState)) return (null, true);
                         string clickScript = ClickFavoriteNoteScript.Replace("/*TARGET_ID*/", JsonSerializer.Serialize(noteId));
                         string clickEncoded = await _core.ExecuteScriptAsync(clickScript);
                         string clickJson = JsonSerializer.Deserialize<string>(clickEncoded);
@@ -6034,15 +6454,15 @@ namespace LoginShell
                         bool matchedNote = string.Equals(actualNoteId, noteId, StringComparison.Ordinal);
                         Trace.LogAlways(trace + " event=card_click path_type="
                             + (supportedPath ? pathType : "other") + " note_id=" + Trace.XhsId(actualNoteId));
-                        return clicked && supportedPath && matchedNote ? listState : null;
+                        return (clicked && supportedPath && matchedNote ? listState : null, true);
                     }
                     bool moved = root.GetProperty("moved").GetBoolean();
                     idleRounds = moved ? 0 : idleRounds + 1;
                 }
-                if (idleRounds >= 3) return null;
+                if (idleRounds >= 3) return (null, false);
                 await Task.Delay(idleRounds == 0 ? 500 : 1000);
             }
-            return null;
+            return (null, false);
         }
 
         private async Task<string> CaptureFavoriteListStateAsync()
@@ -6138,7 +6558,14 @@ namespace LoginShell
             }
         }
 
-        private async Task<(XhsNoteDetail Note, string Observation)> ReadNoteFromPageAsync(string noteId, string sourceUrl, string trace)
+        private async Task<(
+            XhsNoteDetail Note,
+            string Observation,
+            bool? TitlePresent,
+            bool? BodyPresent,
+            bool? ImagesPresent,
+            bool? VideoPresent)> ReadNoteFromPageAsync(
+                string noteId, string sourceUrl, string trace, bool targetCardVerified = false)
         {
             try
             {
@@ -6149,6 +6576,7 @@ namespace LoginShell
                 bool bodyVisible = false;
                 bool detailVisible = false;
                 bool phoneQrPrompt = false;
+                bool deletedEvidence = false;
                 using (JsonDocument probe = JsonDocument.Parse(probeEncoded))
                 {
                     JsonElement root = probe.RootElement;
@@ -6169,21 +6597,34 @@ namespace LoginShell
                             && visible.ValueKind == JsonValueKind.True;
                         phoneQrPrompt = root.TryGetProperty("phoneQrPrompt", out JsonElement prompt)
                             && prompt.ValueKind == JsonValueKind.True;
+                        deletedEvidence = root.TryGetProperty("deletedEvidence", out JsonElement deleted)
+                            && deleted.ValueKind == JsonValueKind.True;
                     }
                 }
                 Trace.LogAlways(trace + " event=probe route=" + routeType
                     + " note_id=" + Trace.XhsId(routeId)
                     + " title_visible=" + titleVisible + " body_visible=" + bodyVisible
-                    + " phone_qr_prompt=" + phoneQrPrompt);
+                    + " phone_qr_prompt=" + phoneQrPrompt + " deleted_evidence=" + deletedEvidence);
+                bool routeMatchesTarget = !string.IsNullOrWhiteSpace(routeId)
+                    && string.Equals(routeId, noteId, StringComparison.Ordinal);
+                bool targetIdentityVerified = routeMatchesTarget || targetCardVerified;
+                if (!string.IsNullOrWhiteSpace(routeId) && !routeMatchesTarget)
+                    return (null, "identity_mismatch", null, null, null, null);
                 if (phoneQrPrompt)
                 {
-                    Trace.LogAlways(trace + " event=detail_observation result=phone_qr_prompt");
-                    return (null, "phone_qr_prompt");
+                    string result = targetIdentityVerified ? "app_only" : "phone_qr_prompt";
+                    Trace.LogAlways(trace + " event=detail_observation result=" + result);
+                    return (null, result, null, null, null, null);
+                }
+                if (deletedEvidence && targetIdentityVerified)
+                {
+                    Trace.LogAlways(trace + " event=detail_observation result=target_deleted");
+                    return (null, "target_deleted", null, null, null, null);
                 }
                 if (!detailVisible)
                 {
                     Trace.LogAlways(trace + " event=detail_observation result=not_observed");
-                    return (null, "detail_not_observed");
+                    return (null, "detail_not_observed", null, null, null, null);
                 }
                 Trace.LogAlways(trace + " event=detail_observation result=visible");
                 string script = NoteDetailScript.Replace("/*TARGET_ID*/", JsonSerializer.Serialize(noteId));
@@ -6194,7 +6635,7 @@ namespace LoginShell
                     json = outer.RootElement.ValueKind == JsonValueKind.String
                         ? outer.RootElement.GetString() : null;
                 }
-                if (string.IsNullOrWhiteSpace(json)) return (null, "detail_error");
+                if (string.IsNullOrWhiteSpace(json)) return (null, "detail_error", null, null, null, null);
                 using (JsonDocument document = JsonDocument.Parse(json))
                 {
                     JsonElement root = document.RootElement;
@@ -6205,9 +6646,9 @@ namespace LoginShell
                     bool bodyPresent = !string.IsNullOrWhiteSpace(text);
                     Trace.LogAlways(trace + " event=detail id_match=" + idMatches
                         + " body_present=" + bodyPresent);
-                    if (!idMatches) return (null, "detail_visible");
+                    if (!idMatches) return (null, "identity_mismatch", null, null, null, null);
                     string title = FirstString(root, "title").Trim();
-                    if (!bodyPresent) return (null, "detail_visible");
+                    bool titleValuePresent = !string.IsNullOrWhiteSpace(title);
                     string cover = string.Empty;
                     var imageUrls = new List<string>();
                     var seenImages = new HashSet<string>(StringComparer.Ordinal);
@@ -6223,6 +6664,18 @@ namespace LoginShell
                             if (seenImages.Add(candidate)) imageUrls.Add(candidate);
                         }
                     }
+                    string video = FirstString(root, "video").Trim();
+                    bool imagesValuePresent = imageUrls.Count > 0;
+                    bool videoValuePresent = Uri.TryCreate(video, UriKind.Absolute, out Uri parsedVideo)
+                        && parsedVideo.Scheme == Uri.UriSchemeHttps;
+                    bool videoNote = root.TryGetProperty("isVideo", out JsonElement isVideo)
+                        && isVideo.ValueKind == JsonValueKind.True;
+                    if (videoNote && !videoValuePresent)
+                        return (null, "video_missing", titleValuePresent, bodyPresent,
+                            imagesValuePresent, false);
+                    if (!bodyPresent && !imagesValuePresent && !videoValuePresent)
+                        return (null, "body_empty", titleValuePresent, false,
+                            imagesValuePresent, videoValuePresent);
                     return (new XhsNoteDetail
                     {
                         NoteId = id,
@@ -6232,14 +6685,16 @@ namespace LoginShell
                         Text = text,
                         ThumbnailUrl = cover,
                         ImageUrls = imageUrls,
-                        VideoUrl = FirstString(root, "video").Trim(),
-                    }, "body_verified");
+                        VideoUrl = videoValuePresent ? video : string.Empty,
+                        MediaType = videoValuePresent ? "video" : imagesValuePresent ? "image" : "article",
+                    }, "body_verified", titleValuePresent, bodyPresent,
+                        imagesValuePresent, videoValuePresent);
                 }
             }
             catch (Exception error)
             {
                 Trace.LogAlways(trace + " event=detail_error type=" + error.GetType().Name);
-                return (null, "detail_error");
+                return (null, "detail_error", null, null, null, null);
             }
         }
 
@@ -7127,10 +7582,11 @@ namespace LoginShell
 
         public async Task<XhsSessionResult> ClearCookiesAndVerifyAsync()
         {
-            await InitializeAsync();
+            await InitializeAsync(openHome: false);
             await _checkGate.WaitAsync();
             try
             {
+                _confirmedUserId = null;
                 IReadOnlyList<CoreWebView2Cookie> cookies =
                     await _core.CookieManager.GetCookiesAsync(null);
                 foreach (CoreWebView2Cookie cookie in cookies)
@@ -7158,16 +7614,18 @@ namespace LoginShell
             }
 
             XhsSessionResult verification = await CheckSessionAsync();
-            if (verification.Status == "NOT_CONNECTED" && verification.SessionInvalidated)
+            if (verification.Status == "CONNECTED")
             {
-                return Result("NOT_CONNECTED", "小红书域 Cookie 已清除并复验会话无效", sessionInvalidated: true);
+                return Result("CONNECTED", "清除 Cookie 后页面仍确认登录，连接记录已保留");
             }
 
+            _confirmedUserId = null;
             return Result(
-                verification.Status == "CONNECTED" ? "CONNECTED" : "REAUTH_REQUIRED",
-                verification.Status == "CONNECTED"
-                    ? "清除 Cookie 后页面仍确认登录，连接记录已保留"
-                    : "清除 Cookie 后无法确认会话已失效，连接记录已保留");
+                "NOT_CONNECTED",
+                verification.Status == "NOT_CONNECTED" && verification.SessionInvalidated
+                    ? "小红书域 Cookie 已清除并复验会话无效"
+                    : "小红书本地登录 Cookie 已清除",
+                sessionInvalidated: true);
         }
 
         public void CloseForShutdown()
@@ -7178,8 +7636,12 @@ namespace LoginShell
 
         private void OnFormClosing(object sender, FormClosingEventArgs args)
         {
-            if (_shuttingDown)
+            if (_shuttingDown || args.CloseReason == CloseReason.FormOwnerClosing)
             {
+                if (!string.IsNullOrWhiteSpace(_activeTaskRunId))
+                {
+                    CancelFavoritesScan(_activeTaskRunId);
+                }
                 return;
             }
 
@@ -7210,6 +7672,10 @@ namespace LoginShell
             string message,
             bool sessionInvalidated = false)
         {
+            if (status == "NOT_CONNECTED" || status == "EXPIRED")
+            {
+                _confirmedUserId = null;
+            }
             if (status == "NOT_CONNECTED")
             {
                 _taskPhase = "needs_login";
@@ -7263,7 +7729,23 @@ namespace LoginShell
                 return;
             }
 
-            _currentNoteUrl = IsSupportedNoteUrl(_core.Source) ? _core.Source : null;
+            string nextNoteUrl = IsSupportedNoteUrl(_core.Source) ? _core.Source : null;
+            if (!string.Equals(_currentNoteUrl, nextNoteUrl, StringComparison.Ordinal))
+            {
+                foreach (KeyValuePair<string, string> pending in _pendingShellActions.ToArray())
+                {
+                    if (string.Equals(pending.Value, nextNoteUrl, StringComparison.Ordinal)) continue;
+                    _pendingShellActions.Remove(pending.Key);
+                    ShellActionRequested?.Invoke(new XhsShellActionRequest
+                    {
+                        Action = "invalidate_import_current_note",
+                        RequestId = pending.Key,
+                        Url = pending.Value,
+                        Message = "笔记页面已变化",
+                    });
+                }
+            }
+            _currentNoteUrl = nextNoteUrl;
             _pageStatus.Text = _currentNoteUrl == null ? "点开笔记后可复制链接或导入" : "已识别当前笔记";
             _pageStatusDot.BackColor = _currentNoteUrl == null
                 ? Color.FromArgb(154, 161, 171) : Color.FromArgb(47, 176, 111);
@@ -7292,7 +7774,7 @@ namespace LoginShell
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
-        private void ImportCurrentNote(object sender, EventArgs args)
+        private async void ImportCurrentNote(object sender, EventArgs args)
         {
             if (string.IsNullOrWhiteSpace(_currentNoteUrl) || !IsSupportedNoteUrl(_currentNoteUrl))
             {
@@ -7301,17 +7783,40 @@ namespace LoginShell
             }
 
             string requestId = Guid.NewGuid().ToString("N");
-            _pendingShellActions[requestId] = _currentNoteUrl;
+            string noteUrl = _currentNoteUrl;
+            _pendingShellActions[requestId] = noteUrl;
             _fillLink.Enabled = false;
             _fillLink.Text = "正在提交…";
-            ShellActionRequested?.Invoke(new XhsShellActionRequest
+            try
             {
-                Action = "import_current_note",
-                RequestId = requestId,
-                TaskId = _activeTaskId,
-                RunId = _activeTaskRunId,
-                Url = _currentNoteUrl,
-            });
+                XhsSessionResult read = await ReadNoteLinkAsync(
+                    requestId, requestId, noteUrl, currentPage: true);
+                if (!_pendingShellActions.TryGetValue(requestId, out string pendingUrl)) return;
+                if (!string.Equals(pendingUrl, noteUrl, StringComparison.Ordinal)
+                    || !string.Equals(_core.Source, noteUrl, StringComparison.Ordinal))
+                {
+                    UpdateCurrentPageActions();
+                    return;
+                }
+                if (read.Status != "CONNECTED" || read.Note == null)
+                {
+                    HandleShellActionResult(requestId, false, read.Message);
+                    return;
+                }
+                ShellActionRequested?.Invoke(new XhsShellActionRequest
+                {
+                    Action = "import_current_note",
+                    RequestId = requestId,
+                    TaskId = _activeTaskId,
+                    RunId = _activeTaskRunId,
+                    Url = noteUrl,
+                    MediaType = read.Note.MediaType,
+                });
+            }
+            catch (Exception error)
+            {
+                HandleShellActionResult(requestId, false, error.Message);
+            }
         }
 
         public void HandleShellActionResult(string requestId, bool success, string message)
@@ -7400,6 +7905,10 @@ namespace LoginShell
                     SessionInvalidated = result.SessionInvalidated,
                     BrowserProfile = result.BrowserProfile,
                 });
+                if (result.Status == "CONNECTED")
+                {
+                    SessionConfirmed?.Invoke(this, result);
+                }
                 if (!string.IsNullOrWhiteSpace(_activeTaskId))
                 {
                     TaskStateChanged?.Invoke(CurrentTaskState());
@@ -7745,7 +8254,17 @@ namespace LoginShell
                         {
                             if (isUserMe)
                             {
-                                _userMeWaiter?.TrySetResult(ParseUserMe(status, document.RootElement));
+                                UserMeEvidence userEvidence = ParseUserMe(status, document.RootElement);
+                                _userMeWaiter?.TrySetResult(userEvidence);
+                                if (userEvidence.IsAnonymous)
+                                {
+                                    _confirmedUserId = null;
+                                }
+                                else if (userEvidence.HasUserId)
+                                {
+                                    _confirmedUserId = userEvidence.UserId;
+                                    NotifyPassiveSessionConfirmedAsync(userEvidence.UserId);
+                                }
                             }
                             else
                             {
@@ -7801,12 +8320,69 @@ namespace LoginShell
                 && string.Equals(_favoriteScanRequestId, requestId, StringComparison.Ordinal);
         }
 
+        private async void NotifyPassiveSessionConfirmedAsync(string userId)
+        {
+            try
+            {
+                await Task.Delay(350);
+                if (IsDisposed || _shuttingDown || !string.Equals(_confirmedUserId, userId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                if (await IsLoginWallAsync())
+                {
+                    _confirmedUserId = null;
+                    return;
+                }
+                if (await HasVisibleRiskChallengeAsync())
+                {
+                    return;
+                }
+                if (IsDisposed || _shuttingDown || !string.Equals(_confirmedUserId, userId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                SessionConfirmed?.Invoke(
+                    this,
+                    new XhsSessionResult("CONNECTED", "小红书登录已通过账号响应确认", _browserProfile));
+            }
+            catch
+            {
+            }
+        }
+
         private static UserMeEvidence ParseUserMe(int status, JsonElement root)
         {
+            if (status == 401 || status == 403)
+            {
+                return new UserMeEvidence { HasUserId = false, IsAnonymous = true, UserId = string.Empty };
+            }
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("code", out JsonElement codeEl) && codeEl.ValueKind == JsonValueKind.Number
+                    && codeEl.TryGetInt32(out int code) && code != 0)
+                {
+                    return new UserMeEvidence { HasUserId = false, IsAnonymous = code == -101, UserId = string.Empty };
+                }
+                if (root.TryGetProperty("success", out JsonElement successEl) && successEl.ValueKind == JsonValueKind.False)
+                {
+                    return new UserMeEvidence { HasUserId = false, IsAnonymous = false, UserId = string.Empty };
+                }
+            }
+
             JsonElement data;
             JsonElement userIdElement = default(JsonElement);
             string userId = string.Empty;
             bool hasData = root.TryGetProperty("data", out data);
+            bool isGuest = hasData
+                && data.ValueKind == JsonValueKind.Object
+                && data.TryGetProperty("guest", out JsonElement guestElement)
+                && guestElement.ValueKind == JsonValueKind.True;
+            if (isGuest)
+            {
+                return new UserMeEvidence { HasUserId = false, IsAnonymous = true, UserId = string.Empty };
+            }
+
             bool hasUserId = hasData
                 && data.ValueKind == JsonValueKind.Object
                 && data.TryGetProperty("user_id", out userIdElement)
@@ -7819,7 +8395,7 @@ namespace LoginShell
             return new UserMeEvidence
             {
                 HasUserId = status == 200 && hasUserId && !string.IsNullOrWhiteSpace(userId),
-                IsAnonymous = status == 401 || status == 403,
+                IsAnonymous = false,
                 UserId = userId,
             };
         }

@@ -33,8 +33,9 @@ ALLOWED_USAGE_COUNTER_KEYS: frozenset[str] = frozenset({
     "reuse_ask_citation_open",
     # 3. 隔日检索找回
     "lib_search_count",
-    "lib_filter_folder_count",
+    "lib_filter_domain_count",
     "lib_filter_tag_count",
+    "lib_filter_purpose_count",
     "lib_filter_platform_icon_count",
     "lib_filter_4d_count",
     "find_to_open_cross_day_count",
@@ -45,8 +46,7 @@ ALLOWED_USAGE_COUNTER_KEYS: frozenset[str] = frozenset({
     "ask_queries_total",
     "ask_followup_queries",
     "ask_scope_all_count",
-    "ask_scope_folder_count",
-    "ask_scope_tag_count",
+    "ask_scope_filtered_count",
     "ask_scope_items_count",
     # 功能使用热度
     "intake_single_link_submit",
@@ -97,6 +97,7 @@ _MAX_SEEN_EXPERIENCE_IDS = 2000
 _HISTOGRAM_BUCKETS = ("0次(未读)", "1次", "2-3次", "4-5次", "6次以上")
 _SAFE_ID_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_REUSE_HASH_FIELDS = ("reused_distinct_content_hashes", "reused_first_14d_content_hashes")
 _TELEMETRY_LOCK = Lock()
 
 
@@ -106,6 +107,7 @@ def _default_state() -> dict[str, Any]:
         "active_dates": [],
         "counters": {},
         "reused_distinct_content_hashes": [],
+        "reused_first_14d_content_hashes": [],
         "content_open_counts": {},
         "ai_ask_first_enabled_at": None,
         "experience_first_recorded_at": None,
@@ -125,6 +127,13 @@ def _content_short_hash(content_id: str | None) -> str:
     if not cleaned:
         return ""
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:8]
+
+
+def _parse_recorded_date(value: str | None) -> date | None:
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        return None
 
 
 def _normalize_state(raw: str | None) -> dict[str, Any]:
@@ -162,15 +171,13 @@ def _normalize_state(raw: str | None) -> dict[str, Any]:
             )
         }
 
-    reused = parsed.get("reused_distinct_content_hashes")
-    if isinstance(reused, list):
-        seen: list[str] = []
-        seen_set: set[str] = set()
-        for item in reused:
-            if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{8}", item) and item not in seen_set:
-                seen.append(item)
-                seen_set.add(item)
-        state["reused_distinct_content_hashes"] = seen[-MAX_REUSED_CONTENT_HASHES:]
+    for field in _REUSE_HASH_FIELDS:
+        reused = parsed.get(field)
+        if isinstance(reused, list):
+            valid_hashes = dict.fromkeys(
+                item for item in reused if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{8}", item)
+            )
+            state[field] = list(valid_hashes)[-MAX_REUSED_CONTENT_HASHES:]
 
     if isinstance(parsed.get("ai_ask_first_enabled_at"), str):
         state["ai_ask_first_enabled_at"] = parsed["ai_ask_first_enabled_at"]
@@ -247,7 +254,8 @@ def record_usage_telemetry(
 
     validated = validate_counter_deltas(counters)
     current_time = now or datetime.now(UTC)
-    today_str = _local_date(current_time).isoformat()
+    today = _local_date(current_time)
+    today_str = today.isoformat()
 
     opened_hash = _content_short_hash(content_opened_id)
     opened_exists = False
@@ -288,11 +296,16 @@ def record_usage_telemetry(
                     )
 
         if reused_content_id and reused_hash and reused_exists and reused_cross_day:
-            reused_hashes: list[str] = state["reused_distinct_content_hashes"]
-            if reused_hash not in reused_hashes:
-                reused_hashes.append(reused_hash)
-                if len(reused_hashes) > MAX_REUSED_CONTENT_HASHES:
-                    state["reused_distinct_content_hashes"] = reused_hashes[-MAX_REUSED_CONTENT_HASHES:]
+            start_date = _parse_recorded_date(state["first_recorded_date"])
+            fields = ("reused_distinct_content_hashes",)
+            if start_date is not None and 0 <= (today - start_date).days < 14:
+                fields = _REUSE_HASH_FIELDS
+            for field in fields:
+                reused_hashes: list[str] = state[field]
+                if reused_hash not in reused_hashes:
+                    reused_hashes.append(reused_hash)
+                    if len(reused_hashes) > MAX_REUSED_CONTENT_HASHES:
+                        del reused_hashes[0]
 
         store.set_setting(
             USAGE_TELEMETRY_SETTING_KEY,
@@ -364,7 +377,10 @@ def _archived_snapshot_metrics(store, first_recorded_date: str | None) -> dict[s
     )
     with store.session_factory() as session:
         archived_rows = session.execute(
-            select(ContentRow.id, ContentRow.platform, ContentRow.kind, ContentRow.created_at).where(
+            select(
+                ContentRow.id, ContentRow.platform, ContentRow.kind, ContentRow.created_at,
+                ContentRow.acquisition_method,
+            ).where(
                 ContentRow.deleted_at.is_(None),
                 completed_job_exists,
             )
@@ -377,23 +393,26 @@ def _archived_snapshot_metrics(store, first_recorded_date: str | None) -> dict[s
             .having(func.count(SummaryVersionRow.id) >= 2)
         ).scalars().all()
 
-    by_platform = Counter(str(row.platform) for row in archived_rows)
+    external_rows = [row for row in archived_rows if row.acquisition_method != "ai_authored"]
+    by_platform = Counter(str(row.platform) for row in external_rows)
     by_kind = Counter(str(row.kind) for row in archived_rows)
     archived_hashes = {_content_short_hash(row.id) for row in archived_rows if row.id}
 
-    first_7d_archived_count = 0
-    if first_recorded_date and _DATE_RE.match(first_recorded_date):
-        start_date = date.fromisoformat(first_recorded_date)
-        for row in archived_rows:
+    first_7d_by_platform: Counter[str] = Counter()
+    start_date = _parse_recorded_date(first_recorded_date)
+    if start_date is not None:
+        for row in external_rows:
             delta_days = (_local_date(row.created_at) - start_date).days
             if 0 <= delta_days < 7:
-                first_7d_archived_count += 1
+                first_7d_by_platform[str(row.platform)] += 1
 
     return {
         "archived_total_count": len(archived_rows),
         "archived_by_platform": dict(sorted(by_platform.items())),
         "archived_by_kind": dict(sorted(by_kind.items())),
-        "first_7d_archived_count": first_7d_archived_count,
+        "first_7d_archived_count": sum(first_7d_by_platform.values()),
+        "first_7d_archived_by_platform": dict(sorted(first_7d_by_platform.items())),
+        "ai_authored_archived_count": len(archived_rows) - len(external_rows),
         "multi_version_content_count": len(multi_version_rows),
         "archived_hashes": archived_hashes,
     }
@@ -436,7 +455,9 @@ def build_usage_report(store, *, app_version: str | None = None) -> dict[str, An
     snapshot = _archived_snapshot_metrics(store, state["first_recorded_date"])
     archived_by_platform = snapshot["archived_by_platform"]
     first_7d = snapshot["first_7d_archived_count"]
+    first_7d_by_platform = snapshot["first_7d_archived_by_platform"]
     reused_count = len(state["reused_distinct_content_hashes"])
+    first_14d_reused_count = len(state["reused_first_14d_content_hashes"])
     reuse_actions_total = (
         c("reuse_copy_markdown")
         + c("reuse_export_file")
@@ -468,6 +489,8 @@ def build_usage_report(store, *, app_version: str | None = None) -> dict[str, An
         "north_star": {
             "north_star_achieved": reused_count >= 1,
             "reused_distinct_content_count": reused_count,
+            "first_14d_reused_distinct_content_count": first_14d_reused_count,
+            "first_14d_reuse_signal_achieved": first_14d_reused_count >= 1,
             "content_open_total": c("content_open_total"),
             "content_open_cross_day": c("content_open_cross_day"),
             "reuse_copy_markdown": c("reuse_copy_markdown"),
@@ -478,8 +501,11 @@ def build_usage_report(store, *, app_version: str | None = None) -> dict[str, An
         },
         "process_metrics": {
             "seven_day_multisource": {
-                "seven_day_multisource_achieved": first_7d >= 3 and len(archived_by_platform) >= 2,
+                "seven_day_multisource_achieved": first_7d >= 3 and len(first_7d_by_platform) >= 2,
                 "first_7d_archived_count": first_7d,
+                "first_7d_distinct_platform_count": len(first_7d_by_platform),
+                "first_7d_archived_by_platform": first_7d_by_platform,
+                "ai_authored_archived_count": snapshot["ai_authored_archived_count"],
                 "archived_total_count": snapshot["archived_total_count"],
                 "distinct_platform_count": len(archived_by_platform),
                 "archived_by_platform": archived_by_platform,
@@ -487,8 +513,9 @@ def build_usage_report(store, *, app_version: str | None = None) -> dict[str, An
             },
             "cross_day_retrieval": {
                 "lib_search_count": c("lib_search_count"),
-                "lib_filter_folder_count": c("lib_filter_folder_count"),
+                "lib_filter_domain_count": c("lib_filter_domain_count"),
                 "lib_filter_tag_count": c("lib_filter_tag_count"),
+                "lib_filter_purpose_count": c("lib_filter_purpose_count"),
                 "lib_filter_platform_icon_count": c("lib_filter_platform_icon_count"),
                 "lib_filter_4d_count": c("lib_filter_4d_count"),
                 "find_to_open_cross_day_count": c("find_to_open_cross_day_count"),
@@ -502,8 +529,7 @@ def build_usage_report(store, *, app_version: str | None = None) -> dict[str, An
                 "ask_queries_total": c("ask_queries_total"),
                 "ask_followup_queries": c("ask_followup_queries"),
                 "ask_scope_all_count": c("ask_scope_all_count"),
-                "ask_scope_folder_count": c("ask_scope_folder_count"),
-                "ask_scope_tag_count": c("ask_scope_tag_count"),
+                "ask_scope_filtered_count": c("ask_scope_filtered_count"),
                 "ask_scope_items_count": c("ask_scope_items_count"),
                 "reuse_ask_citation_open": c("reuse_ask_citation_open"),
             },
@@ -600,6 +626,11 @@ def format_usage_overview_text(report: dict[str, Any]) -> str:
         "",
         "【1. 北极星与核心过程指标】",
         f"- 北极星达标（隔日有效复用 >= 1 篇）：{'是' if north['north_star_achieved'] else '否'}（独立复用 {north['reused_distinct_content_count']} 篇）",
+        (
+            "- 首14日跨日复用行为信号（不单独等同于真实任务价值达成）："
+            f"{'是' if north['first_14d_reuse_signal_achieved'] else '否'}"
+            f"（独立复用 {north['first_14d_reused_distinct_content_count']} 篇）"
+        ),
         f"- 详情打开：总计 {north['content_open_total']} 次 / 隔日打开 {north['content_open_cross_day']} 次",
         (
             f"- 有效复用动作：总计 {north['reuse_actions_total']} 次"
@@ -614,8 +645,9 @@ def format_usage_overview_text(report: dict[str, Any]) -> str:
         f"  · 平台分布：{platforms_text}",
         f"  · 形态分布：{kinds_text}",
         (
-            f"- 隔日检索找回：搜索 {retrieval['lib_search_count']} / 收藏夹筛选 {retrieval['lib_filter_folder_count']}"
-            f" / 标签筛选 {retrieval['lib_filter_tag_count']} / 平台图标筛选 {retrieval['lib_filter_platform_icon_count']}"
+            f"- 隔日检索找回：搜索 {retrieval['lib_search_count']} / 领域筛选 {retrieval['lib_filter_domain_count']}"
+            f" / 标签筛选 {retrieval['lib_filter_tag_count']} / 用处筛选 {retrieval['lib_filter_purpose_count']}"
+            f" / 平台图标筛选 {retrieval['lib_filter_platform_icon_count']}"
             f" / 四维筛选 {retrieval['lib_filter_4d_count']} / 检索后隔日打开 {retrieval['find_to_open_cross_day_count']}"
         ),
         (
@@ -624,8 +656,8 @@ def format_usage_overview_text(report: dict[str, Any]) -> str:
         ),
         (
             f"- AI 问答有依据完成：提问 {ask['ask_queries_total']}（其中追问 {ask['ask_followup_queries']}）"
-            f" / 范围[全库 {ask['ask_scope_all_count']} | 收藏夹 {ask['ask_scope_folder_count']}"
-            f" | 标签 {ask['ask_scope_tag_count']} | 逐条 {ask['ask_scope_items_count']}]"
+            f" / 范围[全库 {ask['ask_scope_all_count']} | 分组筛选 {ask['ask_scope_filtered_count']}"
+            f" | 逐条 {ask['ask_scope_items_count']}]"
             f" / 引用跳转 {ask['reuse_ask_citation_open']}"
         ),
         "",

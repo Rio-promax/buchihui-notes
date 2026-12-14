@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile
+from uuid import uuid4
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from app.archive.purge import STAGING_DIRECTORY
 from app.archive.relocation import RELOCATED_JOB_KEYS, relocate_path
+
+RESTORE_STAGING_DIRECTORY = ".restore-staging"
 
 
 RETENTION_DIRS: dict[str, tuple[str, ...]] = {
@@ -125,7 +129,9 @@ def create_backup(store, archive_root: Path, destination: Path | None = None) ->
             if not path.is_file() or path.is_symlink():
                 continue
             relative = path.relative_to(root)
-            if relative.parts[0] in {".trash", ".checkpoints", "backups", STAGING_DIRECTORY}:
+            if relative.parts[0] in {
+                ".trash", ".checkpoints", "backups", STAGING_DIRECTORY, RESTORE_STAGING_DIRECTORY,
+            }:
                 continue
             archive.write(path, f"archive/{relative.as_posix()}")
             file_count += 1
@@ -156,37 +162,112 @@ def _rewrite_portable_job_paths(snapshot: dict[str, Any], archive_root: Path) ->
                 metadata[key] = moved
 
 
+def cleanup_stale_restore_staging(archive_root: Path) -> int:
+    """Remove abandoned restore staging directories left behind by an interrupted process."""
+    staging_root = archive_root.resolve() / RESTORE_STAGING_DIRECTORY
+    if not staging_root.is_dir():
+        return 0
+    removed = 0
+    for child in list(staging_root.iterdir()):
+        try:
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+            removed += 1
+        except OSError:
+            continue
+    try:
+        if staging_root.is_dir() and not any(staging_root.iterdir()):
+            staging_root.rmdir()
+    except OSError:
+        pass
+    return removed
+
+
 def restore_backup(store, archive_root: Path, backup_path: Path) -> dict[str, Any]:
     root = archive_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
     backup = backup_path.expanduser().resolve()
     if not backup.is_file():
         raise FileNotFoundError(str(backup))
-    with ZipFile(backup) as archive:
-        names = archive.namelist()
-        for name in names:
+
+    try:
+        archive = ZipFile(backup)
+    except BadZipFile as error:
+        raise ValueError("backup_archive_invalid") from error
+
+    with archive:
+        infos = archive.infolist()
+        archive_entries: list[tuple[Any, Path, Path]] = []
+        total_uncompressed_bytes = 0
+        for info in infos:
+            name = info.filename
             path = Path(name)
             if path.is_absolute() or ".." in path.parts:
                 raise ValueError("backup_path_invalid")
-        try:
-            snapshot = json.loads(archive.read("snapshot.json"))
-        except (KeyError, json.JSONDecodeError) as error:
-            raise ValueError("backup_snapshot_invalid") from error
-        _rewrite_portable_job_paths(snapshot, root)
-        restored = store.restore_snapshot(snapshot)
-        archive_count = 0
-        for name in names:
             if not name.startswith("archive/") or name.endswith("/"):
                 continue
             relative = Path(name.removeprefix("archive/"))
             target = (root / relative).resolve()
             if root not in target.parents:
                 raise ValueError("backup_path_invalid")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(name) as source, target.open("wb") as destination:
-                shutil.copyfileobj(source, destination)
-            archive_count += 1
+            archive_entries.append((info, relative, target))
+            total_uncompressed_bytes += max(0, int(info.file_size))
+        try:
+            snapshot = json.loads(archive.read("snapshot.json"))
+        except (KeyError, json.JSONDecodeError, BadZipFile) as error:
+            raise ValueError("backup_snapshot_invalid") from error
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("tables"), dict):
+            raise ValueError("backup_snapshot_invalid")
+
+        if total_uncompressed_bytes > 0:
+            free_bytes = shutil.disk_usage(root).free
+            if free_bytes < total_uncompressed_bytes:
+                raise OSError("backup_insufficient_disk_space")
+
+        staging_dir = root / RESTORE_STAGING_DIRECTORY / uuid4().hex[:8]
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
+        staged_pairs: list[tuple[Path, Path, Path]] = []
+        replaced_targets: list[tuple[Path, Path]] = []
+        created_targets: list[Path] = []
+        try:
+            for idx, (info, _relative, target) in enumerate(archive_entries):
+                staged_file = staging_dir / f"s{idx}"
+                with archive.open(info) as source, staged_file.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
+                if staged_file.stat().st_size != info.file_size:
+                    raise ValueError("backup_archive_corrupted")
+                staged_pairs.append((staged_file, staging_dir / f"o{idx}", target))
+
+            for staged_file, original_copy, target in staged_pairs:
+                if target.exists():
+                    shutil.copy2(target, original_copy)
+                    replaced_targets.append((target, original_copy))
+                else:
+                    created_targets.append(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged_file, target)
+
+            _rewrite_portable_job_paths(snapshot, root)
+            restored = store.restore_snapshot(snapshot)
+        except Exception:
+            for target, original_copy in reversed(replaced_targets):
+                if original_copy.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(original_copy, target)
+            for target in reversed(created_targets):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
     return {
         "restored_content_count": int(restored.get("content_items", 0)),
-        "restored_archive_files": archive_count,
+        "restored_archive_files": len(staged_pairs),
         "skipped_secrets": list(snapshot.get("redacted_settings", [])),
     }

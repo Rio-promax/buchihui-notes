@@ -20,6 +20,8 @@ class ArchiveBundle:
     record: Mapping[str, Any]
     summary_markdown: str
     transcript: Mapping[str, Any] | None = None
+    storyboard_manifest: Mapping[str, Any] | None = None
+    storyboard_files: Mapping[str, Path] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,11 +32,10 @@ class ArchivePaths:
     transcript: Path | None
 
 
-# Windows 未开长路径时全路径上限 259 字符（260 含结尾 NUL），本机实测：
-# 目录 229 + 分隔符 + 临时名可写，目录 230 即失败（Errno 2 / WinError 206）。
-# _write_atomic 的临时名最长 ".transcript.json.<8位随机>.tmp"（29），故目录留 225：
-# 225 + 1 + 29 = 255，另留 4 个字符余量给以后可能变长的文件名。
-_MAX_DIRECTORY_PATH_LENGTH = 225
+# Windows 未开长路径时含临时文件的全路径不能超过 259 字符。
+# storyboard/.sheet_01.webp.<8位随机>.tmp 共 38 字符，另加归档目录分隔符预留 39。
+_MAX_DIRECTORY_PATH_LENGTH = 259
+_STORYBOARD_TEMP_PATH_RESERVE = 39
 
 
 def _fitted_name(
@@ -80,14 +81,27 @@ def write_archive(
             "",
             safe_slug(batch_name, fallback="video-batch"),
             "",
-            reserve=1 + len(item_prefix) + len(identity_suffix),
+            reserve=(
+                1
+                + len(item_prefix)
+                + len(identity_suffix)
+                + _STORYBOARD_TEMP_PATH_RESERVE
+            ),
         )
         directory = batch_directory / _fitted_name(
-            batch_directory, item_prefix, title_slug, identity_suffix
+            batch_directory,
+            item_prefix,
+            title_slug,
+            identity_suffix,
+            reserve=_STORYBOARD_TEMP_PATH_RESERVE,
         )
     else:
         directory = year_directory / _fitted_name(
-            year_directory, "", title_slug, identity_suffix
+            year_directory,
+            "",
+            title_slug,
+            identity_suffix,
+            reserve=_STORYBOARD_TEMP_PATH_RESERVE,
         )
     directory.mkdir(parents=True, exist_ok=True)
     _assert_within(root, directory)
@@ -95,18 +109,34 @@ def write_archive(
     index_path = directory / "index.md"
     record_path = directory / "record.json"
     transcript_path: Path | None = None
+    storyboard_paths: list[Path] = []
+    storyboard_manifest_path: Path | None = None
     try:
         _write_text_atomic(index_path, render_markdown(bundle.record, bundle.summary_markdown))
         _write_json_atomic(record_path, bundle.record)
         if bundle.transcript is not None:
             transcript_path = directory / "transcript.json"
             _write_json_atomic(transcript_path, bundle.transcript)
+        if bundle.storyboard_manifest is not None:
+            storyboard_directory = directory / "storyboard"
+            for filename, source_path in (bundle.storyboard_files or {}).items():
+                safe_filename = Path(filename).name
+                if safe_filename != filename or not safe_filename.startswith("sheet_"):
+                    raise ValueError("invalid storyboard filename")
+                target_path = storyboard_directory / safe_filename
+                _assert_within(root, target_path)
+                _write_atomic(target_path, Path(source_path).read_bytes())
+                storyboard_paths.append(target_path)
+            storyboard_manifest_path = directory / "storyboard.json"
+            _write_json_atomic(storyboard_manifest_path, bundle.storyboard_manifest)
     except Exception:
         if cleanup_on_error:
-            index_path.unlink(missing_ok=True)
-            record_path.unlink(missing_ok=True)
-            if transcript_path is not None:
-                transcript_path.unlink(missing_ok=True)
+            for path in [index_path, record_path, transcript_path, *storyboard_paths, storyboard_manifest_path]:
+                if path is not None:
+                    path.unlink(missing_ok=True)
+            storyboard_directory = directory / "storyboard"
+            if storyboard_directory.is_dir():
+                storyboard_directory.rmdir()
             directory.rmdir()
         raise
 

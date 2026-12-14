@@ -32,7 +32,9 @@ def test_frontend_scan_resume_merges_candidates_by_note_id():
 
 def test_frontend_imports_current_note_without_filling_intake():
     assert 'message.action !== "import_current_note"' in UI
-    assert 'startXhsLinkImport([message.url], { currentPage: true })' in UI
+    assert 'startXhsLinkImport([message.url], { currentPage: true, settings })' in UI
+    assert 'await batch.completionPromise' in UI
+    assert 'await requestImportSettings({ showVision: message.media_type === "video" })' in UI
     assert '"read_note_link"' in UI and '"read_note_link"' in SHELL
     assert '"xhs-shell-action-result"' in UI
     assert 'data-intake-tab="link"' in HTML
@@ -79,7 +81,7 @@ def test_xhs_toolbar_fits_actions_and_has_only_one_task_status_line():
 
 
 def test_favorite_modal_elapsed_updates_without_repainting_the_modal():
-    modal_renderer = _section(UI, "function renderAccountImport()", "function closeAccountImport()")
+    modal_renderer = _section(UI, "function renderAccountImport(", "function closeAccountImport(")
     progress_renderer = _section(UI, "function renderAccountImportProgress()", "async function importXhsCandidate")
     assert "elapsed.dataset.xhsElapsed" in modal_renderer
     assert 'data-xhs-elapsed' in progress_renderer
@@ -107,7 +109,7 @@ def test_xhs_shell_and_favorite_entry_save_actual_session_results():
 def test_xhs_window_close_cancels_active_task_instead_of_hiding_or_compacting():
     close_handler = _section(SHELL, "private void OnFormClosing(object sender, FormClosingEventArgs args)", "private XhsSessionResult Result(")
     shell_message_handler = _section(UI, "async function handleXhsShellMessage(event)", "function syncXhsTaskStatus(")
-    modal = _section(UI, "function renderAccountImport()", "function closeAccountImport()")
+    modal = _section(UI, "function renderAccountImport(", "function closeAccountImport(")
     assert 'Action = "cancel_task"' in close_handler
     assert "CancelFavoritesScan(_activeTaskRunId)" in close_handler
     assert "Hide()" not in close_handler

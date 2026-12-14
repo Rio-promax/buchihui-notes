@@ -5,14 +5,13 @@ from app.api.main import create_app
 from app.domain.models import AnalysisSettings, ContentKind, SourcePlatform
 
 
-def _seed_item(store, index: int, *, tag_id: str, folder_id: str):
+def _seed_item(store, index: int, *, tag_id: str):
     content = store.create_content(
         kind=ContentKind.VIDEO,
         title=f"内容 {index}",
         platform=SourcePlatform.BILIBILI,
         canonical_url=f"https://www.bilibili.com/video/BV{index}",
         tag_ids=[tag_id],
-        favorite_folder_ids=[folder_id],
     )
     run, job = store.create_analysis_run(content.id, AnalysisSettings(model="test"))
     return content, run, job
@@ -29,16 +28,17 @@ def _count_statements(store, operation):
     return result, statements
 
 
-def test_history_endpoint_batches_tags_and_folders_for_all_rows(tmp_path):
+def test_history_endpoint_batches_tags_for_all_rows(tmp_path):
     app = create_app(
         "sqlite:///:memory:", archive_root=tmp_path / "archives", skills_root=tmp_path / "skills"
     )
     with TestClient(app) as client:
         store = client.app.state.store
         tag = store.create_tag("阅读")
-        folder = store.create_favorite_folder("待读")
-        for index in range(8):
-            _seed_item(store, index, tag_id=tag.id, folder_id=folder.id)
+        _seed_item(store, 0, tag_id=tag.id)
+        _, single_statements = _count_statements(store, lambda: client.get("/api/v1/history?limit=200"))
+        for index in range(1, 8):
+            _seed_item(store, index, tag_id=tag.id)
 
         payload, statements = _count_statements(
             store, lambda: client.get("/api/v1/history?limit=200")
@@ -49,8 +49,9 @@ def test_history_endpoint_batches_tags_and_folders_for_all_rows(tmp_path):
     assert len(entries) == 8
     assert all(entry["content"]["tag_ids"] == [tag.id] for entry in entries)
     assert all(entry["content"]["tag_names"] == ["阅读"] for entry in entries)
-    assert all(entry["content"]["favorite_folder_ids"] == [folder.id] for entry in entries)
-    assert len(statements) <= 3, "history reads should use one list query and two association queries"
+    assert all("favorite_folder_ids" not in entry["content"] for entry in entries)
+    assert sum("content_tags" in statement for statement in statements) == 1
+    assert len(statements) == len(single_statements), "list, domains and tags must stay batched"
 
 
 def test_jobs_endpoint_batches_run_and_content_lookups(tmp_path):
@@ -60,10 +61,9 @@ def test_jobs_endpoint_batches_run_and_content_lookups(tmp_path):
     with TestClient(app) as client:
         store = client.app.state.store
         tag = store.create_tag("主题")
-        folder = store.create_favorite_folder("收藏")
         expected = []
         for index in range(8):
-            content, _run, job = _seed_item(store, index, tag_id=tag.id, folder_id=folder.id)
+            content, _run, job = _seed_item(store, index, tag_id=tag.id)
             expected.append((job.id, content.id, content.title))
 
         payload, statements = _count_statements(store, lambda: client.get("/api/v1/jobs?limit=200"))
@@ -85,19 +85,15 @@ def test_content_association_batch_chunks_large_id_lists_and_defaults_missing_li
     with TestClient(app) as client:
         store = client.app.state.store
         tag = store.create_tag("读物")
-        folder = store.create_favorite_folder("稍后")
-        content, _run, _job = _seed_item(store, 0, tag_id=tag.id, folder_id=folder.id)
+        content, _run, _job = _seed_item(store, 0, tag_id=tag.id)
         ids = [content.id, *[f"missing-{index}" for index in range(900)]]
 
         associations, statements = _count_statements(store, lambda: store.get_content_associations(ids))
 
     assert len(associations) == len(ids)
     assert associations[content.id] == {
-        "favorite_folder_ids": [folder.id],
         "tag_ids": [tag.id],
         "tag_names": ["读物"],
     }
-    assert associations["missing-899"] == {
-        "favorite_folder_ids": [], "tag_ids": [], "tag_names": []
-    }
-    assert len(statements) == 4, "901 IDs require two bounded queries for each relation type"
+    assert associations["missing-899"] == {"tag_ids": [], "tag_names": []}
+    assert len(statements) == 2, "901 IDs require two bounded tag association queries"

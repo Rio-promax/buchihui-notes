@@ -22,6 +22,9 @@ def test_sqlite_store_enables_foreign_keys() -> None:
 
 def test_create_content_and_isolated_analysis_run() -> None:
     client = TestClient(create_app("sqlite:///:memory:"))
+    client.app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    client.app.state.store.set_setting("summary_api_key", "test-key")
+    client.app.state.store.set_setting("summary_model", "test-model")
     health = client.get("/health")
     assert health.status_code == 200
 
@@ -295,8 +298,9 @@ def test_rag_chunking_samples_reuse_summary_model_and_record_real_boundary_respo
     assert all(item["model"] == "summary-boundary-test" for item in seen)
     assert all(item["max_output_tokens"] == 128 for item in seen)
     assert all(item["max_input_bytes"] == 10000 for item in seen)
-    assert [item["boundary_ends"] for item in result["trace"]] == [[1], [1]]
-    assert all(item["accepted"] is True for item in result["trace"])
+    boundary_calls = [item for item in result["trace"] if "boundary_ends" in item]
+    assert [item["boundary_ends"] for item in boundary_calls] == [[1], [1]]
+    assert all(item["accepted"] is True for item in boundary_calls)
 
 
 def test_new_chunking_profile_skips_automatic_full_backfill(tmp_path, monkeypatch) -> None:
@@ -391,13 +395,12 @@ def test_developer_rag_graph_searches_attributes_and_traverses_relations() -> No
     client.get("/api/v1/ask/catalog")
     store = client.app.state.store
     rag_store = client.app.state.rag_service.rag_store
-    folder = store.create_favorite_folder("Graph 集合")
     user_tag = store.create_tag("Graph 用户标签")
     shared = {
         "kind": ContentKind.VIDEO,
         "platform": SourcePlatform.BILIBILI,
         "author": "关系作者甲",
-        "favorite_folder_ids": [folder.id],
+        "starred": True,
         "tag_ids": [user_tag.id],
     }
     first = store.create_content(title="Graph 种子内容", **shared)
@@ -438,7 +441,7 @@ def test_developer_rag_graph_searches_attributes_and_traverses_relations() -> No
     facet_kinds = {node["kind"] for node in graph["nodes"] if node["kind"] != "content"}
     facet_names = {node["label"] for node in graph["nodes"] if node["kind"] == "detail_tag"}
     assert {first.id, second.id} <= content_ids
-    assert {"favorite_folder", "user_tag", "topic", "detail_tag", "platform", "author", "media_type"} <= facet_kinds
+    assert {"starred", "user_tag", "topic", "detail_tag", "platform", "author", "media_type"} <= facet_kinds
     assert "正式关系标签" in facet_names
     assert "待审核关系标签" not in facet_names
     assert not {"created_at", "start_seconds", "text"} & set(graph)
@@ -461,7 +464,7 @@ def test_developer_rag_graph_searches_attributes_and_traverses_relations() -> No
     assert traversed.status_code == 200
     assert traversed.json()["related_content_ids"] == [second.id]
     assert traversed.json()["page"]["total_count"] == 2
-    assert traversed.json()["relation_coverage"]["favorite_folder"] == {
+    assert traversed.json()["relation_coverage"]["starred"] == {
         "content_count": 2, "content_total": 2,
     }
     traversed_next = client.get("/api/v1/dev/rag/graph", params={
@@ -472,14 +475,14 @@ def test_developer_rag_graph_searches_attributes_and_traverses_relations() -> No
     assert traversed_next["has_more"] is False
 
     relation_page = client.get("/api/v1/dev/rag/graph", params={
-        "facet_id": f"favorite_folder:{folder.id}", "limit": 1,
+        "facet_id": "starred:yes", "limit": 1,
     }).json()
     assert relation_page["page"] == {
         "offset": 0, "limit": 1, "count": 1, "total_count": 2,
         "has_more": True, "truncated": True,
     }
     next_relation_page = client.get("/api/v1/dev/rag/graph", params={
-        "facet_id": f"favorite_folder:{folder.id}", "limit": 1, "offset": 1,
+        "facet_id": "starred:yes", "limit": 1, "offset": 1,
     }).json()
     assert next_relation_page["page"]["count"] == 1
     assert next_relation_page["page"]["total_count"] == 2
@@ -496,6 +499,9 @@ def test_developer_rag_graph_searches_attributes_and_traverses_relations() -> No
 
 def test_cancel_queued_job_and_reject_unknown_content() -> None:
     client = TestClient(create_app("sqlite:///:memory:"))
+    client.app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    client.app.state.store.set_setting("summary_api_key", "test-key")
+    client.app.state.store.set_setting("summary_model", "test-model")
     missing = client.post(
         "/api/v1/contents/missing/analysis-runs",
         json={"model": "test-model"},
@@ -518,6 +524,9 @@ def test_cancel_queued_job_and_reject_unknown_content() -> None:
 def test_pause_and_resume_queued_job() -> None:
 
     client = TestClient(create_app("sqlite:///:memory:"))
+    client.app.state.store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    client.app.state.store.set_setting("summary_api_key", "test-key")
+    client.app.state.store.set_setting("summary_model", "test-model")
     content = client.post(
         "/api/v1/contents",
         json={"kind": "article", "title": "可暂停文章", "platform": "web"},
@@ -537,27 +546,18 @@ def test_pause_and_resume_queued_job() -> None:
     assert resumed.json()["state"] == "queued"
 
 
-def test_summary_prompt_ui_uses_debounced_partial_save_without_prompt_identity_details() -> None:
+def test_summary_prompt_uses_settings_save_without_validating_unchanged_model() -> None:
     client = TestClient(create_app("sqlite:///:memory:"))
-
-    page = client.get("/")
     script = client.get("/ui/app.js").text
+    pane = script.split("function modelPane()")[1].split("function storagePane()")[0]
+    save = script.split('case "settings-save":')[1].split('case "summary-models":')[0]
 
-    assert page.status_code == 200
-    assert 'id="summary-prompt-save-status"' in page.text
-    assert 'id="retry-summary-prompt"' in page.text
-    assert "summaryPromptSaveTimer" in script
-    assert "}, 700);" in script
-    assert "正在保存" in script
-    assert "已保存" in script
-    assert "保存失败" in script
-    assert 'body: JSON.stringify({ summary_prompt: prompt })' in script
-    assert "summary_prompt_version" not in script
-    assert "summary_prompt_hash" not in script
-    form_builder = script.split("function summaryConfigFromForm", 1)[1].split(
-        "function scheduleSummaryPromptSave", 1
-    )[0]
-    assert "summary_prompt" not in form_builder
+    assert 'data-setting-key="summary_prompt"' in pane
+    assert "summary_prompt_editable === false" in pane
+    assert "body.summary_prompt = summaryPrompt.value" in save
+    changed = save.split("const summaryChanged =")[1].split("const summaryIdentity", 1)[0]
+    assert "summaryPrompt" not in changed
+    assert "summary_prompt_version" not in pane and "summary_prompt_hash" not in pane
 
 
 def test_local_asr_catalog_and_separate_engine_config(monkeypatch) -> None:
@@ -604,7 +604,7 @@ def test_local_asr_catalog_and_separate_engine_config(monkeypatch) -> None:
     )
     assert cloud.status_code == 200
 
-    monkeypatch.setattr(main, "local_asr_runtime_available", lambda: True)
+    monkeypatch.setattr(main, "local_asr_runtime_available", lambda _root: True)
     monkeypatch.setattr(main, "is_local_model_ready", lambda _root, model: model == "large-v3")
     local = client.put(
         "/api/v1/settings",

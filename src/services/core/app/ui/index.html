@@ -5,12 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>不吃灰收藏</title>
   <link rel="icon" type="image/png" href="/ui/product-icon.png" />
-  <link rel="stylesheet" href="/ui/style.css?v=tile-tag-clean" />
-  <script defer src="/ui/app.js?v=tile-tag-clean"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=triage-fix-1213" />
+  <script defer src="/ui/library-cover-layout.js?v=cover-clamp-1213"></script>
+  <script defer src="/ui/app.js?v=triage-fix-1213"></script>
 </head>
 <body>
-  <!-- 图标集：5 个导航（含太阳）+ 各页功能图标 -->
+  <!-- 图标集：主导航与各页功能图标 -->
   <svg class="sprite" aria-hidden="true" width="0" height="0" focusable="false">
+    <symbol id="i-rail-ask" viewBox="0 0 24 24"><path d="M5 19v-3H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9l-4 3zM8 8h8M8 12h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-rail-library" viewBox="0 0 24 24"><path d="M3 4v16M7 4v16M11 4v16m4-15 4-1 3 15-4 1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-rail-tasks" viewBox="0 0 24 24"><path d="M3 6l1.3 1.3L6.5 5M3 12l1.3 1.3L6.5 11M3 18l1.3 1.3L6.5 17M10 6h11M10 12h11M10 18h11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-rail-intake" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M3 14v5a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-tray" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 7.5v8m0 0-3-3m3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-list" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 9h8M8 12h8M8 15h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.2C10 4.8 7.6 4.5 4.5 5v13c3.1-.5 5.5-.2 7.5 1.2 2-1.4 4.4-1.7 7.5-1.2V5c-3.1-.5-5.5-.2-7.5 1.2Zm0 0v13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
@@ -18,7 +23,7 @@
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2.7v2.3M12 19v2.3M2.7 12H5M19 12h2.3M5.4 5.4 7 7M17 17l1.6 1.6M18.6 5.4 17 7M7 17l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.7" cy="10.7" r="5.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m14.8 14.8 4.4 4.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
     <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5.5h16l-6.2 7.2v5.2l-3.6 2v-7.2Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
-    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 3.4v2.1M12 18.5v2.1M3.4 12h2.1M18.5 12h2.1M5.9 5.9l1.5 1.5M16.6 16.6l1.5 1.5M18.1 5.9l-1.5 1.5M7.4 16.6l-1.5 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 3.4v2.1M12 18.5v2.1M3.4 12h2.1M18.5 12h2.1M5.9 5.9l1.5 1.5M16.6 16.6l1.5 1.5M18.1 5.9l-1.5 1.5M7.4 16.6l-1.5 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 6.5 9 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M5 8h14M5 12h14M5 16h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M16 8V6.4A2.4 2.4 0 0 0 13.6 4H6.4A2.4 2.4 0 0 0 4 6.4v7.2A2.4 2.4 0 0 0 6.4 16H8" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
@@ -39,17 +44,30 @@
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h7l5 5V20a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20Zm7 0v5h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
     <symbol id="i-library-shelf" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M4.5 18V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v13zm5.5 0V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v13z" fill="var(--group-icon-fill)"/><path d="m15 5 2.6-.8a.8.8 0 0 1 1 .6L22 17l-3.7 1z" fill="var(--group-icon-fill)"/><path d="M6.5 7h.1m5.4 0h.1"/></g></symbol>
     <symbol id="i-folder-round" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="var(--group-icon-fill)"/><path d="M3 12c3-.2 4-1.8 7-1.8s4.5 2 11 1.8V18a1.7 1.7 0 0 1-1.7 1.7H5A2 2 0 0 1 3 18Z" fill="white" stroke="none"/><path d="M3 7a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><circle cx="9.4" cy="15" r="1.6" fill="var(--group-icon-dot)" stroke="none"/><circle cx="14.6" cy="15" r="1.6" fill="var(--group-icon-dot)" stroke="none"/></g></symbol>
-    <symbol id="i-tag-round" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 12.1 12 3.8a2 2 0 0 1 1.4-.6h5.1a2 2 0 0 1 2 2v5.1a2 2 0 0 1-.6 1.4l-8.4 8.7a1.8 1.8 0 0 1-2.5 0l-5.8-5.8a1.8 1.8 0 0 1 0-2.5Z" fill="#c5e1ff"/><circle cx="15.8" cy="7.8" r="1.35" stroke="var(--group-icon-dot)"/></g></symbol>
+    <symbol id="i-tag-round" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 12.1 12 3.8a2 2 0 0 1 1.4-.6h5.1a2 2 0 0 1 2 2v5.1a2 2 0 0 1-.6 1.4l-8.4 8.7a1.8 1.8 0 0 1-2.5 0l-5.8-5.8a1.8 1.8 0 0 1 0-2.5Z" fill="var(--group-icon-fill-2, #c5e1ff)"/><circle cx="15.8" cy="7.8" r="1.35" stroke="var(--group-icon-dot)"/></g></symbol>
+    <symbol id="i-duo-domain" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7.2" height="7.2" rx="2.1" fill="var(--group-icon-fill)"/><rect x="13.3" y="3.5" width="7.2" height="7.2" rx="2.1" fill="var(--group-icon-fill-2, #c5e1ff)"/><rect x="3.5" y="13.3" width="7.2" height="7.2" rx="2.1" fill="var(--group-icon-fill-2, #c5e1ff)"/><rect x="13.3" y="13.3" width="7.2" height="7.2" rx="2.1" fill="var(--group-icon-fill)"/><circle cx="16.9" cy="7.1" r="1.25" fill="var(--group-icon-dot)" stroke="none"/></g></symbol>
+    <symbol id="i-duo-purpose" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.6" fill="var(--group-icon-fill)"/><polygon points="15.6,8.4 13.7,13.7 8.4,15.6 10.3,10.3" fill="var(--group-icon-fill-2, #c5e1ff)"/><circle cx="12" cy="12" r="1.35" fill="var(--group-icon-dot)" stroke="none"/></g></symbol>
+    <symbol id="i-duo-star" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3.8 2.45 4.95 5.45.8-3.95 3.85.93 5.43L12 16.25l-4.88 2.58.93-5.43-3.95-3.85 5.45-.8Z" fill="var(--group-icon-fill-2, #c5e1ff)"/></g></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.75"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.75"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.75"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.75"/></symbol>
+    <symbol id="i-intro" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="6" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.75"/><rect x="3.5" y="13.5" width="17" height="6" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.75"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10m4 0h2M4 12h4m4 0h8M4 17h12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.75"/><circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.75"/><circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.75"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.8 2.5 5.1 5.6.8-4.1 4 1 5.6-5-2.7-5 2.7 1-5.6-4.1-4 5.6-.8Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-star-fill" viewBox="0 0 24 24"><path d="m12 3.4 2.6 5.3 5.9.9-4.3 4.2 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.2 5.9-.9Z" fill="currentColor"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.2 4.2 0 0 0 6 0l2.8-2.8a4.2 4.2 0 0 0-6-6l-1.5 1.5M14 10a4.2 4.2 0 0 0-6 0l-2.8 2.8a4.2 4.2 0 0 0 6 6l1.5-1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-folder-pick" viewBox="0 0 24 24"><path d="M3.5 7.2A2.2 2.2 0 0 1 5.7 5h3.8l2 2.2h6.8a2.2 2.2 0 0 1 2.2 2.2v7.4a2.2 2.2 0 0 1-2.2 2.2H5.7a2.2 2.2 0 0 1-2.2-2.2Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/></symbol>
+    <symbol id="i-purpose-pick" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.65"/><polygon points="15.5,8.5 13.6,13.6 8.5,15.5 10.4,10.4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6.5" r="1.4" fill="currentColor"/><circle cx="15" cy="6.5" r="1.4" fill="currentColor"/><circle cx="9" cy="12" r="1.4" fill="currentColor"/><circle cx="15" cy="12" r="1.4" fill="currentColor"/><circle cx="9" cy="17.5" r="1.4" fill="currentColor"/><circle cx="15" cy="17.5" r="1.4" fill="currentColor"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.65"/></symbol>
   </svg>
 
   <div class="stage">
-    <!-- 5 个带浅色圆角方框的导航图标，第 5 个为太阳；名称由 data-tip 承载 -->
     <nav class="rail" aria-label="主导航">
-      <button class="rail__item is-current" type="button" data-route="intake" data-tip="内容接入" aria-label="内容接入" aria-current="page"><svg class="ico"><use href="#i-tray"/></svg></button>
-      <button class="rail__item" type="button" data-route="tasks" data-tip="任务" aria-label="任务"><svg class="ico"><use href="#i-list"/></svg></button>
-      <button class="rail__item" type="button" data-route="library" data-tip="知识库" aria-label="知识库"><svg class="ico"><use href="#i-book"/></svg></button>
-      <button class="rail__item" type="button" data-route="ask" data-tip="AI 问答" aria-label="AI 问答"><svg class="ico"><use href="#i-bubble"/></svg></button>
-      <button class="rail__item" type="button" data-route="settings" data-tip="设置" aria-label="设置"><svg class="ico"><use href="#i-sun"/></svg></button>
+      <img class="rail__logo" src="/ui/product-icon.png" alt="不吃灰收藏" width="34" height="34" />
+      <button class="rail__item is-current" type="button" data-route="intake" data-tip="内容接入" aria-label="内容接入" aria-current="page"><svg class="ico"><use href="#i-rail-intake"/></svg></button>
+      <button class="rail__item" type="button" data-route="tasks" data-tip="任务" aria-label="任务"><svg class="ico"><use href="#i-rail-tasks"/></svg></button>
+      <button class="rail__item" type="button" data-route="library" data-tip="知识库" aria-label="知识库"><svg class="ico"><use href="#i-rail-library"/></svg></button>
+      <button class="rail__item" type="button" data-route="ask" data-tip="AI 问答" aria-label="AI 问答"><svg class="ico"><use href="#i-rail-ask"/></svg></button>
+      <button class="rail__item" type="button" data-route="settings" data-tip="设置" aria-label="设置"><svg class="ico"><use href="#i-gear"/></svg></button>
     </nav>
 
     <main class="stage__main">
@@ -63,76 +81,55 @@
         <rect x="64" y="610" width="22" height="22" rx="6" transform="rotate(-12 64 610)" stroke="var(--skin-deco-stroke)" stroke-width="1" fill="var(--skin-deco-fill)"/>
         <path d="M170 675 l2.5 7 7 2.5 -7 2.5 -2.5 7 -2.5-7 -7-2.5 7-2.5z" fill="var(--skin-deco-fill)"/>
       </svg>
-      <!-- 图五：内容接入（限宽 960px 连续单张白卡） -->
+      <!-- 图五：内容接入（单轴居中工作台，严格对齐原型结构） -->
       <section class="screen" data-screen="intake">
         <header class="screen__head">
           <h1 class="screen__title">内容接入</h1>
         </header>
         <section class="setup-guide" id="setup-guide" aria-label="初始化配置" hidden></section>
-        <div class="tabs" role="tablist" aria-label="接入方式">
-          <button class="tabs__item is-current" type="button" role="tab" data-intake-tab="link" aria-selected="true">平台链接</button>
-          <button class="tabs__item" type="button" role="tab" data-intake-tab="local" aria-selected="false">本地识别</button>
-        </div>
 
         <section class="intake-card">
-          <div class="intake-card__panel" data-intake-panel="link">
-            <label class="field">
-              <span class="field__label">链接</span>
-            <textarea class="input input--area" id="intake-links" rows="2" placeholder="每行一个链接"></textarea>
-            </label>
-            <div class="intake-card__query">
-              <button class="btn btn--outline" type="button" data-act="intake-query">查询</button>
-              <span class="intake-count" id="intake-count" role="status" aria-live="polite">识别0条</span>
+          <div class="intake-card__head">
+            <div class="tabs" role="tablist" aria-label="接入方式">
+              <button class="tabs__item is-current" type="button" role="tab" data-intake-tab="link" aria-selected="true">平台链接</button>
+              <button class="tabs__item" type="button" role="tab" data-intake-tab="local" aria-selected="false">本地识别</button>
             </div>
+          </div>
+
+          <div class="intake-card__panel" data-intake-panel="link">
+            <textarea class="input input--area" id="intake-links" rows="4" placeholder="每行一个链接" aria-label="链接"></textarea>
             <div class="intake-preview" id="intake-preview" role="status" aria-live="polite" hidden></div>
           </div>
 
           <div class="intake-card__panel" data-intake-panel="local" hidden>
             <label class="field">
-              <span class="field__label">文件或目录</span>
               <span class="dropzone" id="intake-drop"><svg class="ico"><use href="#i-file"/></svg><span>拖入文件，或点击选择本地媒体</span><input class="visually-hidden" type="file" id="intake-file" multiple /></span>
             </label>
-            <div class="intake-card__query">
-              <div class="intake-local-files" id="intake-local-files" aria-live="polite" hidden></div>
-              <span class="intake-count" id="intake-local-count" role="status" aria-live="polite">识别 0 个</span>
-            </div>
+            <div class="intake-local-files" id="intake-local-files" aria-live="polite" hidden></div>
           </div>
 
           <span class="visually-hidden flag flag--ok" id="intake-ready">已就绪</span>
 
-          <div class="intake-card__options">
-            <div class="field">
-              <span class="field__label">表达风格</span>
-              <span class="select-wrap"><select class="input" id="intake-style"><option value="general">通用</option><option value="course_notes">课程笔记</option><option value="academic">学术</option><option value="tutorial">教程</option><option value="sharing">分享</option><option value="task_oriented">任务导向</option><option value="business">商业风格</option><option value="meeting_minutes">会议纪要</option></select><svg class="ico"><use href="#i-down"/></svg></span>
-            </div>
-            <div class="field">
-              <span class="field__label">总结强度</span>
-              <span class="select-wrap"><select class="input" id="intake-strength"><option value="quick">简要</option><option value="standard" selected>标准</option><option value="deep">详细</option></select><svg class="ico"><use href="#i-down"/></svg></span>
-            </div>
-          </div>
-
-          <div class="field">
-            <span class="field__label">补充要求</span>
-            <textarea class="input input--area" id="intake-extra-instruction" rows="2"></textarea>
-          </div>
-
-          <section class="account-import-strip account-import-strip--compact" aria-label="账号快捷导入">
-            <h2 class="account-import-strip__title">账号快捷导入</h2>
-            <div class="account-import-strip__actions">
-              <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="favorite">B站收藏</button>
-              <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="watchlater">B站稍后再看</button>
-              <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="xiaohongshu">小红书收藏</button>
-              <button class="btn btn--outline" type="button" data-act="open-xhs-browser">打开小红书浏览</button>
-            </div>
-          </section>
-
-          <div class="intake-card__divider"></div>
-
           <div class="intake-card__foot">
+            <div class="intake-card__counts">
+              <span class="intake-count" id="intake-count" role="status" aria-live="polite">识别 0 条</span>
+              <span class="intake-count" id="intake-local-count" role="status" aria-live="polite">识别 0 个</span>
+            </div>
             <div class="intake-card__actions">
+              <button class="btn btn--outline" type="button" data-act="intake-query">查询</button>
               <button class="btn btn--quiet" type="button" data-act="intake-clear">清空</button>
               <button class="btn btn--primary" type="button" data-act="intake-submit">提交</button>
             </div>
+          </div>
+        </section>
+
+        <section class="account-import-strip account-import-strip--compact" aria-label="账号快捷导入">
+          <h2 class="account-import-strip__title">账号快捷导入</h2>
+          <div class="account-import-strip__actions">
+            <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="favorite"><span class="p-dot p-dot--bili"></span>B站收藏</button>
+            <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="watchlater"><span class="p-dot p-dot--bili"></span>B站稍后再看</button>
+            <button class="btn btn--outline" type="button" data-act="account-import-start" data-source="xiaohongshu"><span class="p-dot p-dot--xhs"></span>小红书收藏</button>
+            <button class="btn btn--outline" type="button" data-act="open-xhs-browser"><span class="p-dot p-dot--xhs"></span>打开小红书浏览</button>
           </div>
         </section>
       </section>
@@ -159,8 +156,8 @@
           <div class="tabs tabs--flat" role="tablist" aria-label="任务状态">
             <button class="tabs__item is-current" type="button" role="tab" data-job-filter="all" aria-selected="true">全部</button>
             <button class="tabs__item" type="button" role="tab" data-job-filter="running" aria-selected="false">进行中</button>
+            <button class="tabs__item" type="button" role="tab" data-job-filter="incomplete" aria-selected="false">待处理</button>
             <button class="tabs__item" type="button" role="tab" data-job-filter="completed" aria-selected="false">已完成</button>
-            <button class="tabs__item" type="button" role="tab" data-job-filter="incomplete" aria-selected="false">未完成</button>
           </div>
           <span class="jobs-filter__total" id="jobs-total" role="status" aria-live="polite">共 0 项</span>
         </div>
@@ -171,21 +168,37 @@
       <section class="screen" data-screen="library" hidden>
         <div id="lib-browser-view">
           <div class="lib-head">
-            <h1 class="screen__title">知识库</h1>
+            <div class="lib-head__title-group">
+              <h1 class="screen__title">知识库</h1>
+              <span class="lib-count" id="lib-count" role="status" aria-live="polite">共 0 条</span>
+            </div>
             <label class="search search--wide"><svg class="ico"><use href="#i-search"/></svg><input type="search" id="lib-search" placeholder="搜索内容" aria-label="搜索内容" /></label>
             <div class="lib-head__tools">
-              <button class="link-btn" type="button" data-act="lib-view-menu" id="lib-view-menu">视图：封面 ▾</button>
+              <div class="lib-view-switch" id="lib-view-switch" role="group" aria-label="视图切换">
+                <button class="lib-view-switch__btn is-active" type="button" data-act="lib-view-set" data-arg="cover" data-tip="封面视图" aria-label="封面视图" aria-pressed="true"><svg class="ico"><use href="#i-grid"/></svg></button>
+                <button class="lib-view-switch__btn" type="button" data-act="lib-view-set" data-arg="intro" data-tip="简介视图" aria-label="简介视图" aria-pressed="false"><svg class="ico"><use href="#i-intro"/></svg></button>
+              </div>
+              <button class="link-btn" type="button" data-act="lib-view-menu" id="lib-view-menu" hidden>视图：封面 ▾</button>
+              <button class="btn btn--triage" type="button" data-act="ai-triage-open"><svg class="ico"><use href="#i-spark"/></svg><span>AI 分拣台</span></button>
               <button class="link-btn" type="button" data-act="lib-select-all" id="lib-select-all" hidden>全选</button>
               <span class="lib-selected-count" id="lib-selected-count" hidden>已选 0 条</span>
               <button class="link-btn link-btn--primary" type="button" data-act="ai-triage-open-selected" id="ai-triage-open-selected" hidden disabled>AI 分拣 (0)</button>
-              <div class="lib-filter-anchor">
-                <button class="icon-btn" type="button" data-act="lib-filter" id="lib-filter-btn" data-tip="筛选" aria-label="筛选" aria-controls="lib-filter-panel" aria-expanded="false"><svg class="ico" aria-hidden="true"><use href="#i-filter"/></svg></button>
-                <div class="lib-filter-panel" id="lib-filter-panel" hidden></div>
-              </div>
-              <button class="icon-btn" type="button" data-act="lib-trash" data-tip="回收站" aria-label="回收站"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>
-              <button class="icon-btn" type="button" data-act="lib-refresh" id="lib-refresh-btn" data-tip="刷新" aria-label="刷新"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-              <button class="btn btn--primary" type="button" data-act="lib-edit" id="lib-edit-btn">编辑</button>
+              <button class="btn btn--neutral" type="button" data-act="lib-edit" id="lib-edit-btn">多选</button>
               <button class="link-btn link-btn--danger" type="button" data-act="lib-delete" id="lib-delete-btn" hidden>删除</button>
+              <div class="lib-more-anchor" id="lib-more-anchor">
+                <button class="icon-btn lib-more-btn" type="button" data-act="lib-more-menu" id="lib-more-btn" data-tip="更多" aria-label="更多" aria-controls="lib-more-menu" aria-expanded="false"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button>
+                <div class="lib-more-menu" id="lib-more-menu" hidden>
+                  <button class="lib-more-menu__item" type="button" data-act="lib-groups-open"><svg class="ico" aria-hidden="true"><use href="#i-tag-round"/></svg><span>管理分类</span></button>
+                  <button class="lib-more-menu__item" type="button" data-act="lib-trash"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg><span>回收站</span></button>
+                  <button class="lib-more-menu__item" type="button" data-act="lib-refresh" id="lib-refresh-btn"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg><span>刷新</span></button>
+                  <div class="lib-more-menu__sub-anchor">
+                    <button class="lib-more-menu__item lib-more-menu__item--sub" type="button" data-act="lib-card-display-toggle" id="lib-card-display-btn" aria-expanded="false" aria-controls="lib-card-display-submenu">
+                      <svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg><span>卡片显示</span><svg class="ico lib-more-menu__arrow" aria-hidden="true"><use href="#i-chev-right"/></svg>
+                    </button>
+                    <div class="lib-card-display-submenu" id="lib-card-display-submenu" hidden></div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
           <div class="lib-divider"></div>
@@ -194,11 +207,11 @@
               <svg class="ico lib-group-icon"><use href="#i-library-shelf"/></svg><span>总库</span>
             </button>
             <div class="lib-group-filters">
-              <div class="lib-group-filter" data-group-filter="folder">
-                <button class="lib-group-filter__trigger" type="button" data-act="lib-group-menu-toggle" data-kind="folder" aria-expanded="false" aria-controls="lib-folder-filter-menu">
-                  <svg class="ico lib-group-icon"><use href="#i-folder-round"/></svg><span id="lib-folder-filter-label">收藏夹</span><svg class="ico lib-group-filter__chevron"><use href="#i-down"/></svg>
+              <div class="lib-group-filter" data-group-filter="purpose">
+                <button class="lib-group-filter__trigger" type="button" data-act="lib-group-menu-toggle" data-kind="purpose" aria-expanded="false" aria-controls="lib-purpose-filter-menu">
+                  <svg class="ico lib-group-icon"><use href="#i-duo-purpose"/></svg><span id="lib-purpose-filter-label">用处</span><svg class="ico lib-group-filter__chevron"><use href="#i-down"/></svg>
                 </button>
-                <div class="lib-group-filter__menu" id="lib-folder-filter-menu" role="group" aria-label="收藏夹筛选" hidden></div>
+                <div class="lib-group-filter__menu" id="lib-purpose-filter-menu" role="group" aria-label="用处筛选" hidden></div>
               </div>
               <div class="lib-group-filter" data-group-filter="tag">
                 <button class="lib-group-filter__trigger" type="button" data-act="lib-group-menu-toggle" data-kind="tag" aria-expanded="false" aria-controls="lib-tag-filter-menu">
@@ -206,20 +219,43 @@
                 </button>
                 <div class="lib-group-filter__menu" id="lib-tag-filter-menu" role="group" aria-label="标签筛选" hidden></div>
               </div>
-              <button class="lib-group-filter__trigger" type="button" data-act="lib-filter-value" data-dim="platform" data-value="xiaohongshu" aria-pressed="false" aria-label="小红书" data-tip="小红书"><img class="lib-platform-icon" src="/ui/platform-icons/xiaohongshu.ico" alt="" /></button>
-              <button class="lib-group-filter__trigger" type="button" data-act="lib-filter-value" data-dim="platform" data-value="bilibili" aria-pressed="false" aria-label="B站" data-tip="B站"><img class="lib-platform-icon" src="/ui/platform-icons/bilibili.ico" alt="" /></button>
+              <div class="lib-group-filter" data-group-filter="domain">
+                <button class="lib-group-filter__trigger" type="button" data-act="lib-group-menu-toggle" data-kind="domain" aria-expanded="false" aria-controls="lib-domain-filter-menu">
+                  <svg class="ico lib-group-icon"><use href="#i-duo-domain"/></svg><span id="lib-domain-filter-label">领域</span><svg class="ico lib-group-filter__chevron"><use href="#i-down"/></svg>
+                </button>
+                <div class="lib-group-filter__menu" id="lib-domain-filter-menu" role="group" aria-label="领域筛选" hidden></div>
+              </div>
+              <span class="lib-filter-sep" aria-hidden="true"></span>
+              <button class="lib-group-filter__trigger lib-group-filter__trigger--star" id="lib-starred-filter" type="button" data-act="lib-starred-filter" aria-pressed="false">
+                <svg class="ico lib-group-icon"><use href="#i-duo-star"/></svg><svg class="ico lib-star-line-ico" aria-hidden="true"><use href="#i-star"/></svg><span>星标</span>
+              </button>
+              <button class="lib-platform-pill" type="button" data-act="lib-filter-value" data-dim="platform" data-value="xiaohongshu" aria-pressed="false" aria-label="小红书"><span class="lib-platform-pill__dot"></span><img class="lib-platform-pill__icon" src="/ui/platform-icons/xiaohongshu.ico" alt="" /><span>小红书</span></button>
+              <button class="lib-platform-pill" type="button" data-act="lib-filter-value" data-dim="platform" data-value="bilibili" aria-pressed="false" aria-label="B站"><span class="lib-platform-pill__dot"></span><img class="lib-platform-pill__icon" src="/ui/platform-icons/bilibili.ico" alt="" /><span>B站</span></button>
             </div>
             <div class="lib-group-toolbar__tools">
-              <button class="link-btn" type="button" data-act="lib-filter-clear-all" id="lib-filter-clear-all" hidden>清除筛选</button>
-              <button class="link-btn" type="button" data-act="lib-batch-copy" id="lib-batch-copy" hidden>复制到</button>
-              <button class="link-btn" type="button" data-act="lib-batch-remove-current" id="lib-batch-remove-current" hidden>移出当前组</button>
-              <button class="link-btn" type="button" data-act="ai-triage-open">AI 分拣台</button>
-              <button class="link-btn" type="button" data-act="lib-groups-open">管理分组</button>
+              <input id="lib-cover-size" type="range" min="60" max="390" step="2" aria-label="封面尺寸" hidden />
+              <button class="link-btn" type="button" data-act="lib-filter-clear-all" id="lib-filter-clear-all" hidden>重置</button>
+              <div class="lib-filter-anchor">
+                <button class="lib-group-filter__trigger" type="button" data-act="lib-filter" id="lib-filter-btn" aria-label="更多筛选" aria-controls="lib-filter-panel" aria-expanded="false"><svg class="ico" style="width:14px;height:14px" aria-hidden="true"><use href="#i-sliders"/></svg><span>更多筛选</span></button>
+                <div class="lib-filter-panel" id="lib-filter-panel" hidden></div>
+              </div>
+              <button class="link-btn" type="button" data-act="lib-batch-edit" id="lib-batch-edit" hidden>选择分组</button>
+              <button class="link-btn" type="button" data-act="lib-set-starred" id="lib-set-starred" hidden>设为星标</button>
+              <button class="link-btn" type="button" data-act="lib-unset-starred" id="lib-unset-starred" hidden>取消星标</button>
+              <button class="link-btn" type="button" data-act="lib-batch-retry" id="lib-batch-retry" hidden>重试失败</button>
             </div>
           </div>
-          <div class="lib-mode-bar" id="lib-mode-bar" hidden></div>
-          <span class="visually-hidden" id="lib-count" role="status" aria-live="polite">共 0 条</span>
+          <div id="lib-batch-failures" class="group-pick-modal__list" role="status" hidden></div>
           <div class="lib-grid" id="lib-grid" role="list"></div>
+          <div class="lib-floating-dock" id="lib-floating-dock" role="toolbar" aria-label="批量操作" hidden>
+            <span class="lib-floating-dock__count" id="lib-dock-count">已选 0 条</span>
+            <button class="lib-dock-btn" type="button" data-act="lib-batch-edit"><svg class="ico"><use href="#i-folder-pick"/></svg><span>编辑属性</span></button>
+            <button class="lib-dock-btn" type="button" data-act="lib-set-starred" id="lib-dock-star"><svg class="ico"><use href="#i-star"/></svg><span>设为星标</span></button>
+            <button class="lib-dock-btn" type="button" data-act="lib-unset-starred" id="lib-dock-unstar" hidden><svg class="ico"><use href="#i-star-fill"/></svg><span>取消星标</span></button>
+            <button class="lib-dock-btn lib-dock-btn--triage" type="button" data-act="ai-triage-open-selected"><svg class="ico"><use href="#i-spark"/></svg><span>AI 分拣</span></button>
+            <button class="lib-dock-btn" type="button" data-act="lib-ask-selected"><svg class="ico"><use href="#i-bubble"/></svg><span>AI 问答</span></button>
+            <button class="lib-dock-btn lib-dock-btn--danger" type="button" data-act="lib-delete"><svg class="ico"><use href="#i-trash"/></svg><span>删除</span></button>
+          </div>
         </div>
   <div class="ai-triage" id="ai-triage-view" hidden>
           <header class="ai-triage__head">
@@ -244,8 +280,8 @@
                   <div class="ai-triage-scope__modes" role="group" aria-label="分拣范围">
                     <button class="ai-triage-pill is-current" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="all" aria-pressed="true">全部</button>
                     <button class="ai-triage-pill" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="without-tag" aria-pressed="false">不含已有标签</button>
-                    <button class="ai-triage-pill" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="without-folder" aria-pressed="false">不含已有收藏夹</button>
-                    <button class="ai-triage-pill" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="folder" aria-pressed="false">按收藏夹</button>
+                    <button class="ai-triage-pill" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="without-domain" aria-pressed="false">不含领域</button>
+                    <button class="ai-triage-pill" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="domain" aria-pressed="false">按领域</button>
                     <button class="ai-triage-pill" type="button" data-act="ai-triage-scope-mode" data-ai-triage-mode="tag" aria-pressed="false">按标签</button>
                   </div>
                   <div class="ai-triage-scope__groups" id="ai-triage-scope-groups" hidden></div>
@@ -253,6 +289,17 @@
                     <input class="input" type="search" id="ai-triage-scope-title-filter" aria-label="范围标题搜索框" placeholder="搜索标题" data-act="ai-triage-scope-filter" />
                     <button class="link-btn" type="button" data-act="ai-triage-scope-all">全选当前列表</button>
                     <button class="link-btn" type="button" data-act="ai-triage-scope-clear">清空</button>
+                  </div>
+                  <div class="ai-triage-scope__tools">
+                    <select class="input" aria-label="用处" data-ai-triage-filter="purpose">
+                      <option value="">全部用处</option>
+                      <option value="inspiration">灵感</option><option value="knowledge">知识</option>
+                      <option value="tool">工具</option><option value="temporary">临时</option>
+                    </select>
+                    <select class="input" aria-label="平台" data-ai-triage-filter="platform"></select>
+                    <select class="input" aria-label="星标" data-ai-triage-filter="star">
+                      <option value="">全部星标状态</option><option value="starred">已加星</option><option value="unstarred">未加星</option>
+                    </select>
                   </div>
                   <div class="ai-triage-scope__list" id="ai-triage-scope-list" role="list"></div>
                 </div>
@@ -262,9 +309,16 @@
                 <div class="ai-triage-card__head">
                   <div class="segmented ai-triage__kind" role="tablist" aria-label="目标分组类型">
                     <button class="segmented__item is-current" type="button" data-act="ai-triage-kind-switch" data-ai-triage-kind="tag" role="tab" aria-selected="true">标签</button>
-                    <button class="segmented__item" type="button" data-act="ai-triage-kind-switch" data-ai-triage-kind="folder" role="tab" aria-selected="false">收藏夹</button>
+                    <button class="segmented__item" type="button" data-act="ai-triage-kind-switch" data-ai-triage-kind="domain" role="tab" aria-selected="false">领域</button>
                   </div>
-                  <button class="link-btn" type="button" data-act="ai-triage-targets-clear">清空已选</button>
+                  <div class="ai-triage-targets__actions">
+                    <button class="link-btn" type="button" data-act="ai-triage-targets-all">全选已有</button>
+                    <button class="link-btn" type="button" data-act="ai-triage-targets-clear">清空已选</button>
+                  </div>
+                </div>
+                <div class="segmented" id="ai-triage-domain-mode" role="group" aria-label="领域处理方式" hidden>
+                  <button class="segmented__item is-current" type="button" data-act="ai-triage-domain-mode" data-mode="append" aria-pressed="true">追加</button>
+                  <button class="segmented__item" type="button" data-act="ai-triage-domain-mode" data-mode="replace" aria-pressed="false">替换</button>
                 </div>
                 <div class="ai-triage-targets__row">
                   <span class="ai-triage-targets__label">已有</span>
@@ -354,16 +408,9 @@
         <div class="lib-groups-view" id="lib-groups-view" hidden>
           <header class="lib-groups-view__head">
             <button class="link-btn" type="button" data-act="lib-groups-back"><svg class="ico"><use href="#i-back"/></svg>返回知识库</button>
-            <h1 class="screen__title">管理分组</h1>
+            <h1 class="screen__title">管理分类</h1>
           </header>
           <div class="lib-groups-view__lists">
-            <section class="lib-group-list" aria-labelledby="lib-folders-title">
-              <header class="lib-group-list__head">
-                <h2 id="lib-folders-title"><svg class="ico lib-group-icon" aria-hidden="true"><use href="#i-folder-round"/></svg>收藏夹</h2>
-                <button class="link-btn" type="button" data-act="lib-group-create" data-kind="folder"><svg class="ico"><use href="#i-plus"/></svg>新建收藏夹</button>
-              </header>
-              <div class="lib-group-list__items" id="lib-folder-list"></div>
-            </section>
             <section class="lib-group-list" aria-labelledby="lib-tags-title">
               <header class="lib-group-list__head">
                 <h2 id="lib-tags-title"><svg class="ico lib-group-icon" aria-hidden="true"><use href="#i-tag-round"/></svg>标签</h2>
@@ -392,29 +439,32 @@
       <section class="screen screen--ask" data-screen="ask" hidden>
         <div class="ask-columns" id="ask-columns" data-ask-state="expanded">
           <aside class="ask-sessions" aria-label="会话">
-            <h1 class="ask-sessions__brand">AI 问答</h1>
-            <h2 class="pane__title">会话</h2>
-            <button class="btn btn--outline btn--wide" type="button" data-act="ask-new"><svg class="ico"><use href="#i-plus"/></svg> 新会话</button>
-            <button class="btn btn--quiet btn--wide" type="button" data-act="ask-archive-open">已归档</button>
+            <div class="ask-sessions__head">
+              <h1 class="ask-sessions__brand">AI 问答</h1>
+              <button class="btn btn--outline" type="button" data-act="ask-new"><svg class="ico"><use href="#i-plus"/></svg>新会话</button>
+            </div>
             <div class="ask-sessions__list" id="ask-sessions" role="list"></div>
+            <button class="btn btn--quiet btn--wide" type="button" data-act="ask-archive-open"><svg class="ico"><use href="#i-archive"/></svg>已归档</button>
           </aside>
 
           <div class="ask-resizer" data-resizer="sessions" role="separator" aria-orientation="vertical" aria-label="调整会话栏宽度"></div>
 
           <section class="ask-talk" aria-label="对话">
             <div class="ask-talk__head" id="ask-talk-head">今天 · 新会话</div>
-            <button class="ask-expand" type="button" data-act="ask-expand" data-tip="展开问答设置" aria-label="展开问答设置"><svg class="ico"><use href="#i-chev-right"/></svg></button>
+            <button class="ask-expand" type="button" data-act="ask-expand" data-tip="展开问答设置" aria-label="展开问答设置"><svg class="ico"><use href="#i-sliders"/></svg><span>问答设置</span></button>
             <div class="ask-talk__stream" id="ask-stream" aria-live="polite"></div>
             <div class="ask-composer">
               <textarea class="input input--composer" id="ask-input" rows="2" placeholder="输入问题"></textarea>
               <div class="ask-composer__actions">
-                <button class="btn btn--quiet" type="button" data-act="ask-clear">清空草稿</button>
-                <button class="btn btn--quiet" type="button" data-act="ask-stop" hidden>停止生成</button>
-                <button class="btn btn--quiet" type="button" data-act="ask-continue" hidden>继续生成</button>
-                <button class="btn btn--primary" type="button" data-act="ask-send">发送</button>
+                <button class="ask-scope__active" id="ask-scope-note" type="button" data-act="ask-toggle-scope" role="status" aria-label="切换问答范围"></button>
+                <div class="ask-composer__btns">
+                  <button class="btn btn--quiet" type="button" data-act="ask-clear">清空草稿</button>
+                  <button class="btn btn--quiet" type="button" data-act="ask-stop" hidden>停止生成</button>
+                  <button class="btn btn--quiet" type="button" data-act="ask-continue" hidden>继续生成</button>
+                  <button class="btn btn--primary" type="button" data-act="ask-send">发送</button>
+                </div>
               </div>
             </div>
-            <div class="ask-scope__active" id="ask-scope-note" role="status"></div>
           </section>
 
           <div class="ask-resizer" data-resizer="settings" role="separator" aria-orientation="vertical" aria-label="调整设置栏宽度"></div>
@@ -426,8 +476,9 @@
             </div>
             <div class="segmented" id="ask-scope-kind" role="group" aria-label="范围类型">
               <button class="segmented__item is-current" type="button" data-scope-kind="all">全库</button>
+              <button class="segmented__item" type="button" data-scope-kind="purpose">用处</button>
               <button class="segmented__item" type="button" data-scope-kind="tag">标签</button>
-              <button class="segmented__item" type="button" data-scope-kind="folder">收藏夹</button>
+              <button class="segmented__item" type="button" data-scope-kind="domain">领域</button>
             </div>
             <div class="ask-scope__label ask-scope__label--row">
               <span id="ask-scope-title">全部内容</span>
@@ -451,8 +502,7 @@
         <div class="set-columns">
           <nav class="set-nav card" aria-label="设置分区">
             <button class="set-nav__item is-current" type="button" data-section="platform">平台</button>
-            <button class="set-nav__item" type="button" data-section="asr">ASR 云端模型</button>
-            <button class="set-nav__item" type="button" data-section="model">大语言模型</button>
+            <button class="set-nav__item" type="button" data-section="model">模型</button>
             <button class="set-nav__item" type="button" data-section="storage">存储</button>
             <button class="set-nav__item" type="button" data-section="appearance">外观</button>
             <button class="set-nav__item" type="button" data-section="access" hidden>访问</button>
@@ -478,31 +528,35 @@
             <div class="doc-toolbar">
               <div class="doc-toolbar__left">
                 <button class="icon-btn" type="button" data-act="doc-restore" id="doc-restore-btn" data-tip="展开快捷栏" aria-label="展开快捷栏" hidden><svg class="ico"><use href="#i-menu"/></svg></button>
+                <button class="link-btn" type="button" data-act="doc-back" id="doc-back-top">‹ 返回知识库</button>
                 <button class="version" type="button" data-act="doc-version">v1 <svg class="ico"><use href="#i-down"/></svg></button>
                 <span class="doc-toolbar__time" id="doc-time">—</span>
-                <button class="link-btn" type="button" data-act="doc-refresh" id="doc-refresh-btn" aria-label="刷新笔记">刷新笔记</button>
               </div>
               <div class="doc-toolbar__right">
                 <button class="icon-btn" type="button" data-act="outline-restore" id="outline-restore-btn" data-tip="展开目录" aria-label="展开目录" hidden><svg class="ico"><use href="#i-menu"/></svg></button>
+                <button class="icon-btn doc-star" id="doc-star-btn" type="button" data-act="doc-star" data-tip="设为星标" aria-label="设为星标" aria-pressed="false">☆</button>
+                <button class="icon-btn" type="button" data-act="doc-edit-properties" data-tip="编辑属性" aria-label="编辑属性"><svg class="ico"><use href="#i-tag-round"/></svg></button>
                 <button class="icon-btn" type="button" data-act="doc-copy" data-tip="复制正文" aria-label="复制正文"><svg class="ico"><use href="#i-copy"/></svg></button>
-                <button class="icon-btn" id="doc-export-btn" type="button" data-act="doc-export" data-tip="下载" aria-label="下载" aria-expanded="false"><svg class="ico"><use href="#i-export"/></svg></button>
-                <button class="icon-btn" type="button" data-act="doc-delete" data-tip="删除" aria-label="删除"><svg class="ico"><use href="#i-trash"/></svg></button>
+                <button class="icon-btn" id="doc-export-btn" type="button" data-act="doc-export" data-tip="导出" aria-label="导出" aria-expanded="false"><svg class="ico"><use href="#i-export"/></svg></button>
+                <button class="icon-btn" type="button" data-act="doc-ask" data-tip="AI 问答" aria-label="AI 问答"><svg class="ico"><use href="#i-bubble"/></svg></button>
                 <button class="icon-btn" type="button" data-act="doc-more" data-tip="更多" aria-label="更多" aria-expanded="false"><svg class="ico"><use href="#i-more"/></svg></button>
               </div>
             </div>
             <div class="doc-scroll" id="doc-scroll">
               <h1 class="doc-title" id="doc-title">—</h1>
               <div class="chips" id="doc-tags"></div>
-              <div class="doc-section-head">
-                <h2 class="doc-section-label">内容总结</h2>
-                <div class="doc-section-head__actions">
-                  <button class="icon-btn doc-section-head__btn" id="doc-intro-regen-btn" type="button" data-act="doc-intro-regen" data-tip="重新生成简介" aria-label="重新生成简介"><svg class="ico"><use href="#i-refresh"/></svg></button>
-                  <button class="link-btn" id="doc-edit-btn" type="button" data-act="doc-edit">编辑简介</button>
+              <div class="doc-organization" id="doc-organization"></div>
+              <div class="doc-lead">
+                <div class="doc-section-head">
+                  <h2 class="doc-section-label">内容总结</h2>
+                  <div class="doc-section-head__actions">
+                    <button class="link-btn" id="doc-edit-btn" type="button" data-act="doc-edit">编辑简介</button>
+                  </div>
                 </div>
+                <div class="doc-resummarize-status" id="doc-resummarize-status" role="status" hidden></div>
+                <p class="doc-intro" id="doc-intro">—</p>
               </div>
-              <div class="doc-resummarize-status" id="doc-resummarize-status" role="status" hidden></div>
-              <p class="doc-intro" id="doc-intro">—</p>
-              <div class="doc-tag-editor" id="doc-tag-editor" hidden></div>
+              <div class="doc-property-editor" id="doc-property-editor" hidden></div>
               <article class="doc-article" id="doc-article"></article>
             </div>
             <div class="doc-pager">
@@ -564,7 +618,7 @@
   <div class="confirm-dialog" id="confirm-dialog" hidden>
     <div class="confirm-dialog__backdrop" data-act="confirm-cancel"></div>
     <section class="confirm-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-message">
-      <p class="confirm-dialog__message" id="confirm-dialog-message"></p>
+      <div class="confirm-dialog__message" id="confirm-dialog-message"></div>
       <label class="confirm-dialog__input-wrap field" id="confirm-dialog-input-wrap" hidden>
         <span class="field__label" id="confirm-dialog-input-label"></span>
         <input class="input" id="confirm-dialog-input" type="text" autocomplete="off" />
@@ -573,6 +627,32 @@
         <button class="btn btn--quiet" type="button" data-act="confirm-cancel">取消</button>
         <button class="btn btn--outline" type="button" data-act="ai-triage-continue-direct" id="ai-triage-continue-direct" hidden>直接改分</button>
         <button class="btn btn--primary" type="button" id="confirm-dialog-submit" data-act="confirm-submit">确定</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="confirm-dialog import-settings-dialog" id="import-settings-dialog" hidden>
+    <div class="confirm-dialog__backdrop" data-act="import-settings-cancel"></div>
+    <section class="confirm-dialog__panel import-settings-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="import-settings-title">
+      <h2 class="confirm-dialog__title" id="import-settings-title">导入与总结设置</h2>
+      <div class="import-settings-dialog__fields">
+        <label class="field">
+          <span class="field__label">表达风格</span>
+          <span class="select-wrap"><select class="input" id="import-settings-style"><option value="general">通用</option><option value="course_notes">课程笔记</option><option value="academic">学术</option><option value="tutorial">教程</option><option value="sharing">分享</option><option value="task_oriented">任务导向</option><option value="business">商业风格</option><option value="meeting_minutes">会议纪要</option></select><svg class="ico"><use href="#i-down"/></svg></span>
+        </label>
+        <label class="field">
+          <span class="field__label">总结强度</span>
+          <span class="select-wrap"><select class="input" id="import-settings-strength"><option value="quick">简要</option><option value="standard" selected>标准</option><option value="deep">详细</option></select><svg class="ico"><use href="#i-down"/></svg></span>
+        </label>
+        <label class="radio import-settings-dialog__vision" id="import-settings-vision-row" hidden><input type="checkbox" id="import-settings-vision-enabled" /><span>画面识别</span></label>
+        <label class="field">
+          <span class="field__label">补充要求</span>
+          <textarea class="input input--area" id="import-settings-extra-instruction" rows="2" maxlength="2000"></textarea>
+        </label>
+      </div>
+      <div class="confirm-dialog__actions">
+        <button class="btn btn--quiet" type="button" data-act="import-settings-cancel">取消</button>
+        <button class="btn btn--primary" type="button" data-act="import-settings-confirm">确定</button>
       </div>
     </section>
   </div>
@@ -626,8 +706,10 @@
       </div>
       <div class="field">
         <span class="field__label">补充要求</span>
-        <textarea class="input input--area" id="restyle-extra-instruction" rows="2"></textarea>
+        <textarea class="input input--area" id="restyle-extra-instruction" rows="2" maxlength="2000"></textarea>
       </div>
+      <label class="radio" id="restyle-vision-control" hidden><input type="checkbox" id="restyle-vision-enabled" /><span>画面识别</span></label>
+      <p class="restyle__hint" id="restyle-vision-hint" hidden></p>
       <p class="restyle__error" id="restyle-error" role="alert" hidden></p>
       <div class="restyle__foot">
         <button class="btn btn--quiet" type="button" data-act="restyle-close">取消</button>
@@ -643,15 +725,15 @@
         <h2 class="account-import-modal__title" id="group-pick-title"></h2>
         <button class="icon-btn icon-btn--sm" type="button" data-act="group-pick-close" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button>
       </header>
-      <div class="group-pick-modal__tabs segmented" role="tablist" aria-label="分组类型">
-        <button class="segmented__item" type="button" data-act="group-pick-kind" data-kind="folder" role="tab">收藏夹</button>
+      <div class="group-pick-modal__tabs segmented" id="group-pick-tabs" role="tablist" aria-label="属性类型">
+        <button class="segmented__item" type="button" data-act="group-pick-kind" data-kind="purpose" role="tab">用处</button>
         <button class="segmented__item" type="button" data-act="group-pick-kind" data-kind="tag" role="tab">标签</button>
+        <button class="segmented__item" type="button" data-act="group-pick-kind" data-kind="domain" role="tab">领域</button>
       </div>
+      <input class="input" id="group-pick-new-tag" placeholder="新增标签" aria-label="新增标签" hidden />
+      <button class="link-btn" id="group-pick-reset-domains" type="button" data-act="group-pick-reset-domains" hidden>恢复自动领域</button>
       <div class="account-import-modal__body group-pick-modal__list" id="group-pick-list"></div>
-      <div class="group-pick-modal__create">
-        <input class="input" id="group-pick-name" type="text" maxlength="120" aria-label="名称" />
-        <button class="btn btn--outline" type="button" data-act="group-pick-create">新建</button>
-      </div>
+      <div class="account-import-modal__body" id="group-pick-failures" role="status" hidden></div>
       <footer class="account-import-modal__foot">
         <span class="account-import-modal__count" id="group-pick-count"></span>
         <div class="account-import-modal__actions">

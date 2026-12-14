@@ -79,34 +79,37 @@ def test_ask_real_send_without_model_recovers_cleanly(page: Page, e2e_base_url: 
 
 
 def test_library_group_create_and_filter_sync(page: Page, e2e_base_url: str) -> None:
-    """Create a folder group in management view, verify filter sync, and clean up."""
+    """Create a tag in management view, verify filter sync, and clean up."""
 
     recorder = _StrictRecorder(page)
     page.goto(e2e_base_url, wait_until="domcontentloaded")
     page.locator('nav.rail button.rail__item[data-route="library"]').click()
 
+    page.locator("#lib-more-btn").click()
     page.locator('button[data-act="lib-groups-open"]').click()
     expect(page.locator("#lib-groups-view")).to_be_visible()
 
-    page.locator('button[data-act="lib-group-create"][data-kind="folder"]').click()
+    page.locator('button[data-act="lib-group-create"][data-kind="tag"]').click()
     expect(page.locator("#confirm-dialog")).to_be_visible()
-    page.locator("#confirm-dialog-input").fill("E2E测试分组")
+    page.locator("#confirm-dialog-input").fill("E2E测试标签")
     page.locator("#confirm-dialog-submit").click()
 
-    expect(page.locator("#lib-folder-list")).to_contain_text("E2E测试分组", timeout=5000)
+    expect(page.locator("#lib-tag-list")).to_contain_text("E2E测试标签", timeout=5000)
 
-    # Return to library browser and check folder filter menu synced
+    # Return to library browser and check the tag filter menu synced
     page.locator('button[data-act="lib-groups-back"]').click()
     expect(page.locator("#lib-browser-view")).to_be_visible()
-    page.locator('button[data-act="lib-group-menu-toggle"][data-kind="folder"]').click()
-    expect(page.locator("#lib-folder-filter-menu")).to_contain_text("E2E测试分组")
+    page.locator('button[data-act="lib-group-menu-toggle"][data-kind="tag"]').click()
+    expect(page.locator("#lib-tag-filter-menu")).to_contain_text("E2E测试标签")
 
-    # Clean up created folder group
+    # Clean up the created tag
+    page.locator("#lib-more-btn").click()
     page.locator('button[data-act="lib-groups-open"]').click()
-    delete_btn = page.locator("#lib-folder-list button[data-act='lib-group-delete']").first
-    if delete_btn.is_visible():
-        delete_btn.click()
-        if page.locator("#confirm-dialog").is_visible():
-            page.locator("#confirm-dialog-submit").click()
+    tag_row = page.locator("#lib-tag-list .lib-group-row", has_text="E2E测试标签")
+    tag_row.locator('button[data-act="lib-group-more"]').click()
+    page.locator('#popmenu button[data-act="lib-group-delete"]').click()
+    expect(page.locator("#confirm-dialog")).to_be_visible()
+    page.locator("#confirm-dialog-submit").click()
+    expect(tag_row).to_have_count(0)
 
     recorder.assert_clean()

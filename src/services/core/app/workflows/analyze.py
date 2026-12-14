@@ -6,17 +6,20 @@ import base64
 import json
 import hashlib
 import logging
+import shutil
 import multiprocessing as mp
+import mimetypes
 import os
 import shutil
 import sys
 import traceback
 from collections.abc import Callable
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from dataclasses import dataclass, replace
 from tempfile import TemporaryDirectory
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event, Lock, Thread, current_thread
+from threading import Event, Lock, Thread, Timer, current_thread
 from time import monotonic
 
 from app.adapters.asr.local import (
@@ -31,13 +34,26 @@ from app.adapters.asr.local import (
     resolved_local_model_identity,
 )
 from app.adapters.asr.runtime_installer import runtime_site_packages_dir
-from app.paths import resolve_product_data_dir
+from app.adapters.vision.probe import ProbeResult
+from app.adapters.vision.pack import MAX_BASE64_BYTES, MAX_SHEETS_PER_REQUEST, timeline_indices
+from app.adapters.vision.decide import DEFAULT_SPEECH_THRESHOLD, DEFAULT_STATIC_THRESHOLD, decide_vision
+from app.adapters.vision.sheet import StoryboardOutput, VISION_ALGO_VERSION
+from app.adapters.vision.worker import (
+    VISION_TEMP_PREFIX,
+    VisionWorkerCancelled,
+    cleanup_stale_vision_tempdirs,
+    run_storyboard_isolated,
+    run_vision_source_isolated,
+    run_probe_isolated,
+)
+from app.paths import resolve_ffmpeg_binary, resolve_product_data_dir
 from app.adapters.asr.openai_compatible import (
     DEFAULT_API_URL,
     DEFAULT_MODEL,
     DEFAULT_TIMEOUT_SECONDS as DEFAULT_ASR_TIMEOUT_SECONDS,
 )
 from app.adapters.sources.prepared import PreparedSource
+from app.adapters.sources.xiaohongshu import cleanup_xhs_video
 from app.adapters.summary.openai_compatible import (
     DEFAULT_SUMMARY_API_URL,
     DEFAULT_SUMMARY_MODEL,
@@ -71,6 +87,7 @@ from app.domain.models import (
     SummaryStrength,
     Transcript,
     TranscriptSegment,
+    new_id,
 )
 from app.knowledge.chunking import chunk_transcript
 from app.knowledge.prompts import (
@@ -88,9 +105,84 @@ from app.workflows.usage_telemetry import record_experience_event
 from app.workflows.diagnostics import provider_failure_type, task_failure
 from app.workflows.preflight import cloud_asr_ready, local_asr_ready, summary_configuration_check
 
+VISION_OPERATION_LOCK = Lock()
+
 
 class SummaryGenerationError(RuntimeError):
     """Raised when a summary cannot be generated and must not be replaced by a transcript."""
+
+
+class SummaryVisualUnavailable(SummaryGenerationError):
+    """A visual-only source cannot be summarized by the configured model."""
+
+
+@dataclass(frozen=True, slots=True)
+class VisionStageResult:
+    status: str
+    video_path: Path | None = None
+    probe: ProbeResult | None = None
+    storyboard: StoryboardOutput | None = None
+    sprite_static_ratio: float | None = None
+
+
+def _storyboard_summary_index(manifest: dict[str, object], chunks: tuple) -> tuple[dict[str, object], ...]:
+    sheets = manifest.get("sheets")
+    if not isinstance(sheets, list):
+        return ()
+    entries: list[dict[str, object]] = []
+    for sheet in sheets:
+        if not isinstance(sheet, dict) or not isinstance(sheet.get("frames"), list):
+            continue
+        for frame in sheet["frames"]:
+            if not isinstance(frame, dict):
+                continue
+            start = float(frame.get("start_seconds") or 0.0)
+            end = float(frame.get("end_seconds") or 0.0)
+            entries.append(
+                {
+                    "sheet_no": frame.get("sheet_no"),
+                    "cell_no": frame.get("cell_no"),
+                    "start_seconds": start,
+                    "end_seconds": end,
+                    "capture_seconds": float(frame.get("capture_seconds") or 0.0),
+                    "chunk_ordinals": tuple(
+                        chunk.ordinal
+                        for chunk in chunks
+                        if chunk.end_seconds > start and chunk.start_seconds < end
+                    ),
+                }
+            )
+    return tuple(entries)
+
+
+def _merge_xhs_video_transcript(
+    caption: Transcript, speech: Transcript | None,
+) -> Transcript:
+    caption_segments = tuple(
+        TranscriptSegment(
+            segment.start_seconds,
+            segment.end_seconds,
+            f"【笔记配文】{segment.text}",
+            segment.speaker,
+        )
+        for segment in caption.segments
+    )
+    speech_segments = tuple(
+        TranscriptSegment(
+            segment.start_seconds,
+            segment.end_seconds,
+            f"【视频口播】{segment.text}",
+            segment.speaker,
+        )
+        for segment in (speech.segments if speech is not None else ())
+    )
+    return Transcript(
+        language=(speech.language if speech and speech.language else caption.language),
+        source_kind="xhs_video",
+        engine=speech.engine if speech else None,
+        segments=caption_segments + speech_segments,
+        position_kind="detail_only",
+    )
 
 
 class TranscriptCoverageError(RuntimeError):
@@ -255,12 +347,10 @@ def _asr_process_entry(
         else:
             if not isinstance(cloud_settings, dict):
                 raise RuntimeError("云端 ASR 配置不完整")
-            from app.adapters.asr.openai_compatible import (
-                OpenAICompatibleTranscriber,
-                TranscriptionSettings,
-            )
+            from app.adapters.asr.openai_compatible import TranscriptionSettings
+            from app.adapters.asr.provider_extensions import create_transcriber
 
-            transcriber = OpenAICompatibleTranscriber(TranscriptionSettings(**cloud_settings))
+            transcriber = create_transcriber(TranscriptionSettings(**cloud_settings))
             result_connection.send({"event": "model_ready"})
             transcript = transcriber.transcribe(Path(audio_path), language=language)
         result_connection.send({"ok": True, "transcript": transcript})
@@ -320,9 +410,11 @@ class AnalysisWorkflow:
     ) -> None:
         self.store = store
         self.archive_root = archive_root
+        cleanup_stale_vision_tempdirs()
         self.asr_model_root = asr_model_root or (resolve_product_data_dir() / "asr-models").resolve()
         self.asr_runtime_root = (asr_runtime_root or self.asr_model_root.parent).resolve()
         self.asr_operation_lock = Lock()
+        self.vision_operation_lock = VISION_OPERATION_LOCK
         self.skills_root = skills_root or (resolve_product_data_dir() / "skills").resolve()
         self.temp_root = temp_root or archive_root / ".tmp"
         self.temp_root.mkdir(parents=True, exist_ok=True)
@@ -349,6 +441,13 @@ class AnalysisWorkflow:
         resume_progress: int = 0,
         resume_checkpoint_dir: str | None = None,
         resume_checkpoint_saved_at: str | None = None,
+        storyboard_reuse: dict[str, object] | None = None,
+        submission_item_id: str | None = None,
+        submission_binding: dict[str, object] | None = None,
+        submission_receipt: dict[str, object] | None = None,
+        submission_season_metadata: dict[str, object] | None = None,
+        content_tag_ids: list[str] | tuple[str, ...] | None = None,
+        initial_job_metadata: dict[str, object] | None = None,
     ) -> tuple[ContentItem, AnalysisRun, Job]:
         if content_id is None:
             content = self.store.create_content(
@@ -379,7 +478,6 @@ class AnalysisWorkflow:
                 summary_prompt_hash=prompt_hash(effective_prompt),
                 prompt_version=prompt_version(effective_prompt),
             )
-        run, job = self.store.create_analysis_run(content.id, settings, priority=priority)
         source_kind = source.transcript.source_kind if source.transcript else None
         subtitle_hit = _is_subtitle_source(source_kind)
         if source.transcript is not None:
@@ -391,9 +489,12 @@ class AnalysisWorkflow:
         else:
             asr_skipped_reason = None
             asr_fallback_reason = "not_applicable"
-        job.metadata = {
+        job_id = new_id("job")
+        job_metadata: dict[str, object] = {
             "source_path": source.source_path,
             "source_url": source.source_url,
+            "source_bvid": source.source_bvid,
+            "source_cid": source.source_cid,
             "source_platform": source.platform.value,
             "source_kind": source_kind,
             "acquisition_method": source.acquisition_method,
@@ -412,7 +513,7 @@ class AnalysisWorkflow:
             "audio_path": source.audio_path,
             "audio_is_temp": source.audio_is_temp,
             "checkpoint_dir": resume_checkpoint_dir
-            or str(self.archive_root / ".checkpoints" / job.id),
+            or str(self.archive_root / ".checkpoints" / job_id),
             "asr_stats": {
                 "subtitle_hit": subtitle_hit,
                 "asr_skipped": source.transcript is not None,
@@ -430,18 +531,60 @@ class AnalysisWorkflow:
                 },
             },
         }
+        if settings.vision_enabled:
+            job_metadata["vision"] = (
+                "queued"
+                if resolve_ffmpeg_binary("ffmpeg") and resolve_ffmpeg_binary("ffprobe")
+                else "failed"
+            )
+            if storyboard_reuse is not None:
+                job_metadata["storyboard_reuse"] = storyboard_reuse
         # R8：写入断点配置身份，重试时据此判断旧摘要是否因换模型/提示词失效。
-        job.metadata["checkpoint_config_fingerprint"] = checkpoint_config_fingerprint(
-            model=str(run.settings_snapshot.get("model") or ""),
-            prompt_hash=str(run.settings_snapshot.get("summary_prompt_hash") or ""),
-            max_chunk_tokens=int(run.settings_snapshot.get("max_chunk_tokens") or 800),
-            language=run.settings_snapshot.get("language"),
+        job_metadata["checkpoint_config_fingerprint"] = checkpoint_config_fingerprint(
+            model=str(settings.model or ""),
+            prompt_hash=str(settings.summary_prompt_hash or ""),
+            max_chunk_tokens=int(settings.max_chunk_tokens or 800),
+            language=settings.language,
+            vision_enabled=bool(settings.vision_enabled),
+            algo_ver=VISION_ALGO_VERSION if settings.vision_enabled else None,
         )
         if resume_checkpoint_saved_at:
-            job.metadata["checkpoint_saved_at"] = resume_checkpoint_saved_at
+            job_metadata["checkpoint_saved_at"] = resume_checkpoint_saved_at
         if resume_checkpoint:
-            job.metadata["last_stable_checkpoint"] = resume_checkpoint
-            job.metadata["resume_checkpoint"] = resume_checkpoint
+            job_metadata["last_stable_checkpoint"] = resume_checkpoint
+            job_metadata["resume_checkpoint"] = resume_checkpoint
+        if submission_item_id is not None and submission_binding is not None:
+            job_metadata.update({
+                "submission_item_id": submission_item_id,
+                "submission_binding": submission_binding,
+                "submission_receipt": submission_receipt or {},
+            })
+        if source.acquisition_method == "queued_link":
+            job_metadata["deferred_link"] = True
+            job_metadata["scan_import"] = True
+        if submission_season_metadata is not None:
+            job_metadata.update({
+                "season_id": submission_season_metadata["season_id"],
+                "collection_title": submission_season_metadata.get("collection_title"),
+                "collection_total": submission_season_metadata.get("collection_total"),
+            })
+        if initial_job_metadata is not None:
+            job_metadata.update(initial_job_metadata)
+        run, job = self.store.create_analysis_run(
+            content.id,
+            settings,
+            priority=priority,
+            job_id=job_id,
+            job_metadata=job_metadata,
+            content_tag_ids=content_tag_ids,
+            submission_item_id=submission_item_id,
+            submission_binding=(
+                dict(submission_binding) if submission_binding is not None else None
+            ),
+        )
+        if content_tag_ids is not None:
+            content = self.store.get_content(content.id)
+        if resume_checkpoint:
             job.checkpoint = resume_checkpoint
             job.progress = max(0, min(99, int(resume_progress)))
         self.store.save_job(job)
@@ -557,34 +700,28 @@ class AnalysisWorkflow:
                     "无法识别视频内容：该视频没有公开字幕，且未配置 ASR 服务。"
                     "请在设置页配置云端 ASR，或下载并选择一个本地 ASR 模型后重试",
                 )
-            from app.adapters.asr.openai_compatible import (
-                OpenAICompatibleTranscriber,
-                TranscriptionSettings,
-            )
+            from app.adapters.asr.openai_compatible import TranscriptionSettings
 
             settings = TranscriptionSettings(
                 api_url=configured_api_url or asr_config.get("cloud_api_url") or DEFAULT_API_URL,
                 api_key=api_key,
                 model=model_id,
+                provider=(asr_config.get("cloud_provider") or self.store.get_setting("asr_provider")),
             )
-            transcriber = OpenAICompatibleTranscriber(settings)
             language = run.settings_snapshot.get("language")
-            if transcriber.__class__.__module__ == "app.adapters.asr.openai_compatible":
-                transcript = self._run_isolated_asr(
-                    job,
-                    engine="cloud",
-                    audio_path=str(audio_path),
-                    language=language,
-                    cloud_settings={
-                        "api_url": settings.api_url,
-                        "api_key": settings.api_key,
-                        "model": settings.model,
-                        "provider": settings.provider,
-                        "timeout_seconds": settings.timeout_seconds,
-                    },
-                )
-            else:
-                transcript = transcriber.transcribe(Path(audio_path), language=language)
+            transcript = self._run_isolated_asr(
+                job,
+                engine="cloud",
+                audio_path=str(audio_path),
+                language=language,
+                cloud_settings={
+                    "api_url": settings.api_url,
+                    "api_key": settings.api_key,
+                    "model": settings.model,
+                    "provider": settings.provider,
+                    "timeout_seconds": settings.timeout_seconds,
+                },
+            )
 
         job.metadata["source_kind"] = transcript.source_kind
         job.metadata["asr_model"] = model_id
@@ -748,6 +885,286 @@ class AnalysisWorkflow:
             _stop_asr_process(process)
             parent_connection.close()
 
+    def _run_isolated_vision_probe(
+        self,
+        job: Job,
+        video_path: str | Path,
+        *,
+        duration_seconds: float,
+        fps: float = 1.0,
+        cancel_event: Event | None = None,
+    ) -> ProbeResult:
+        """Run one numeric video probe in a spawn worker with one global slot."""
+
+        timeout_seconds = min(180.0, max(45.0, duration_seconds * 0.08))
+        last_checked = 0.0
+        stopped = False
+
+        def should_cancel() -> bool:
+            nonlocal last_checked, stopped
+            if cancel_event is not None and cancel_event.is_set():
+                stopped = True
+                return True
+            now = monotonic()
+            if now - last_checked < 0.25:
+                return stopped
+            last_checked = now
+            try:
+                latest = self.store.get_job(job.id)
+            except LookupError:
+                stopped = True
+                return stopped
+            stopped = (
+                latest.state in {JobState.CANCELLED, JobState.PAUSED}
+                or latest.attempt != job.attempt
+                or latest.worker_id != job.worker_id
+            )
+            return stopped
+
+        with self.vision_operation_lock:
+            self._assert_current_attempt(job)
+            try:
+                result = run_probe_isolated(
+                    video_path,
+                    fps=fps,
+                    timeout_seconds=timeout_seconds,
+                    should_cancel=should_cancel,
+                )
+            except VisionWorkerCancelled:
+                self._assert_current_attempt(job)
+                raise
+            self._assert_current_attempt(job)
+            return result
+
+    def _prepare_vision_input(
+        self,
+        job: Job,
+        source_path: str | None,
+        source_url: str | None,
+        workspace: Path,
+        cancel_event: Event,
+        *,
+        allow_sprite: bool = True,
+    ) -> VisionStageResult:
+        if cancel_event.is_set():
+            raise VisionWorkerCancelled("vision preparation cancelled")
+        handoff_path = job.metadata.get("vision_video_path") or job.metadata.get("xhs_video_path")
+        video_path = Path(handoff_path) if isinstance(handoff_path, str) else None
+        if video_path is None or not video_path.is_file():
+            video_path = Path(source_path) if isinstance(source_path, str) else None
+        if video_path is None or not video_path.is_file():
+            if not isinstance(source_url, str) or not source_url.strip():
+                return VisionStageResult("failed")
+            platform = str(job.metadata.get("source_platform") or "")
+            if platform == SourcePlatform.XIAOHONGSHU.value:
+                return VisionStageResult(
+                    "skipped_oversize"
+                    if job.metadata.get("vision") == "skipped_oversize"
+                    else "failed"
+                )
+            if platform != SourcePlatform.BILIBILI.value:
+                return VisionStageResult("failed")
+            cookie = self.store.get_bilibili_session_cookie()
+            bvid, cid = job.metadata.get("source_bvid"), job.metadata.get("source_cid")
+            if allow_sprite and isinstance(bvid, str) and (isinstance(cid, int) or isinstance(cid, str) and cid.isdecimal()):
+                static_ratio = run_vision_source_isolated(
+                    "videoshot", (bvid, int(cid), cookie), workspace,
+                    should_cancel=cancel_event.is_set,
+                )
+                if static_ratio is not None:
+                    return VisionStageResult("sprite_ready", sprite_static_ratio=static_ratio)
+            if cancel_event.is_set():
+                raise VisionWorkerCancelled("vision download cancelled")
+            if not resolve_ffmpeg_binary("ffmpeg") or not resolve_ffmpeg_binary("ffprobe"):
+                return VisionStageResult("failed")
+            downloaded = run_vision_source_isolated(
+                "download", (source_url, workspace / "download", cookie),
+                workspace, should_cancel=cancel_event.is_set,
+            )
+            if downloaded.status != "downloaded" or downloaded.video_path is None:
+                return VisionStageResult(downloaded.status)
+            video_path = downloaded.video_path
+        self._assert_current_attempt(job)
+        probe = self._run_isolated_vision_probe(
+            job, video_path, duration_seconds=180.0, cancel_event=cancel_event,
+        )
+        if probe.static_ratio < DEFAULT_STATIC_THRESHOLD:
+            return VisionStageResult("probe_ready", video_path, probe)
+        storyboard = self._render_vision_storyboard(job, video_path, probe, workspace, cancel_event)
+        return VisionStageResult(
+            "completed" if storyboard.image_paths else "failed", None, probe, storyboard,
+        )
+
+    def _render_vision_storyboard(
+        self,
+        job: Job,
+        video_path: Path,
+        probe: ProbeResult,
+        workspace: Path,
+        cancel_event: Event,
+    ) -> StoryboardOutput:
+        try:
+            if cancel_event.is_set():
+                raise VisionWorkerCancelled("vision storyboard cancelled")
+            with self.vision_operation_lock:
+                self._assert_current_attempt(job)
+                output = run_storyboard_isolated(
+                    video_path, probe.duration_seconds,
+                    probe.duration_seconds < 300 and probe.rough_cut_count > 0,
+                    workspace, portrait=probe.height > probe.width,
+                    should_cancel=cancel_event.is_set,
+                )
+                self._assert_current_attempt(job)
+                return output
+        finally:
+            if video_path.is_relative_to(workspace / "download"):
+                try:
+                    video_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove temporary vision video")
+
+    def _cleanup_vision_video(self, job: Job) -> bool:
+        metadata = job.metadata
+        source_value = metadata.get("source_path")
+        source_path = Path(source_value).resolve() if isinstance(source_value, str) and source_value else None
+        changed = False
+        for key, temporary in (
+            ("vision_video_path", bool(metadata.get("vision_video_is_temp"))),
+            ("xhs_video_path", True),
+        ):
+            value = metadata.get(key)
+            if isinstance(value, str) and value and temporary:
+                candidate = Path(value)
+                if source_path is None or candidate.resolve() != source_path:
+                    cleanup_xhs_video(candidate)
+                    cleanup_target = (
+                        candidate.parent
+                        if candidate.parent.name.startswith("knowledge-xhs-video-")
+                        else candidate
+                    )
+                    if cleanup_target.exists():
+                        continue
+                metadata.pop(key, None)
+                changed = True
+            elif key in metadata:
+                metadata.pop(key, None)
+                changed = True
+        if "vision_video_path" not in metadata and metadata.pop("vision_video_is_temp", None) is not None:
+            changed = True
+        return changed
+
+    @staticmethod
+    def _speech_coverage(transcript: Transcript | None, duration_seconds: float) -> float:
+        if transcript is None or duration_seconds <= 0:
+            return 0.0
+        spoken_seconds = sum(
+            max(0.0, segment.end_seconds - segment.start_seconds)
+            for segment in transcript.segments
+        )
+        return min(1.0, spoken_seconds / duration_seconds)
+
+    def _complete_vision_stage(
+        self,
+        job: Job,
+        transcript: Transcript | None,
+        duration_seconds: float,
+        workspace: Path,
+        executor: ThreadPoolExecutor,
+        future,
+        cancel_event: Event,
+        deadline_at: float,
+    ) -> VisionStageResult:
+        def result_before_deadline(pending_future):
+            while not pending_future.done():
+                self._assert_current_attempt(job)
+                remaining = deadline_at - monotonic()
+                if remaining <= 0:
+                    raise FutureTimeoutError()
+                try:
+                    return pending_future.result(timeout=min(0.25, remaining))
+                except FutureTimeoutError:
+                    if pending_future.done():
+                        return pending_future.result()
+            return pending_future.result()
+
+        result = result_before_deadline(future)
+        sprite_decision = None
+        if result.sprite_static_ratio is not None:
+            decision = decide_vision(
+                result.sprite_static_ratio, self._speech_coverage(transcript, duration_seconds),
+                static_threshold=DEFAULT_STATIC_THRESHOLD,
+                speech_threshold=DEFAULT_SPEECH_THRESHOLD,
+            )
+            job.metadata["vision_decision"] = decision.to_metadata()
+            if decision.decision == "skip":
+                return VisionStageResult("skipped")
+            sprite_decision = decision
+            if deadline_at <= monotonic():
+                raise FutureTimeoutError()
+            result = result_before_deadline(executor.submit(
+                self._prepare_vision_input, job, None, job.metadata.get("source_url"),
+                workspace, cancel_event, allow_sprite=False,
+            ))
+        if result.probe is None:
+            return result
+        decision = sprite_decision or decide_vision(
+            result.probe.static_ratio,
+            self._speech_coverage(transcript, duration_seconds),
+            static_threshold=DEFAULT_STATIC_THRESHOLD,
+            speech_threshold=DEFAULT_SPEECH_THRESHOLD,
+        )
+        job.metadata["vision_decision"] = decision.to_metadata()
+        if decision.decision == "skip":
+            return VisionStageResult("skipped", result.video_path, result.probe)
+        if result.status == "completed":
+            return result
+        if result.video_path is None:
+            return VisionStageResult("failed", None, result.probe)
+        if deadline_at <= monotonic():
+            raise FutureTimeoutError()
+        render_future = executor.submit(
+            self._render_vision_storyboard,
+            job,
+            result.video_path,
+            result.probe,
+            workspace,
+            cancel_event,
+        )
+        storyboard = result_before_deadline(render_future)
+        return VisionStageResult(
+            "completed" if storyboard.image_paths else "failed",
+            result.video_path,
+            result.probe,
+            storyboard,
+        )
+
+    @staticmethod
+    def _storyboard_from_reuse(value: object) -> StoryboardOutput | None:
+        if not isinstance(value, dict):
+            return None
+        manifest = value.get("manifest")
+        files = value.get("files")
+        if not isinstance(manifest, dict) or not isinstance(files, dict):
+            return None
+        sheets = manifest.get("sheets")
+        if not isinstance(sheets, list):
+            return None
+        ordered_paths: list[Path] = []
+        for sheet in sorted(
+            (item for item in sheets if isinstance(item, dict)),
+            key=lambda item: int(item.get("sheet_no") or 0),
+        ):
+            filename = Path(str(sheet.get("file") or "")).name
+            path_value = files.get(filename)
+            if not isinstance(path_value, str) or not Path(path_value).is_file():
+                return None
+            ordered_paths.append(Path(path_value))
+        if len(ordered_paths) != len(sheets) or not ordered_paths:
+            return None
+        render = manifest.get("render")
+        quality = render.get("jpeg_quality", 85) if isinstance(render, dict) else 85
+        return StoryboardOutput(tuple(ordered_paths), manifest, 0, int(quality))
+
     def _summary_settings_for_run(self, run: AnalysisRun) -> SummarySettings:
         snapshot = run.settings_snapshot
         summary_config = dict(snapshot.get("summary_config") or {})
@@ -860,24 +1277,34 @@ class AnalysisWorkflow:
         if not raw:
             return None
         encoded = base64.b64encode(raw).decode("ascii")
-        return f"data:image/jpeg;base64,{encoded}"
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime_type = "image/png"
+        elif raw.startswith(b"\xff\xd8\xff"):
+            mime_type = "image/jpeg"
+        elif raw.startswith((b"GIF87a", b"GIF89a")):
+            mime_type = "image/gif"
+        elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+            mime_type = "image/webp"
+        else:
+            detected, _encoding = mimetypes.guess_type(path.name)
+            mime_type = detected if detected and detected.startswith("image/") else "image/jpeg"
+        return f"data:{mime_type};base64,{encoded}"
 
     @staticmethod
     def _should_fallback_to_text_only(error: SummaryProviderError) -> bool:
         message = str(error).lower()
-        return any(
+        if "http 413" in message or any(
             marker in message
-            for marker in (
-                "http 400",
-                "http 415",
-                "http 422",
-                "image",
-                "vision",
-                "multimodal",
-                "input_image",
-                "image_url",
-                "unsupported",
-            )
+            for marker in ("payload too large", "request entity too large", "request body too large")
+        ):
+            return True
+        image_error = any(
+            marker in message
+            for marker in ("image", "vision", "multimodal", "input_image", "image_url", "图片", "画面")
+        )
+        return image_error and any(
+            marker in message
+            for marker in ("http 400", "http 415", "http 422", "unsupported", "not supported", "rejected", "invalid")
         )
 
     def _summarize_with_ai(
@@ -889,7 +1316,12 @@ class AnalysisWorkflow:
         template: str | None = None,
         material_level: str = "M2",
         summary_image_path: str | None = None,
+        summary_image_paths: tuple[str, ...] = (),
+        storyboard_index: tuple[dict[str, object], ...] = (),
         metadata_sink: dict[str, object] | None = None,
+        video_cover_only: bool = False,
+        xhs_video: bool = False,
+        xhs_voiceover_available: bool | None = None,
     ):
         if material_level == "M0":
             raise SummaryGenerationError("M0 材料不足，不能生成正文总结")
@@ -934,6 +1366,13 @@ class AnalysisWorkflow:
         }
         if content.kind in {ContentKind.ARTICLE, ContentKind.IMAGE, ContentKind.PDF}:
             kwargs["text_material"] = True
+        if content.kind is ContentKind.IMAGE and not chunks:
+            kwargs["image_only"] = True
+        if video_cover_only:
+            kwargs["video_cover_only"] = True
+        if xhs_video:
+            kwargs["xhs_video"] = True
+            kwargs["xhs_voiceover_available"] = xhs_voiceover_available
         if template is not None:
             get_summary_template(template)
             kwargs["template"] = template
@@ -941,16 +1380,68 @@ class AnalysisWorkflow:
         if style_id != "general":
             kwargs["style"] = style_id
 
-        image_data_url = self._encode_summary_image_data_url(summary_image_path)
-        if image_data_url is not None:
-            kwargs["image_data_urls"] = (image_data_url,)
+        entries_by_sheet: dict[int, list[dict[str, object]]] = {}
+        for entry in storyboard_index:
+            sheet_no = entry.get("sheet_no")
+            if isinstance(sheet_no, int):
+                entries_by_sheet.setdefault(sheet_no, []).append(entry)
+
+        sheets = []
+        for sheet_no, path in enumerate(summary_image_paths, 1):
+            encoded = self._encode_summary_image_data_url(path)
+            if encoded is not None:
+                entries = entries_by_sheet.get(sheet_no, [])
+                start = min((float(item["start_seconds"]) for item in entries), default=float(sheet_no))
+                end = max((float(item["end_seconds"]) for item in entries), default=start)
+                dwell = max(
+                    (float(item["end_seconds"]) - float(item["start_seconds"]) for item in entries),
+                    default=0.0,
+                )
+                sheets.append(((start + end) / 2, dwell, sheet_no, encoded))
+        sheets.sort(key=lambda item: item[0])
+        cover = self._encode_summary_image_data_url(summary_image_path) if summary_image_path else None
+        sizes = [len(encoded.partition(",")[2]) for _, _, _, encoded in sheets]
+        if cover and (
+            len(sheets) + 1 > MAX_SHEETS_PER_REQUEST
+            or sum(sizes) + len(cover.partition(",")[2]) > MAX_BASE64_BYTES
+        ):
+            cover = None
+        for limit in range(min(len(sheets), MAX_SHEETS_PER_REQUEST), -1, -1):
+            kept = timeline_indices(sheets, limit, timestamp=lambda item: item[0], dwell=lambda item: item[1])
+            if sum(sizes[index] for index in kept) <= MAX_BASE64_BYTES:
+                break
+        image_data_urls = tuple(sheets[index][3] for index in kept) + ((cover,) if cover else ())
+        if not chunks and not image_data_urls:
+            if metadata_sink is not None:
+                metadata_sink["summary_image_used"] = False
+                metadata_sink["material_source"] = "source_preview"
+            return None
+        if image_data_urls:
+            kwargs["image_data_urls"] = image_data_urls
+            kwargs["storyboard_index"] = tuple(
+                {**entry, "sheet_no": number}
+                for number, index in enumerate(kept, 1)
+                for entry in entries_by_sheet.get(sheets[index][2], ())
+            )
             if metadata_sink is not None:
                 metadata_sink["summary_image_used"] = True
 
         try:
             return summarizer.summarize_chunks(**kwargs)
         except SummaryProviderError as error:
-            if image_data_url is not None and self._should_fallback_to_text_only(error):
+            if image_data_urls and self._should_fallback_to_text_only(error):
+                if not chunks:
+                    message = (
+                        "总结模型不支持图片理解，无法生成可靠的图片总结。"
+                        if content.kind is ContentKind.IMAGE
+                        else "总结模型不支持图片理解，无法生成封面预览。"
+                        if video_cover_only
+                        else "总结模型不支持图片理解，无法生成可靠的画面总结。"
+                    )
+                    if metadata_sink is not None:
+                        metadata_sink["summary_image_used"] = False
+                        metadata_sink["summary_image_fallback"] = "model_unsupported_image"
+                    raise SummaryVisualUnavailable(message) from error
                 logger.warning(
                     "Summary model rejected image input for %s, falling back to text-only: %s",
                     content.id,
@@ -959,7 +1450,13 @@ class AnalysisWorkflow:
                 if metadata_sink is not None:
                     metadata_sink["summary_image_used"] = False
                     metadata_sink["summary_image_fallback"] = "model_unsupported_image"
+                    metadata_sink["vision"] = "failed"
                 kwargs.pop("image_data_urls", None)
+                kwargs.pop("storyboard_index", None)
+                if not chunks:
+                    if metadata_sink is not None:
+                        metadata_sink["material_source"] = "source_preview"
+                    return None
                 return summarizer.summarize_chunks(**kwargs)
             raise
 
@@ -1091,13 +1588,13 @@ class AnalysisWorkflow:
             for chunk in chunks
         ]
 
-    def _chunks_from_dict(self, value: object) -> tuple:
+    def _chunks_from_dict(self, value: object, *, allow_empty: bool = False) -> tuple:
         if not isinstance(value, list):
             raise RuntimeError("分段阶段性产物格式无效，无法恢复")
         from app.domain.models import Chunk
 
         chunks = tuple(Chunk(**item) for item in value if isinstance(item, dict))
-        if not chunks:
+        if not chunks and not allow_empty:
             raise RuntimeError("分段阶段性产物没有内容，无法恢复")
         return chunks
 
@@ -1123,6 +1620,15 @@ class AnalysisWorkflow:
     def run(self, job_id: str, transcript: Transcript | None, *, acquire_source=None) -> None:
         """Advance a job and reuse persisted checkpoints after a restart."""
 
+        vision_executor = None
+        vision_future = None
+        vision_workspace = None
+        vision_cancel_event = None
+        vision_enabled = False
+        vision_deadline = None
+        vision_timer = None
+        storyboard_output = None
+        xhs_caption_transcript = None
         try:
             job = self.store.get_job(job_id)
             if job.state in {
@@ -1141,6 +1647,84 @@ class AnalysisWorkflow:
             job.metadata["active_stage"] = "queue"
             self.store.save_job(job)
             run = self.store.get_analysis_run(job.analysis_run_id)
+            content = self.store.get_content(run.content_id)
+            caption_snapshot = job.metadata.get("xhs_caption_transcript")
+            if (
+                job.metadata.get("xhs_video_note")
+                and isinstance(caption_snapshot, dict)
+            ):
+                try:
+                    xhs_caption_transcript = transcript_from_dict(caption_snapshot)
+                except (TypeError, ValueError):
+                    xhs_caption_transcript = None
+            if transcript is not None and transcript.source_kind == "xhs_video":
+                xhs_caption_transcript = None
+            elif (
+                job.metadata.get("xhs_video_note")
+                and transcript is not None
+            ):
+                if xhs_caption_transcript is None:
+                    xhs_caption_transcript = transcript
+                    job.metadata["xhs_caption_transcript"] = transcript_to_dict(transcript)
+                transcript = None
+            vision_enabled = (
+                bool(run.settings_snapshot.get("vision_enabled"))
+                and (
+                    content.kind is ContentKind.VIDEO
+                    or (
+                        content.source.platform is SourcePlatform.XIAOHONGSHU
+                        and bool(
+                            job.metadata.get("xhs_video_url")
+                            or job.metadata.get("vision_video_path")
+                            or job.metadata.get("storyboard_reuse")
+                        )
+                    )
+                    or bool(job.metadata.get("storyboard_reuse"))
+                )
+            )
+            xhs_video_pending = (
+                job.metadata.get("source_platform") == SourcePlatform.XIAOHONGSHU.value
+                and job.metadata.get("deferred_link")
+                and bool(job.metadata.get("xhs_video_url"))
+            )
+            if vision_enabled:
+                storyboard_output = self._storyboard_from_reuse(
+                    job.metadata.get("storyboard_reuse")
+                )
+                if storyboard_output is not None:
+                    job.metadata["vision"] = "reused"
+                else:
+                    job.metadata.pop("storyboard_reuse", None)
+
+            def start_vision_stage() -> None:
+                nonlocal vision_executor, vision_future, vision_workspace, vision_cancel_event, vision_deadline, vision_timer
+                if not vision_enabled or vision_future is not None or storyboard_output is not None:
+                    return
+                if vision_workspace is None:
+                    vision_workspace = TemporaryDirectory(prefix=VISION_TEMP_PREFIX)
+                if vision_executor is None:
+                    vision_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="video-vision"
+                    )
+                if vision_cancel_event is None:
+                    vision_cancel_event = Event()
+                job.metadata["vision"] = "running"
+                self.store.save_job(job)
+                duration = float(content.duration_seconds or 0.0)
+                budget = min(180.0, max(45.0, duration * 0.08))
+                vision_deadline = monotonic() + budget
+                vision_timer = Timer(budget, vision_cancel_event.set)
+                vision_timer.daemon = True
+                vision_timer.start()
+                vision_future = vision_executor.submit(
+                    self._prepare_vision_input,
+                    job,
+                    job.metadata.get("vision_video_path") or job.metadata.get("source_path"),
+                    job.metadata.get("source_url"),
+                    Path(vision_workspace.name),
+                    vision_cancel_event,
+                )
+
             check = summary_configuration_check(self.store)
             if check.blocking:
                 job.metadata["failure"] = dict(
@@ -1177,8 +1761,23 @@ class AnalysisWorkflow:
                 job.transition(JobState.ACQUIRING)
             job.metadata["active_stage"] = "source"
             self.store.save_job(job)
+            vision_asr_engine = (
+                (run.settings_snapshot.get("asr_config") or {}).get("engine")
+                or run.settings_snapshot.get("asr_engine")
+                or self.store.get_setting("asr_engine")
+                or "cloud"
+            )
+            vision_cloud_ready = cloud_asr_ready(self.store)
+            vision_local_ready = local_asr_ready(
+                self.store,
+                self.asr_model_root,
+                runtime_root=self.asr_runtime_root,
+            )
+            vision_can_parallelize = (
+                vision_asr_engine != "local" and vision_cloud_ready
+            )
             if job.metadata.get("deferred_link"):
-                source = acquire_source(job)
+                source = acquire_source(job, transcript)
                 try:
                     self._assert_current_attempt(job)
                 except (WorkflowPaused, WorkflowCancelled):
@@ -1194,9 +1793,12 @@ class AnalysisWorkflow:
                 job.metadata.update({
                     "deferred_link": False,
                     "source_url": source.source_url,
+                    "source_bvid": source.source_bvid,
+                    "source_cid": source.source_cid,
                     "source_kind": transcript.source_kind if transcript else None,
                     "source_note": source.source_note,
                     "acquisition_method": source.acquisition_method,
+                    "source_path": source.source_path,
                     "audio_path": source.audio_path,
                     "audio_is_temp": source.audio_is_temp,
                     "summary_image_path": source.summary_image_path,
@@ -1208,14 +1810,68 @@ class AnalysisWorkflow:
                     self._write_checkpoint(job, "transcript", transcript_to_dict(transcript))
                     job.metadata["resume_checkpoint"] = "transcript_ready"
                 self.store.save_job(job)
+            content = self.store.get_content(run.content_id)
+            if (
+                vision_enabled
+                and xhs_video_pending
+                and vision_future is None
+                and job.metadata.get("vision") not in {"failed", "skipped_oversize"}
+            ):
+                start_vision_stage()
+            visual_mode = job.metadata.get("visual_only_mode")
+            if transcript is None and content.kind is ContentKind.IMAGE:
+                visual_mode = "image_only"
+                transcript = Transcript(
+                    language=run.settings_snapshot.get("language"),
+                    source_kind="image_only",
+                    engine=None,
+                    segments=(),
+                    source_coverage_complete=True,
+                )
+            elif transcript is None and content.kind is ContentKind.VIDEO and not job.metadata.get("audio_path"):
+                visual_mode = (
+                    "video_cover"
+                    if self._encode_summary_image_data_url(job.metadata.get("summary_image_path"))
+                    else "video_unavailable"
+                )
+                job.metadata["video_cover_fallback_reason"] = (
+                    "video_audio_unavailable" if visual_mode == "video_cover"
+                    else "video_audio_and_cover_unavailable"
+                )
+                transcript = Transcript(
+                    language=run.settings_snapshot.get("language"),
+                    source_kind="video_cover_preview",
+                    engine=None,
+                    segments=(),
+                )
+            if visual_mode:
+                job.metadata["visual_only_mode"] = visual_mode
+                self.store.save_job(job)
             if transcript is None and resume_checkpoint in {"transcript_ready", "chunks_ready", "summary_ready"}:
                 saved_transcript = self._read_checkpoint(job, "transcript")
                 if saved_transcript is not None:
                     transcript = transcript_from_dict(saved_transcript)
+                    if transcript.source_kind == "xhs_video":
+                        xhs_caption_transcript = None
                     job.metadata["source_kind"] = transcript.source_kind
                     job.metadata.setdefault("stage_results", {})["transcription"] = "reused"
+            if vision_enabled and not xhs_video_pending and (
+                transcript is not None
+                or vision_can_parallelize
+                or not (vision_cloud_ready or vision_local_ready)
+                or not job.metadata.get("audio_path")
+            ):
+                start_vision_stage()
             stats = _asr_stats(job)
-            if transcript is not None:
+            if visual_mode:
+                stats["asr_skipped"] = True
+                stats["asr_skipped_reason"] = visual_mode
+                stats["asr_fallback_reason"] = job.metadata.get("video_cover_fallback_reason")
+                stats["asr_elapsed_seconds"] = 0.0
+                stats["asr_rtf"] = 0.0
+                stats["phase_seconds"]["asr"] = 0.0
+                stats["phase_seconds"]["merge"] = 0.0
+            elif transcript is not None:
                 subtitle_hit = _is_subtitle_source(transcript.source_kind)
                 stats["subtitle_hit"] = subtitle_hit
                 stats["asr_skipped"] = True
@@ -1239,25 +1895,223 @@ class AnalysisWorkflow:
                 or self.store.get_setting("asr_engine")
                 or "cloud"
             )
-            if (
-                transcript is None
-                and effective_engine != "local"
-                and not cloud_asr_ready(self.store)
-                and not local_asr_ready(
+            selected_asr_ready = (
+                local_asr_ready(
                     self.store,
                     self.asr_model_root,
                     runtime_root=self.asr_runtime_root,
                 )
+                if effective_engine == "local"
+                else cloud_asr_ready(self.store)
+                or local_asr_ready(
+                    self.store,
+                    self.asr_model_root,
+                    runtime_root=self.asr_runtime_root,
+                )
+            )
+            if transcript is None and not selected_asr_ready and not vision_enabled:
+                if xhs_caption_transcript is not None:
+                    transcript = _merge_xhs_video_transcript(
+                        xhs_caption_transcript,
+                        None,
+                    )
+                    xhs_caption_transcript = None
+                    stats["asr_skipped"] = True
+                    stats["asr_skipped_reason"] = "asr_unconfigured_caption_fallback"
+                elif content.kind is ContentKind.VIDEO and not job.metadata.get("audio_path"):
+                    visual_mode = (
+                        "video_cover"
+                        if self._encode_summary_image_data_url(job.metadata.get("summary_image_path"))
+                        else "video_unavailable"
+                    )
+                    job.metadata["visual_only_mode"] = visual_mode
+                    job.metadata["video_cover_fallback_reason"] = (
+                        "asr_not_configured" if visual_mode == "video_cover"
+                        else "asr_not_configured_and_cover_unavailable"
+                    )
+                    stats["asr_skipped"] = True
+                    stats["asr_skipped_reason"] = visual_mode
+                    stats["asr_fallback_reason"] = job.metadata["video_cover_fallback_reason"]
+                    transcript = Transcript(
+                        language=run.settings_snapshot.get("language"),
+                        source_kind="video_cover_preview",
+                        engine=None,
+                        segments=(),
+                    )
+                    self.store.save_job(job)
+                elif content.kind is not ContentKind.VIDEO:
+                    raise WorkflowAsrError(
+                        JobErrorCode.ASR_CLOUD_NOT_CONFIGURED,
+                        "未取得可用字幕，且未配置可用的语音识别",
+                    )
+            job = self._advance(job, JobState.TRANSCRIBING, 40, "transcribing")
+            cloud_vision_join = (
+                transcript is None and vision_future is not None and vision_can_parallelize
+            )
+            xhs_material = job.metadata.get("xhs_video_material")
+            audio_unavailable = (
+                isinstance(xhs_material, dict)
+                and xhs_material["asr_status"] in {"no_speech", "failed"}
+                and not job.metadata.get("audio_path")
+            )
+            if transcript is None and not audio_unavailable and (
+                selected_asr_ready or (not vision_enabled and not job.metadata.get("xhs_video_note"))
             ):
+                with self.asr_operation_lock:
+                    try:
+                        transcript = self._transcribe(job)
+                    except (WorkflowPaused, WorkflowCancelled):
+                        raise
+                    except Exception as error:
+                        material = job.metadata.get("xhs_video_material")
+                        if isinstance(material, dict):
+                            material["asr_status"] = (
+                                "unavailable" if isinstance(error, WorkflowAsrError) and error.code in {
+                                    JobErrorCode.ASR_CLOUD_NOT_CONFIGURED,
+                                    JobErrorCode.ASR_LOCAL_MODEL_NOT_INSTALLED,
+                                    JobErrorCode.ASR_RUNTIME_UNAVAILABLE,
+                                } else "failed"
+                            )
+                            self.store.save_job(job)
+                        if not job.metadata.get("xhs_video_note"):
+                            raise
+                        logger.warning(
+                            "XHS video ASR failed; checking remaining evidence for %s: %s",
+                            content.id,
+                            redact_log_text(str(error)),
+                        )
+                        job.metadata["xhs_video_asr_fallback"] = "caption"
+            if vision_enabled and vision_future is None and job.metadata.get("vision") not in {"failed", "skipped_oversize"}:
+                start_vision_stage()
+            if vision_enabled and vision_future is not None:
+                try:
+                    vision_result = self._complete_vision_stage(
+                        job,
+                        transcript,
+                        float(content.duration_seconds or 0.0),
+                        Path(vision_workspace.name),
+                        vision_executor,
+                        vision_future,
+                        vision_cancel_event,
+                        min(vision_deadline, monotonic() + 45.0) if cloud_vision_join else vision_deadline,
+                    )
+                    storyboard_output = vision_result.storyboard
+                    job.metadata["vision"] = vision_result.status
+                    if storyboard_output is not None:
+                        job.metadata["storyboard_manifest"] = storyboard_output.manifest
+                        job.metadata["storyboard_paths"] = [
+                            str(path) for path in storyboard_output.image_paths
+                        ]
+                except (FutureTimeoutError, VisionWorkerCancelled):
+                    vision_cancel_event.set()
+                    job.metadata["vision"] = "timeout_skipped"
+                except (WorkflowPaused, WorkflowCancelled):
+                    raise
+                except Exception as error:
+                    job.metadata["vision"] = "failed"
+                    logger.warning(
+                        "Vision stage failed for %s: %s",
+                        content.id,
+                        redact_log_text(str(error)),
+                    )
+                vision_timer.cancel()
+                vision_executor.shutdown(wait=True, cancel_futures=True)
+                vision_executor = None
+                if not vision_cancel_event.is_set() and vision_workspace is not None:
+                    shutil.rmtree(Path(vision_workspace.name) / "download", ignore_errors=True)
+                self.store.save_job(job)
+            if job.metadata.get("xhs_video_note"):
+                if transcript is not None:
+                    if transcript.source_kind == "xhs_video":
+                        voiceover_available = any(
+                            segment.text.strip().startswith("【视频口播】")
+                            for segment in transcript.segments
+                        )
+                    else:
+                        voiceover_available = (
+                            transcript.source_kind == "asr"
+                            and any(segment.text.strip() for segment in transcript.segments)
+                        )
+                    job.metadata["xhs_voiceover_available"] = voiceover_available
+                else:
+                    job.metadata.setdefault("xhs_voiceover_available", False)
+            material = job.metadata.get("xhs_video_material")
+            if isinstance(material, dict):
+                if material["asr_status"] == "pending":
+                    if job.metadata.get("xhs_video_asr_fallback"):
+                        material["asr_status"] = "failed"
+                    elif transcript is not None and transcript.source_kind == "asr":
+                        material["asr_status"] = "transcribed" if job.metadata.get("xhs_voiceover_available") else "no_speech"
+                    else:
+                        material["asr_status"] = "unavailable"
+                if material["vision_status"] == "pending":
+                    material["vision_status"] = (
+                        "ready" if storyboard_output is not None and storyboard_output.image_paths
+                        else "failed"
+                    )
+                self.store.save_job(job)
+            if xhs_caption_transcript is not None:
+                transcript = _merge_xhs_video_transcript(
+                    xhs_caption_transcript,
+                    transcript,
+                )
+                xhs_caption_transcript = None
+                job.metadata.pop("xhs_caption_transcript", None)
+            if job.metadata.get("xhs_video_note") and not (
+                (transcript is not None and any(segment.text.strip() for segment in transcript.segments))
+                or (storyboard_output is not None and storyboard_output.image_paths)
+            ):
+                job.metadata["failure"] = {
+                    "stage": "source", "type": "xhs_video_material_insufficient",
+                    "reason": "没有可总结的视频内容",
+                    "suggestion": "请检查口播转写或重新导入并开启画面识别",
+                    "action": "change_source",
+                }
+                self.store.save_job(job)
+                raise SummaryGenerationError("没有可总结的视频内容")
+            if transcript is None and vision_enabled:
+                if storyboard_output is None or not storyboard_output.image_paths:
+                    if job.metadata.get("vision") != "skipped":
+                        raise SummaryGenerationError("未取得可用字幕，且未能提取可用画面。请检查视频来源后重试。")
+                    raise WorkflowAsrError(
+                        JobErrorCode.ASR_CLOUD_NOT_CONFIGURED,
+                        "未取得可用字幕，且未能提取可用画面。请配置 ASR，或检查视频来源后重试。",
+                    )
+                transcript = Transcript(
+                    content.language,
+                    "vision_only",
+                    "vision",
+                    (),
+                )
+            if (
+                vision_enabled
+                and not transcript.segments
+                and storyboard_output is not None
+                and storyboard_output.image_paths
+            ):
+                job.metadata["material_source"] = "vision_only"
+            if transcript is None:
                 raise WorkflowAsrError(
                     JobErrorCode.ASR_CLOUD_NOT_CONFIGURED,
                     "未取得可用字幕，且未配置可用的语音识别",
                 )
-            job = self._advance(job, JobState.TRANSCRIBING, 40, "transcribing")
-            if transcript is None:
-                with self.asr_operation_lock:
-                    transcript = self._transcribe(job)
             self._assert_current_attempt(job)
+            if (
+                content.kind is ContentKind.VIDEO
+                and transcript.source_kind == "asr"
+                and not transcript.segments
+            ):
+                visual_mode = (
+                    "video_cover"
+                    if self._encode_summary_image_data_url(job.metadata.get("summary_image_path"))
+                    else "video_unavailable"
+                )
+                job.metadata["visual_only_mode"] = visual_mode
+                job.metadata["video_cover_fallback_reason"] = (
+                    "asr_no_speech" if visual_mode == "video_cover"
+                    else "asr_no_speech_and_cover_unavailable"
+                )
+                stats["asr_fallback_reason"] = job.metadata["video_cover_fallback_reason"]
             # 两条 ASR 路径（faster-whisper 单次、云端）都要记录
             # 「跑通了但没有文本」，否则 M0 只能落到通用空态，分不清是否无人声。
             # 字幕源空段落不算无语音，仍走通用空态。
@@ -1273,10 +2127,37 @@ class AnalysisWorkflow:
             self.store.save_job(job)
             run = self.store.get_analysis_run(job.analysis_run_id)
             content = self.store.get_content(run.content_id)
-            if content.kind is ContentKind.VIDEO:
-                material_level = _validate_video_transcript(
-                    transcript, content.duration_seconds
+            if (
+                content.kind is ContentKind.VIDEO
+                and job.metadata.get("xhs_video_note")
+                and any(
+                    segment.text.strip().startswith("【笔记配文】")
+                    for segment in transcript.segments
                 )
+            ):
+                material_level = "M1"
+            elif content.kind is ContentKind.IMAGE:
+                material_level = "M2" if visual_mode == "image_only" and job.metadata.get("summary_image_path") else "M0"
+            elif visual_mode == "video_cover":
+                material_level = "M1"
+            elif visual_mode == "video_unavailable" and not (
+                storyboard_output is not None and storyboard_output.image_paths
+            ):
+                material_level = "M0"
+            elif content.kind is ContentKind.VIDEO:
+                if (
+                    job.metadata.get("xhs_video_note")
+                    and transcript.source_kind == "xhs_video"
+                    and transcript.segments
+                    and content.duration_seconds is None
+                ):
+                    material_level = "M1"
+                else:
+                    material_level = _validate_video_transcript(
+                        transcript, content.duration_seconds
+                    )
+                if storyboard_output is not None and storyboard_output.image_paths:
+                    material_level = "M1"
             else:
                 material_level = (
                     "M2" if transcript.segments and transcript.source_coverage_complete is True
@@ -1297,7 +2178,13 @@ class AnalysisWorkflow:
             if resume_checkpoint in {"chunks_ready", "summary_ready"}:
                 saved_chunks = self._read_checkpoint(job, "chunks")
                 if saved_chunks is not None:
-                    chunks = self._chunks_from_dict(saved_chunks)
+                    chunks = self._chunks_from_dict(
+                        saved_chunks,
+                        allow_empty=bool(
+                            job.metadata.get("visual_only_mode")
+                            or job.metadata.get("material_source") == "vision_only"
+                        ),
+                    )
                     job.metadata.setdefault("stage_results", {})["chunking"] = "reused"
             if chunks is None:
                 chunks = chunk_transcript(transcript, max_tokens=chunk_limit)
@@ -1319,13 +2206,26 @@ class AnalysisWorkflow:
                         job.metadata.setdefault("stage_results", {})["summary"] = "reused"
             if summary is None:
                 if material_level == "M0":
-                    empty_text = (
-                        "未检测到可转写的语音内容。本文无相关字幕。"
-                        "该视频可能是纯音乐、纯画面或无人声演示；"
-                        "可改用带字幕的来源，或手动补充正文。"
-                        if job.metadata.get("asr_no_speech")
-                        else "尚未取得可用正文材料。"
-                    )
+                    if content.kind is ContentKind.IMAGE:
+                        empty_text = (
+                            "图片下载失败，无法生成图像总结。"
+                            if job.metadata.get("summary_image_fallback") == "image_download_failed"
+                            else "图片材料不可用，无法生成图像总结。"
+                        )
+                    elif visual_mode == "video_unavailable":
+                        empty_text = (
+                            "未取得可用音轨，且封面不可用，无法识别该视频内容。"
+                            if job.metadata.get("video_cover_fallback_reason") == "video_audio_and_cover_unavailable"
+                            else "ASR 未取得语音内容，且封面不可用，无法识别该视频内容。"
+                        )
+                    else:
+                        empty_text = (
+                            "未检测到可转写的语音内容。本文无相关字幕。"
+                            "该视频可能是纯音乐、纯画面或无人声演示；"
+                            "可改用带字幕的来源，或手动补充正文。"
+                            if job.metadata.get("asr_no_speech")
+                            else "尚未取得可用正文材料。"
+                        )
                     summary = SummaryResult(
                         markdown=f"# 来源预览\n\n## 材料\n\n{empty_text}",
                         overview=empty_text,
@@ -1341,16 +2241,64 @@ class AnalysisWorkflow:
                             summary_strength,
                             material_level=material_level,
                             summary_image_path=job.metadata.get("summary_image_path"),
+                            summary_image_paths=(
+                                tuple(str(path) for path in storyboard_output.image_paths)
+                                if storyboard_output is not None
+                                else ()
+                            ),
+                            storyboard_index=(
+                                _storyboard_summary_index(storyboard_output.manifest, chunks)
+                                if storyboard_output is not None
+                                else ()
+                            ),
                             metadata_sink=job.metadata,
+                            video_cover_only=(
+                                visual_mode == "video_cover"
+                                and not (
+                                    storyboard_output is not None
+                                    and storyboard_output.image_paths
+                                )
+                            ),
+                            xhs_video=bool(job.metadata.get("xhs_video_note")),
+                            xhs_voiceover_available=(
+                                bool(job.metadata.get("xhs_voiceover_available"))
+                                if job.metadata.get("xhs_video_note")
+                                else None
+                            ),
+                        )
+                    except SummaryVisualUnavailable as error:
+                        material_level = "M0"
+                        job.metadata["material_level"] = material_level
+                        job.metadata["summary_strength"] = None
+                        job.metadata["summary_kind"] = "source_preview"
+                        summary = SummaryResult(
+                            markdown=f"# 来源预览\n\n## 材料\n\n{error}",
+                            overview=str(error),
+                            key_points=(),
                         )
                     except SummaryGenerationError:
                         raise
                     except Exception as error:
                         raise SummaryGenerationError(f"总结生成失败：{error}") from error
+                    if summary is None:
+                        material_level = "M0"
+                        job.metadata["material_level"] = material_level
+                        job.metadata["summary_strength"] = None
+                        empty_text = "没有可用于总结的画面或转写。可改用带字幕的来源，或配置 ASR 后重试。"
+                        summary = SummaryResult(
+                            markdown=f"# 来源预览\n\n## 材料\n\n{empty_text}",
+                            overview=empty_text,
+                            key_points=(),
+                        )
+                        job.metadata["summary_kind"] = "source_preview"
             stats = _asr_stats(job)
             stats["phase_seconds"]["summary"] = max(0.0, monotonic() - summary_started)
             if not summary.markdown.strip():
                 raise SummaryGenerationError("总结生成失败，未产生可用总结内容，请重试")
+            if material_level == "M1" and job.metadata.get("material_source") == "vision_only":
+                notice = "> 仅基于画面生成。语音未分析。"
+                if notice not in summary.markdown:
+                    summary = replace(summary, markdown=f"{summary.markdown.rstrip()}\n\n{notice}\n")
             self._assert_current_attempt(job)
             self._write_checkpoint(job, "summary", self._summary_to_dict(summary))
             summary_config = run.settings_snapshot.get("summary_config") or {}
@@ -1413,18 +2361,40 @@ class AnalysisWorkflow:
                 material_level=material_level,
             )
             self._assert_current_attempt(job)
+            if isinstance(material, dict):
+                record["xhs_video_material"] = dict(material)
             paths = write_archive(
                 self.archive_root,
                 ArchiveBundle(
                     record=record,
                     summary_markdown=summary.markdown,
                     transcript=transcript_to_dict(transcript),
+                    storyboard_manifest=(
+                        storyboard_output.manifest
+                        if storyboard_output is not None and storyboard_output.image_paths
+                        else None
+                    ),
+                    storyboard_files=(
+                        {
+                            path.name: path
+                            for path in storyboard_output.image_paths
+                        }
+                        if storyboard_output is not None and storyboard_output.image_paths
+                        else None
+                    ),
                 ),
                 batch_name=job.metadata.get("archive_batch_name"),
                 item_number=job.metadata.get("archive_item_number"),
             )
 
             job.metadata["archive_path"] = str(paths.directory)
+            if storyboard_output is not None and storyboard_output.image_paths:
+                job.metadata["storyboard_manifest"] = storyboard_output.manifest
+                job.metadata["storyboard_paths"] = [
+                    str(paths.directory / "storyboard" / path.name)
+                    for path in storyboard_output.image_paths
+                ]
+                job.metadata.pop("storyboard_reuse", None)
             self._persist_summary_image_to_archive(job, paths.directory)
             job.metadata["summary_preview"] = summary.overview
             self._assert_current_attempt(job)
@@ -1456,6 +2426,23 @@ class AnalysisWorkflow:
                     f"transcript:segment:{ordinal}"
                     for ordinal, _segment in enumerate(transcript.segments, start=1)
                 ]
+                storyboard_sheets = (
+                    (storyboard_output.manifest.get("sheets") or [])
+                    if storyboard_output is not None and job.metadata.get("summary_image_used")
+                    else []
+                )
+                processed_source_refs.extend(
+                    f"vision:sheet:{int(sheet['sheet_no']):02d}"
+                    for sheet in storyboard_sheets
+                    if isinstance(sheet, dict) and isinstance(sheet.get("sheet_no"), int)
+                )
+                vision_frames = [
+                    frame
+                    for sheet in storyboard_sheets
+                    if isinstance(sheet, dict)
+                    for frame in sheet.get("frames", [])
+                    if isinstance(frame, dict)
+                ]
                 version = self.store.create_summary_version(
                     content.id,
                     summary.markdown,
@@ -1478,6 +2465,14 @@ class AnalysisWorkflow:
                             default=None,
                         ),
                         "source_kind": transcript.source_kind,
+                        "visual_start_seconds": min(
+                            (float(frame.get("start_seconds") or 0.0) for frame in vision_frames),
+                            default=None,
+                        ),
+                        "visual_end_seconds": max(
+                            (float(frame.get("end_seconds") or 0.0) for frame in vision_frames),
+                            default=None,
+                        ),
                     },
                     processed_source_refs=processed_source_refs,
                     expected_source_refs=(
@@ -1541,7 +2536,12 @@ class AnalysisWorkflow:
                 latest.metadata.get("checkpoint_dir"), failed_stable
             )
             attempt_owner = bool(
-                latest and latest.attempt == job.attempt and latest.worker_id == job.worker_id
+                latest
+                and latest.attempt == job.attempt
+                and (
+                    latest.worker_id == job.worker_id
+                    or latest.state in {JobState.COMPLETED, JobState.CANCELLED, JobState.FAILED}
+                )
             )
             if attempt_owner and latest and (
                 latest.state in {JobState.COMPLETED, JobState.CANCELLED}
@@ -1566,13 +2566,41 @@ class AnalysisWorkflow:
                 attempt_owner
                 and latest
                 and latest.metadata.get("summary_image_is_temp")
-                and latest.state in {JobState.COMPLETED, JobState.CANCELLED}
+                and (
+                    latest.state in {JobState.COMPLETED, JobState.CANCELLED}
+                    or (latest.state is JobState.FAILED and not failed_keep)
+                )
                 and latest.metadata.get("summary_image_path")
             ):
                 try:
                     Path(str(latest.metadata["summary_image_path"])).unlink(missing_ok=True)
                 except OSError:
                     pass
+            if vision_timer is not None:
+                vision_timer.cancel()
+            if vision_cancel_event is not None:
+                vision_cancel_event.set()
+            if vision_executor is not None:
+                vision_executor.shutdown(wait=True, cancel_futures=True)
+                vision_executor = None
+            if vision_workspace is not None:
+                vision_workspace.cleanup()
+                vision_workspace = None
+            try:
+                latest_after_vision = self.store.get_job(job_id)
+            except LookupError:
+                latest_after_vision = None
+            if (
+                latest_after_vision
+                and latest_after_vision.attempt == job.attempt
+                and latest_after_vision.state in {
+                    JobState.COMPLETED,
+                    JobState.CANCELLED,
+                    JobState.FAILED,
+                }
+                and self._cleanup_vision_video(latest_after_vision)
+            ):
+                self.store.save_job(latest_after_vision)
     def _assert_current_attempt(self, job):
         latest = self.store.get_job(job.id)
         if latest.state is JobState.CANCELLED:

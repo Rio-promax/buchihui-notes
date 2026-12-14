@@ -200,7 +200,7 @@ def test_r6_resummarize_passes_page_number_and_cleans_temp_audio_on_error(
     temp_p2.write_bytes(b"p2")
     captured_pages: list[int | None] = []
 
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None, vision_enabled=None):
         captured_pages.append(page_number)
         return [
             PreparedSource(
@@ -249,7 +249,7 @@ def test_r8_link_import_returns_skipped_on_partial_reuse(
         canonical_url=p1_url, content_hash="h1",
     )
 
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None, vision_enabled=None):
         return [
             PreparedSource(
                 kind=ContentKind.VIDEO, title="P1",

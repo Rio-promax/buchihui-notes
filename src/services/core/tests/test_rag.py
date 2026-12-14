@@ -1446,7 +1446,7 @@ def test_semantic_scan_with_unavailable_index_cannot_use_retained_old_chunks(tmp
     assert result["scan_items"][0]["error_code"] == "index_unavailable"
 
 
-def test_ptag_accepts_one_grounded_detail_tag_and_requests_one_to_five_without_padding() -> None:
+def test_ptag_classifies_into_fixed_domains_without_creating_detail_tags() -> None:
     store = SQLiteStore("sqlite:///:memory:")
     content = store.create_content(
         kind=ContentKind.ARTICLE, title="单个有效细词", platform=SourcePlatform.LOCAL,
@@ -1481,9 +1481,9 @@ def test_ptag_accepts_one_grounded_detail_tag_and_requests_one_to_five_without_p
 
         def complete_json(self, prompt, _schema, **_kwargs):
             self.prompt = json.loads(prompt)
-            return ({"topics": [], "detail_tags": [{
-                "name": "流程核验", "definition": "按步骤检查输入",
-                "topic_ids": ["T11"], "evidence_ids": [hit.stable_id],
+            return ({"topics": [{
+                "topic_id": "T11", "role": "primary", "discussion": "substantive",
+                "evidence_ids": [hit.stable_id],
             }]}, {"usage": {"total_tokens": 10}})
 
     service = RagService(store, FakeIndex())
@@ -1492,9 +1492,10 @@ def test_ptag_accepts_one_grounded_detail_tag_and_requests_one_to_five_without_p
 
     result = service.run_tagging(content.id)
 
-    assert result["detail_tags"] == 1
-    assert "1～5 个细标签" in generator.prompt["rules"]
-    assert len(service.rag_store.list_detail_tags()) == 1
+    assert result["status"] == "complete"
+    assert result["topics"] == 1
+    assert "不改用户标签" in generator.prompt["rules"]
+    assert service.rag_store.list_detail_tags() == []
 
 
 def test_feedback_prompt_includes_previous_answer_and_tool_summary(tmp_path):
@@ -1547,6 +1548,8 @@ def test_real_search_citation_and_source_validation(tmp_path, monkeypatch, mutat
                 return {"actions": [{"tool": "search_original", "args": {"query": "版本A"}}], "answer": "", "citations": []}, {}
             data = json.loads(prompt)
             item = data["results"][0]["result"]["evidence"][0]
+            if mutation == "forged_quote" and len(calls) == 3:
+                return {"answer": "先检查材料，再生成回答。", "citations": [item["id"]]}, {}
             if mutation == "source_before_delivery":
                 index.sync_content(content.id, archive, summary_text=summary + "修改")
             return {"actions": [], "answer": "先检查材料，再生成回答。", "citations": [{
@@ -1567,6 +1570,15 @@ def test_real_search_citation_and_source_validation(tmp_path, monkeypatch, mutat
         citation = result["result"]["citations"][0]
         assert citation["content_id"] == content.id
         assert citation["text"] and citation["source_kind"] == "original"
+    elif mutation == "forged_quote":
+        assert result["status"] == "completed"
+        assert len(calls) == 3
+        assert result["trace"]["citation_repair"] == "regenerate_from_evidence_ids"
+        citation, = result["result"]["citations"]
+        assert citation["content_id"] == content.id and citation["source_kind"] == "original"
+        retrieved = result["trace"]["tool_results"][0]["result"]["hits"][0]
+        assert citation["id"] == retrieved["hit_id"] and citation["text"] == retrieved["text"]
+        assert "材料不存在的句子" not in citation["text"]
     elif mutation.startswith("source_"):
         assert result["status"] == "paused"
         assert not result["result"]["citations"]

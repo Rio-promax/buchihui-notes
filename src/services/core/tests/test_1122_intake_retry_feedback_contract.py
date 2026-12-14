@@ -16,7 +16,7 @@ def _intake_submit() -> str:
 def test_submit_is_locked_before_requery_and_shows_current_phase():
     submit = _intake_submit()
     assert submit.index("S.intakeSubmitting = true;") < submit.index("intakeQuery({ fromSubmit: true })")
-    assert "if (S.intakeSubmitting) return;" in submit
+    assert "if (S.intakeSubmitting || S.intakeConfirming) return;" in submit
     assert "function renderIntakeControls()" in JS
     assert 'S.intakePhase === "query" ? "正在查询…" : "提交中…"' in JS
 

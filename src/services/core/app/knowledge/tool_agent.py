@@ -33,9 +33,8 @@ _SPEC = {
     "search_original": ("检索实际保存的原文或字幕，核对细节和原话。", {"query": (str, Field(min_length=1, max_length=240))}),
     "read_chunks": ("读取真实命中片段，按需补充相邻上下文。", {"chunk_ids": (list[str], Field(min_length=1, max_length=8)), "neighbor_window": (Literal[0, 1], ...)}),
     "compute_result": ("计算当前冻结范围内容数，不用于语义条件计数。", {}),
-    "create_article": ("登记用户明确要求的保存任务。正文使用最终回答，保存上一轮原文时 use_previous 为 true。folder 是已有收藏夹或新收藏夹的父路径，new_folder 仅在用户明确要求新建时填写。tags 和 cover_source_id 仅按用户要求填写。", {
+    "create_article": ("登记用户明确要求的保存任务。正文使用最终回答，保存上一轮原文时 use_previous 为 true。tags 和 cover_source_id 仅按用户要求填写。", {
         "title": (str, Field(min_length=1, max_length=160)),
-        "folder": (str | None, ...), "new_folder": (str | None, ...),
         "tags": (list[str], Field(max_length=20)), "cover_source_id": (str | None, ...),
         "use_previous": (bool, ...),
     }),
@@ -87,6 +86,10 @@ _SAVE_REQUEST = re.compile(
 _NO_SAVE = re.compile(r"(?:不要|不用|无需|别|不必|避免|怎么|如何)\s*(?:保存|存入|存到|收藏)")
 
 
+def _dedupe_source_cluster(match: re.Match) -> str:
+    return "".join(dict.fromkeys(re.findall(r"\[\[source:[1-9]\d*\]\]", match[0])))
+
+
 def _number_answer_sources(answer: str, citations: dict[str, dict]) -> tuple[str, list[dict]]:
     source_numbers: dict[str, int] = {}
 
@@ -97,15 +100,8 @@ def _number_answer_sources(answer: str, citations: dict[str, dict]) -> tuple[str
         number = source_numbers.setdefault(citation["content_id"], len(source_numbers) + 1)
         return f"[[source:{number}]]"
 
-    def dedupe_cluster(match: re.Match) -> str:
-        seen: list[str] = []
-        for marker in re.findall(r"\[\[source:[1-9]\d*\]\]", match[0]):
-            if marker not in seen:
-                seen.append(marker)
-        return "".join(seen)
-
     answer = _ANSWER_SOURCE.sub(replace, answer)
-    answer = _ANSWER_SOURCE_CLUSTER.sub(dedupe_cluster, answer)
+    answer = _ANSWER_SOURCE_CLUSTER.sub(_dedupe_source_cluster, answer)
     ordered = sorted(citations.values(), key=lambda item: source_numbers.get(item["content_id"], len(source_numbers) + 1))
     return answer, ordered
 QUERY_TIME_LIMIT = 90
@@ -506,6 +502,12 @@ def run_tool_query(service, query_id):
     stage = "P-PREPARE"
     try:
         scope = query["scope"]
+        if (
+            scope.get("kind") == "favorites"
+            or scope.get("favorite_folder_ids")
+            or (scope.get("kind") == "all" and (scope.get("tag_ids") or scope.get("untagged")))
+        ):
+            scope = service.freeze_scope(scope, persisted=True)
         refresh_on_resume = (query.get("trace") or {}).get("refresh_scope_on_resume")
         if refresh_on_resume or "source_versions" not in scope:
             scope = service.refresh_scope_material_versions(scope)
@@ -518,12 +520,26 @@ def run_tool_query(service, query_id):
                 )
                 return
         target = len(scope.get("content_ids", []))
+        if target == 0:
+            result = _empty_result("clarify", "当前范围内暂无可用内容。", 0, trace)
+            service.rag_store.update_query(
+                query_id, status="completed", result=result, trace=trace, scope=scope,
+            )
+            return
         save_allowed = bool(_SAVE_REQUEST.search(query["question"])) and not _NO_SAVE.search(query["question"])
         save_request = None
         overview_id, find_overview = _overview_target(service, query["question"], scope)
         history = []
         previous = service._recent_history(query["session_id"], query_id)
+        current_scope_ids = set(scope.get("content_ids", []))
         for item in previous:
+            previous_scope = item.get("scope") or {}
+            previous_ids = previous_scope.get("content_ids")
+            if (
+                not isinstance(previous_ids, list)
+                or not set(previous_ids).issubset(current_scope_ids)
+            ):
+                continue
             history.append({"question": str(item.get("question", ""))[:300],
                             "answer": str((item.get("result") or {}).get("answer", ""))[:600],
                             "tools": [{"tool": t.get("tool"), "args": t.get("args"),
@@ -716,13 +732,23 @@ def run_tool_query(service, query_id):
                         {},
                     ) if save_request["use_previous"] else {}
                     material = prior_result if save_request["use_previous"] else result
+                    old_source_ids = list(dict.fromkeys(
+                        item["content_id"] for item in material.get("citations", []) if item.get("content_id")
+                    ))
+                    source_ids = [content_id for content_id in old_source_ids if content_id in current_scope_ids]
+                    new_numbers = {content_id: number for number, content_id in enumerate(source_ids, 1)}
+                    remapped_markers = {
+                        str(old_number): f"[[source:{new_numbers[content_id]}]]"
+                        for old_number, content_id in enumerate(old_source_ids, 1)
+                        if content_id in new_numbers
+                    }
+                    markdown = re.sub(r"\[\[source:(\d+)\]\]", lambda match: remapped_markers.get(match[1], ""),
+                                      material.get("answer", ""))
+                    markdown = _ANSWER_SOURCE_CLUSTER.sub(_dedupe_source_cluster, markdown)
                     try:
                         result["saved_article"] = save_article(
                             service.store, service.index, query_id=query_id, scope=scope,
-                            args={**save_request,
-                                  "markdown": re.sub(r"\[\[source:\d+\]\]", "", material.get("answer", "")),
-                                  "source_ids": [item["content_id"] for item in material.get("citations", [])
-                                                 if item.get("content_id") in scope["content_ids"]]},
+                            args={**save_request, "markdown": markdown, "source_ids": source_ids},
                         )
                     except (ValueError, LookupError, OSError) as error:
                         result["save_error"] = str(error)
@@ -766,12 +792,6 @@ def run_tool_query(service, query_id):
                 if action.tool == "create_article":
                     if save_allowed and save_request is None:
                         question = query["question"]
-                        new_folder = args.get("new_folder")
-                        if new_folder and (
-                            new_folder not in question or not re.search(r"(?:新建|创建|新增|建一个)", question)
-                        ):
-                            state["results"].append({"tool": "create_article", "error": "缺少明确的新建收藏夹指令"})
-                            continue
                         args["tags"] = [name for name in args["tags"] if name.strip() and name in question]
                         if "封面" not in question:
                             args.pop("cover_source_id", None)

@@ -1016,7 +1016,7 @@ def test_model_discovery_carries_provider_and_orders_brand_before_other_text_mod
     assert captured == {
         "url": "https://dashscope.example.test/compatible-mode/v1/models",
         "authorization": "Bearer test-secret-key",
-        "timeout": 120,
+        "timeout": 15,
     }
 
 
@@ -1548,75 +1548,17 @@ def test_legacy_summary_provider_values_are_accepted_without_migration(tmp_path:
     assert store.get_setting("summary_provider") == "tongyi"
 
 
-def test_summary_ui_auto_discovers_models_and_validates_before_saving(tmp_path: Path) -> None:
+def test_summary_ui_discovers_on_request_and_validates_changed_model_before_saving(tmp_path: Path) -> None:
     client = TestClient(create_app("sqlite:///:memory:", tmp_path / "archive"))
-    page = client.get("/").text
     script = client.get("/ui/app.js").text
+    pane = script.split("function modelPane()")[1].split("function storagePane()")[0]
+    discover = script.split('case "summary-models":')[1].split('case "summary-test":')[0]
+    save = script.split('case "settings-save":')[1].split('case "summary-models":')[0]
 
-    assert "获取模型" in page
-    assert "保存" in page
-    assert "连接并获取模型" not in page
-    assert "验证并保存" not in page
-    assert "id=\"summary-model-options\"" in page
-    assert "list=\"summary-model-options\"" not in page
-    assert 'role="combobox"' in page
-    assert 'role="listbox"' in page
-    assert 'id="summary-model-toggle"' in page
-    assert "summary-target-grid" in page
-    assert "summary-api-mode-field" in page
-    assert "<option value=\"qwen\">Qwen</option>" in page
-    assert "<option value=\"doubao\">豆包</option>" in page
-    assert "<option value=\"hunyuan\">混元</option>" in page
-    assert "<option value=\"glm\">GLM</option>" in page
-    assert "<option value=\"grok\">Grok</option>" in page
-
-    discovery_start = script.index("async function discoverSummaryModels")
-    discovery_body = script[discovery_start:script.index("// New library controls", discovery_start)]
-    save_start = script.index("async function saveSummarySettings")
-    save_body = script[save_start:script.index("async function clearSummarySettings", save_start)]
-    assert 'api("/api/v1/settings/summary/models"' in discovery_body
-    assert 'api("/api/v1/settings/summary/test"' in save_body
-    assert save_body.index('api("/api/v1/settings/summary/test"') < save_body.index('api("/api/v1/settings"')
-    assert 'document.querySelector("#summary-api-url").addEventListener("change", scheduleSummaryModelDiscovery);' in script
-    assert 'document.querySelector("#summary-api-key").addEventListener("change", scheduleSummaryModelDiscovery);' in script
-    assert 'document.querySelector("#summary-api-mode").addEventListener("change", scheduleSummaryModelDiscovery);' in script
-    assert "setTimeout(verifySummaryConnection" not in script
-    assert "setSummaryFormBusy(true)" in save_body
-    assert "setSummaryFormBusy(false)" in save_body
-    assert "payload.summary_validation_token = validation.validation_token" in save_body
-    assert 'let saveStage = "validation"' in save_body
-    assert 'saveStage = "save"' in save_body
-    assert '"save_failed" : "validation_failed"' in save_body
-    assert '"总结模型列表获取失败"' in script
-    assert '"总结模型连接验证失败"' in script
-    assert '"总结 API 配置保存失败"' in script
-    assert '"模型列表获取失败"' in script
-    assert '"模型连接验证失败"' in script
-    assert '"API 配置保存失败"' in script
-    assert 'button.textContent = "获取模型中"' in script
-    assert 'saveButton.textContent = "保存中"' in script
-    assert 'setAttribute("aria-busy", "true")' in script
-    assert '"需重试"' not in script
-    assert 'const urlWasPreset = state.summaryApiUrlSource === "preset";' not in script
-    assert "summaryEndpointMatchesPreset" not in script
-    assert "summaryProviderExplicit" not in script
-    assert "summaryApiUrlSource" not in script
-    provider_sync_start = script.index("function syncSummaryProviderFromEndpoint")
-    provider_sync_body = script[provider_sync_start:script.index("function asrProviderForEndpoint", provider_sync_start)]
-    assert "providerSelect.value =" not in provider_sync_body
-    provider_change_start = script.index("function applySummaryProviderPreset")
-    provider_change_body = script[provider_change_start:script.index("function syncSummaryProviderFromEndpoint", provider_change_start)]
-    assert "!currentUrl" in provider_change_body
-    assert "scheduleSummaryModelDiscovery();" in provider_change_body
-    assert "modelField.value" not in provider_change_body
-    picker_start = script.index("function setSummaryModelPickerOpen")
-    picker_body = script[picker_start:script.index("function summaryDiscoveryFingerprint", picker_start)]
-    assert "ArrowDown" in picker_body
-    assert "ArrowUp" in picker_body
-    assert "Enter" in picker_body
-    assert "selectSummaryModel" in picker_body
-    invalidation_start = script.index("function invalidateSummaryConnection")
-    invalidation_body = script[invalidation_start:script.index("function handleSummaryModelChange", invalidation_start)]
-    assert 'models: []' in invalidation_body
-    assert 'validationToken: null' in invalidation_body
-    assert 'model.value = ""' not in invalidation_body
+    assert 'data-act="summary-models"' in script and 'data-act="summary-test"' in script
+    assert 'modelPickerInput("summary_model"' in script
+    assert 'post("/settings/summary/models"' in discover
+    assert 'renderModelCandidates(input, true)' in discover
+    assert 'if (summaryChanged)' in save
+    assert save.index('post("/settings/summary/test"') < save.index('api("/settings", { method: "PUT", body })')
+    assert "body.summary_validation_token = tested.validation_token" in save

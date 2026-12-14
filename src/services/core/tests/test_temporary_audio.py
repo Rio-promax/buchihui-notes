@@ -34,6 +34,12 @@ def _temporary_source(audio_path: Path) -> PreparedSource:
     )
 
 
+def _configure_summary(store: SQLiteStore) -> None:
+    store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    store.set_setting("summary_model", "test-model")
+    store.set_setting("summary_api_key", "test-key")
+
+
 def _install_fake_summary(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.workflows import analyze
 
@@ -58,6 +64,7 @@ def test_workflow_removes_downloaded_audio_after_asr(
     audio_path = temp_dir / "source.m4a"
     audio_path.write_bytes(b"audio")
     store = SQLiteStore("sqlite:///:memory:")
+    _configure_summary(store)
     store.set_setting("asr_api_key", "test-key")
     workflow = AnalysisWorkflow(store, tmp_path / "knowledge-root")
 
@@ -103,11 +110,12 @@ def test_workflow_reports_missing_local_asr_runtime(
     audio_path = temp_dir / "source.m4a"
     audio_path.write_bytes(b"audio")
     store = SQLiteStore("sqlite:///:memory:")
+    _configure_summary(store)
     workflow = AnalysisWorkflow(store, tmp_path / "knowledge-root")
 
     from app.workflows import analyze
 
-    monkeypatch.setattr(analyze, "local_asr_runtime_available", lambda: False)
+    monkeypatch.setattr(analyze, "local_asr_runtime_available", lambda _root: False)
     _, _, job = workflow.submit(
         _temporary_source(audio_path),
         AnalysisSettings(
@@ -184,6 +192,8 @@ def test_duplicate_batch_link_discards_downloaded_audio(
     source = _temporary_source(temp_dir / "source.m4a")
     Path(source.audio_path).write_bytes(b"audio")
     client = TestClient(create_app("sqlite:///:memory:", tmp_path / "knowledge-root"))
+    _configure_summary(client.app.state.store)
+    monkeypatch.setattr(api_main, "_preflight_link_connection", lambda *_args: None)
     client.app.state.store.create_content(
         kind=source.kind,
         title=source.title,
@@ -199,7 +209,7 @@ def test_duplicate_batch_link_discards_downloaded_audio(
     response = client.post(
         "/api/v1/imports/links",
         json={
-            "urls": [source.source_url],
+            "urls": ["https://www.bilibili.com/video/BV1xx411c7mD"],
             "strength": "quick",
             "duplicate_action": "reuse",
         },

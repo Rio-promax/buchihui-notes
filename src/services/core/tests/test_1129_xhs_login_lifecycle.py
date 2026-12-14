@@ -69,7 +69,7 @@ def test_login_window_routes_and_close_paths(tmp_path):
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "PASS 22 lifecycle scenarios" in result.stdout
+    assert "PASS 26 lifecycle scenarios" in result.stdout
 
 
 def test_product_host_meta_entrypoint_port_and_cancellation_contract(tmp_path):
@@ -99,27 +99,34 @@ def test_product_host_meta_entrypoint_port_and_cancellation_contract(tmp_path):
 HARNESS = r'''
 using System.Text.Json;
 
-class XhsSessionResult(string status, string message) {
-    public string Status = status, Message = message;
+enum CloseReason { None, UserClosing, FormOwnerClosing }
+class XhsSessionResult {
+    public string Status, Message, BrowserProfile;
     public bool SessionInvalidated;
     public List<object> Candidates = null, Albums = null;
+    public XhsSessionResult(string status, string message, string browserProfile = null, bool sessionInvalidated = false) {
+        Status = status; Message = message; BrowserProfile = browserProfile; SessionInvalidated = sessionInvalidated;
+    }
 }
-class FormClosingEventArgs : EventArgs { public bool Cancel; }
+class FormClosingEventArgs : EventArgs { public bool Cancel; public CloseReason CloseReason = CloseReason.UserClosing; }
 class FormClosedEventArgs : EventArgs { }
 class XhsShellActionRequest { public string Action, RequestId, TaskId, RunId; }
 static class Trace { public static void LogAlways(string value) {} }
 
 class XhsLoginForm {
-    public bool IsDisposed, Visible, _shuttingDown;
+    public bool IsDisposed, Visible, _shuttingDown, HasConfirmedSession;
+    public string BrowserProfile = "profile";
     public string _activeTaskId, _taskPhase = "browsing", _activeTaskRunId;
     public int Scans, Reads, Checks, Cancels;
-    public bool PreservedPage;
+    public bool PreservedPage, Retracted;
     public string Status = "CONNECTED";
     public bool CheckThrows;
     public TaskCompletionSource<XhsSessionResult> SlowCheck;
     public TaskCompletionSource Closed = new();
     public event EventHandler UserRequestedClose, FormClosed;
     public event Action<XhsShellActionRequest> ShellActionRequested;
+    public void SetWindowMode(string mode) { Retracted = mode == "retracted"; }
+    public Task WaitForIdleBeforeCloseAsync(int timeoutMilliseconds = 2000) => Task.CompletedTask;
     public Task<XhsSessionResult> CheckSessionAsync(bool preserveCurrentPage = false) {
         Checks++; PreservedPage = preserveCurrentPage;
         if (CheckThrows) throw new InvalidOperationException("session failed");
@@ -129,14 +136,15 @@ class XhsLoginForm {
     public Task<XhsSessionResult> ScanFavoritesAsync(string id, string task, string scope, string album) {
         Scans++; return Task.FromResult(new XhsSessionResult("CONNECTED", "scanned"));
     }
-    public Task<XhsSessionResult> ReadNoteLinkAsync(string url, bool current, bool verifyRecovery = false) {
+    public Task<XhsSessionResult> ReadNoteLinkAsync(string op, string request, string url, bool current, bool verifyRecovery = false) {
         Reads++; return Task.FromResult(new XhsSessionResult("CONNECTED", "read"));
     }
-    public Task<XhsSessionResult> ReadNoteAsync(string op, string url, string scope, string album) => ReadNoteLinkAsync(url, false, false);
+    public Task<XhsSessionResult> ReadNoteAsync(string op, string request, string url, string scope, string album) => ReadNoteLinkAsync(op, request, url, false, false);
     public Task<XhsSessionResult> ClearCookiesAndVerifyAsync() => Task.FromResult(new XhsSessionResult("NOT_CONNECTED", "cleared"));
     public void CancelFavoritesScan(string id) { Cancels++; }
     public void CloseForShutdown() { _shuttingDown = true; IsDisposed = true; FormClosed?.Invoke(this, EventArgs.Empty); Closed.TrySetResult(); }
     public void UserClose() { var args = new FormClosingEventArgs(); OnFormClosing(this, args); if (!args.Cancel) CloseForShutdown(); }
+    public FormClosingEventArgs SimulateClose(CloseReason reason) { var args = new FormClosingEventArgs { CloseReason = reason }; OnFormClosing(this, args); return args; }
     /*CHILD_CLOSE*/
 }
 
@@ -204,9 +212,11 @@ class RecheckProbe {
     public bool _closeRequested, _shuttingDown, _recheckInProgress, IsDisposed, Disposing;
     public ProbeButton _recheck = new();
     public ProbeLabel _status = new();
-    public int Checks;
+    public int Checks, ConfirmedEvents;
     public bool CheckThrows;
     public TaskCompletionSource<ZhihuOperationResult> SlowCheck;
+    public event Action<RecheckProbe, ZhihuOperationResult> SessionConfirmed;
+    public RecheckProbe() { SessionConfirmed += (_, _) => ConfirmedEvents++; }
     public Task<ZhihuOperationResult> CheckSessionAsync() {
         Checks++;
         if (CheckThrows) throw new InvalidOperationException("session failed");
@@ -227,7 +237,7 @@ class SessionProbe {
     const string ExploreUrl = "https://www.xiaohongshu.com/explore";
     public bool RestoreFails, Anonymous;
     public List<string> Navigations = new();
-    Task InitializeAsync() => Task.CompletedTask;
+    Task InitializeAsync(bool openHome = true) => Task.CompletedTask;
     static TaskCompletionSource<T> NewWaiter<T>() => new();
     Task<bool> NavigateAndWaitAsync(string url, bool pollLoginWall) {
         _core.Source = url; Navigations.Add(url);
@@ -354,6 +364,27 @@ class Program {
                 var r = new RecheckProbe {SlowCheck = new()}; r.Click(); r.Close();
                 r.SlowCheck.SetResult(new ZhihuOperationResult {Message="late"}); await Task.Delay(20);
                 Require(r._status.Text == "before" && !r._recheck.Enabled, "recheck updated closed window");
+            }),
+            ("owner closing does not cancel XHS child close", () => {
+                var w = new XhsLoginForm();
+                var args = w.SimulateClose(CloseReason.FormOwnerClosing);
+                Require(!args.Cancel, "FormOwnerClosing was cancelled by XhsLoginForm");
+                return Task.CompletedTask;
+            }),
+            ("open_login immediately completes when session already confirmed", async () => {
+                var s = new Shell(); s._pendingLoginRequestId = null; s._xhsLoginForm.HasConfirmedSession = true;
+                await s.Dispatch("open_login");
+                Require(s._pendingLoginRequestId == null && s.Messages.Count == 1 && s.Messages[0].Result.Status == "CONNECTED", "confirmed session did not auto-complete open_login");
+            }),
+            ("user close during unconfirmed login cancels immediately", async () => {
+                var s = new Shell(); var w = s._xhsLoginForm; w.HasConfirmedSession = false;
+                w.UserClose(); await w.Closed.Task;
+                Require(w.Retracted && s._pendingLoginRequestId == null && s.Messages.Count == 1 && s.Messages[0].Result.Status == "NOT_CONNECTED", "unconfirmed login close did not cancel immediately");
+            }),
+            ("Zhihu recheck CONNECTED fires SessionConfirmed", async () => {
+                var r = new RecheckProbe {SlowCheck = new()}; r.Click();
+                r.SlowCheck.SetResult(new ZhihuOperationResult {Status="CONNECTED", Message="ok"}); await Task.Delay(20);
+                Require(r.ConfirmedEvents == 1, "Zhihu recheck CONNECTED did not fire SessionConfirmed");
             }),
         };
         int failed = 0;

@@ -22,7 +22,10 @@ def test_row_action_shows_progress_and_blocks_duplicate_clicks():
 
 
 def test_row_action_result_comes_from_refreshed_job_and_queue():
-    assert "([jobsRefreshed, queueRefreshed]) => jobsRefreshed && queueRefreshed" in JS
+    sync_helper = JS.split("async function syncJobsAfterMutation(options = {}) {", 1)[1]
+    sync_helper = sync_helper.split("\n  }", 1)[0]
+    assert "const [jobsRefreshed, queueRefreshed] = await Promise.all([" in sync_helper
+    assert "allRefreshed = jobsRefreshed && queueRefreshed && allRefreshed;" in sync_helper
     helper = JS.split("async function runJobRowAction(jobId, pendingLabel, request, feedback)", 1)[1]
     helper = helper.split("async function jobAction(", 1)[0]
     assert "await syncJobsAfterMutation({ quiet: true })" in helper

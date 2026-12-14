@@ -2,10 +2,18 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.domain.models import MAX_INTRODUCTION_CHARS, ContentKind, SourcePlatform, SummaryStrength
+from app.domain.models import (
+    MAX_INTRODUCTION_CHARS,
+    ContentKind,
+    PurposeCode,
+    SourcePlatform,
+    SummaryStrength,
+    normalize_domain_ids,
+)
 from app.workflows.usage_telemetry import validate_counter_deltas
 
 
@@ -74,6 +82,8 @@ class HealthResponse(BaseModel):
 
 
 class ContentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     kind: ContentKind
     title: str = Field(min_length=1)
     platform: SourcePlatform
@@ -87,8 +97,9 @@ class ContentCreateRequest(BaseModel):
     category: str = Field(default="未分类", min_length=1, max_length=120)
     tag_ids: list[str] | None = Field(default=None, max_length=100)
     introduction: str = Field(default="", max_length=MAX_INTRODUCTION_CHARS)
-    favorite: bool = False
-    favorite_folder_ids: list[str] = Field(default_factory=list, max_length=50)
+    starred: bool = False
+    purposes: list[PurposeCode] = Field(default_factory=list, max_length=4)
+    domain_ids: list[str] | None = Field(default=None, max_length=5)
     acquisition_method: str = Field(default="api", min_length=1, max_length=80)
     processing_model: str | None = Field(default=None, max_length=200)
 
@@ -112,8 +123,11 @@ class ContentResponse(BaseModel):
     tag_ids: list[str] = Field(default_factory=list)
     tag_names: list[str] = Field(default_factory=list)
     introduction: str = ""
-    favorite: bool
-    favorite_folder_ids: list[str] = Field(default_factory=list)
+    starred: bool = False
+    purposes: list[PurposeCode] = Field(default_factory=list)
+    domain_ids: list[str] = Field(default_factory=list)
+    domain_names: list[str] = Field(default_factory=list)
+    domain_override_state: Literal["auto", "manual", "cleared"] = "auto"
     deleted_at: datetime | None
     processing_model: str | None
     created_at: datetime
@@ -142,7 +156,18 @@ class AnalysisRunResponse(BaseModel):
     updated_at: datetime
 
 
+ImportMediaType = Literal["video", "article", "audio", "image", "unknown"]
+
+
+class XhsVideoMaterialResponse(BaseModel):
+    video_status: Literal["pending", "acquired", "failed", "unavailable"]
+    asr_status: Literal["pending", "transcribed", "no_speech", "failed", "unavailable"]
+    vision_status: Literal["off", "pending", "ready", "failed", "unavailable"]
+    caption_available: bool
+
+
 class JobResponse(BaseModel):
+    xhs_video_material: XhsVideoMaterialResponse | None = None
     id: str
     type: str
     analysis_run_id: str
@@ -164,6 +189,9 @@ class JobResponse(BaseModel):
     failure_reason: str | None = None
     failure_suggestion: str | None = None
     stage_results: dict[str, str] = Field(default_factory=dict)
+    vision_status: str | None = None
+    xhs_video_note: bool = False
+    xhs_voiceover_available: bool | None = None
     error_ref: str | None = None
     recovery_action: str | None = None
     recovery_suggestion: str | None = None
@@ -271,17 +299,21 @@ class XhsNoteSourceRequest(BaseModel):
     url: str = Field(min_length=1, max_length=2000)
     title: str = Field(default="", max_length=500)
     author: str | None = Field(default=None, max_length=200)
-    text: str = Field(min_length=1, max_length=2_000_000)
+    text: str = Field(default="", max_length=2_000_000)
     thumbnail_url: str | None = Field(default=None, max_length=2000)
     image_urls: list[str] = Field(default_factory=list, max_length=50)
     video_url: str | None = Field(default=None, max_length=2000)
+    media_type: ImportMediaType = "unknown"
 
 
 class LocalImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     source_path: str | None = None
     text: str | None = None
     zhihu_source: ZhihuSourceTextRequest | None = None
     xiaohongshu_source: XhsNoteSourceRequest | None = None
+    submission_item_id: UUID | None = None
     model: str | None = Field(default=None, min_length=1)
     summary_template: str = "general"
     summary_style: Literal["general", "course_notes", "academic", "tutorial", "sharing", "task_oriented", "business", "meeting_minutes"] | None = None
@@ -293,8 +325,9 @@ class LocalImportRequest(BaseModel):
     priority: int = Field(default=0, ge=-10, le=10)
     classify: bool = False
     category: str | None = Field(default=None, min_length=1, max_length=120)
-    favorite_folder_ids: list[str] = Field(default_factory=list, max_length=50)
     tag_ids: list[str] = Field(default_factory=list, max_length=100)
+    vision_enabled: bool = False
+    xiaohongshu_source: XhsNoteSourceRequest | None = None
 
 
 class MobileIntakeRequest(BaseModel):
@@ -309,6 +342,8 @@ class MobileIntakeRequest(BaseModel):
 
 
 class ResummarizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     summary_template: str = "general"
     summary_style: Literal["general", "course_notes", "academic", "tutorial", "sharing", "task_oriented", "business", "meeting_minutes"] | None = None
     # 11-23：内容详情的重新总结复用原内容生成下一版本；继续导入不传，仍新建副本。
@@ -320,8 +355,9 @@ class ResummarizeRequest(BaseModel):
     priority: int = Field(default=0, ge=-10, le=10)
     classify: bool = False
     category: str | None = Field(default=None, min_length=1, max_length=120)
-    favorite_folder_ids: list[str] = Field(default_factory=list, max_length=50)
     tag_ids: list[str] = Field(default_factory=list, max_length=100)
+    vision_enabled: bool = False
+    xiaohongshu_source: XhsNoteSourceRequest | None = None
 
 
 class DuplicateCheckRequest(BaseModel):
@@ -352,6 +388,7 @@ class LinkImportRequest(BaseModel):
     language: str | None = None
     max_chunk_tokens: int = Field(default=800, ge=32, le=32000)
     priority: int = Field(default=0, ge=-10, le=10)
+    vision_enabled: bool = False
 
 
 class LinkQueryRequest(BaseModel):
@@ -360,6 +397,7 @@ class LinkQueryRequest(BaseModel):
 
 
 class LinkQueryItemResponse(BaseModel):
+    media_type: ImportMediaType = "unknown"
     item_id: str
     input_url: str
     source_url: str | None = None
@@ -386,6 +424,10 @@ class LinkQueryResponse(BaseModel):
 
 
 class LinkQueryConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vision_enabled: bool = False
+
     query_id: str = Field(min_length=1, max_length=120)
     item_ids: list[str] = Field(min_length=1)
     model: str | None = Field(default=None, min_length=1)
@@ -399,7 +441,6 @@ class LinkQueryConfirmRequest(BaseModel):
     priority: int = Field(default=0, ge=-10, le=10)
     classify: bool = False
     category: str | None = Field(default=None, min_length=1, max_length=120)
-    favorite_folder_ids: list[str] = Field(default_factory=list, max_length=50)
     tag_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
@@ -408,6 +449,7 @@ class SourceProbeRequest(BaseModel):
 
 
 class SourceProbeItemResponse(BaseModel):
+    media_type: ImportMediaType = "unknown"
     title: str
     source_url: str
     platform: str
@@ -419,6 +461,7 @@ class SourceProbeItemResponse(BaseModel):
 
 
 class SourceProbeResponse(BaseModel):
+    media_type: ImportMediaType = "unknown"
     url: str
     platform: str
     kind: Literal["single", "collection"]
@@ -476,7 +519,6 @@ class LinkImportResponse(BaseModel):
     accepted: list[ImportResponse] = Field(default_factory=list)
     skipped: list[str] = Field(default_factory=list)
     failed: list[LinkImportFailure] = Field(default_factory=list)
-    association_failures: list["LinkImportAssociationFailure"] = Field(default_factory=list)
 
 
 class HistoryEntryResponse(BaseModel):
@@ -525,11 +567,25 @@ class ImportBatchResponse(BaseModel):
 
 
 class ContentUpdateRequest(BaseModel):
-    category: str | None = Field(default=None, min_length=1, max_length=120)
+    model_config = ConfigDict(extra="forbid")
+
     tag_ids: list[str] | None = Field(default=None, max_length=100)
     introduction: str | None = Field(default=None, max_length=MAX_INTRODUCTION_CHARS)
-    favorite: bool | None = None
-    favorite_folder_ids: list[str] | None = Field(default=None, max_length=50)
+    starred: bool | None = None
+    purposes: list[PurposeCode] | None = Field(default=None, max_length=4)
+    domain_ids: list[str] | None = Field(default=None, max_length=5)
+    domain_reset_to_auto: bool = False
+
+    @field_validator("domain_ids")
+    @classmethod
+    def validate_domain_ids(cls, value: list[str] | None) -> list[str] | None:
+        return list(normalize_domain_ids(value)) if value is not None else None
+
+    @model_validator(mode="after")
+    def reject_conflicting_domain_updates(self) -> ContentUpdateRequest:
+        if self.domain_reset_to_auto and self.domain_ids is not None:
+            raise ValueError("domain_update_conflict")
+        return self
 
 
 class IntroductionBackfillStartRequest(BaseModel):
@@ -582,10 +638,36 @@ class ContentBatchDeleteResponse(BaseModel):
 
 
 class ContentBatchOrganizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     ids: list[str] = Field(min_length=1, max_length=200)
-    operation: Literal["add_tag", "remove_tag", "add_folder", "remove_folder"]
-    tag_id: str | None = Field(default=None, max_length=80)
-    folder_ids: list[str] = Field(default_factory=list, max_length=50)
+    operation: Literal[
+        "set_starred", "unset_starred",
+        "add_tags", "remove_tags", "replace_tags",
+        "add_domains", "remove_domains", "replace_domains",
+        "reset_domains_to_auto",
+        "add_purposes", "remove_purposes", "replace_purposes",
+    ]
+    tag_ids: list[str] = Field(default_factory=list, max_length=100)
+    domain_ids: list[str] = Field(default_factory=list, max_length=5)
+    purposes: list[PurposeCode] = Field(default_factory=list, max_length=4)
+
+    @field_validator("domain_ids")
+    @classmethod
+    def validate_domain_ids(cls, value: list[str]) -> list[str]:
+        return list(normalize_domain_ids(value))
+
+    @model_validator(mode="after")
+    def validate_operation_values(self) -> ContentBatchOrganizeRequest:
+        values = {
+            "tags": self.tag_ids,
+            "domains": self.domain_ids,
+            "purposes": self.purposes,
+        }
+        for dimension in ("tags", "domains", "purposes"):
+            if self.operation == f"add_{dimension}" and not values[dimension]:
+                raise ValueError(f"{dimension}_required")
+        return self
 
 
 class ContentBatchOrganizeResponse(BaseModel):
@@ -595,28 +677,20 @@ class ContentBatchOrganizeResponse(BaseModel):
     failed: list[dict[str, str]] = Field(default_factory=list)
 
 
-class ContentBatchGroupsRequest(BaseModel):
-    content_ids: list[str] = Field(min_length=1)
-    mode: Literal["sync", "append", "remove"]
-    folder_ids: list[str] = Field(default_factory=list, max_length=50)
-    tag_ids: list[str] = Field(default_factory=list, max_length=100)
-
-
-class ContentBatchGroupsResponse(BaseModel):
-    content_ids: list[str] = Field(default_factory=list)
-    changed_content_ids: list[str] = Field(default_factory=list)
-
-
-TriageKind = Literal["tag", "folder"]
+TriageKind = Literal["tag", "domain"]
 
 
 class TriageSelectedGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str | None = None
     name: str = Field(min_length=1, max_length=120)
     criterion: str | None = Field(default=None, max_length=120)
 
 
 class TriageGroupInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(min_length=1, max_length=100)
     existing_id: str | None = Field(default=None, max_length=100)
     name: str = Field(min_length=1, max_length=120)
@@ -624,12 +698,16 @@ class TriageGroupInput(BaseModel):
 
 
 class TriagePriorMaybe(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     group_id: str
     content_id: str
     evidence: str = ""
 
 
 class TriageSuggestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     content_ids: list[str] = Field(min_length=1)
     target_kind: TriageKind
     scope_label: str | None = Field(default=None, max_length=200)
@@ -652,6 +730,8 @@ class TriageSuggestResponse(BaseModel):
 
 
 class TriagePreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     batch_content_ids: list[str] = Field(min_length=1)
     target_kind: TriageKind
     groups: list[TriageGroupInput] = Field(default_factory=list)
@@ -673,6 +753,8 @@ class TriagePreviewResponse(BaseModel):
 
 
 class TriageRefineMaybeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     batch_content_ids: list[str] = Field(min_length=1, max_length=5)
     target_kind: TriageKind
     groups: list[TriageGroupInput] = Field(default_factory=list)
@@ -691,6 +773,8 @@ class TriageRefineMaybeResponse(BaseModel):
 
 
 class TriageApplyGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     client_id: str = Field(min_length=1, max_length=100)
     existing_id: str | None = Field(default=None, max_length=100)
     name: str = Field(min_length=1, max_length=120)
@@ -698,15 +782,22 @@ class TriageApplyGroup(BaseModel):
 
 
 class TriageAssignment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     group_client_id: str = Field(min_length=1, max_length=100)
     content_id: str = Field(min_length=1, max_length=100)
 
 
 class TriageApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     apply_token: str = Field(min_length=1, max_length=200)
     target_kind: TriageKind
     groups: list[TriageApplyGroup] = Field(default_factory=list)
     assignments: list[TriageAssignment] = Field(default_factory=list)
+    mode: Literal["append", "replace"] = "append"
+    confirm_override_content_ids: list[str] = Field(default_factory=list, max_length=2000)
+
 
 
 class TriageSkippedContent(BaseModel):
@@ -726,26 +817,6 @@ class TriageApplyResponse(BaseModel):
 
 class CategoryResponse(BaseModel):
     name: str
-
-
-class FavoriteFolderCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    parent_id: str | None = Field(default=None, max_length=80)
-
-
-class FavoriteFolderUpdateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    parent_id: str | None = Field(default=None, max_length=80)
-
-
-class FavoriteFolderResponse(BaseModel):
-    id: str
-    name: str
-    parent_id: str | None = None
-    content_count: int = 0
-    is_system: bool = False
-    created_at: datetime | None = None
-    updated_at: datetime | None = None
 
 
 class ContentExportRequest(BaseModel):
@@ -787,12 +858,36 @@ class SummaryVersionResponse(BaseModel):
 
 
 class AskScopeRequest(BaseModel):
-    kind: Literal["all", "favorites", "selected"] = "all"
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["all", "filtered", "selected"] = "all"
     material_scope: Literal["full", "summaries"] = "full"
     content_ids: list[str] = Field(default_factory=list, max_length=5000)
+    domain_ids: list[str] = Field(default_factory=list, max_length=32)
     tag_ids: list[str] = Field(default_factory=list, max_length=100)
-    favorite_folder_ids: list[str] = Field(default_factory=list, max_length=100)
+    purposes: list[PurposeCode] = Field(default_factory=list, max_length=4)
+    unassigned_domain: bool = False
     untagged: bool = False
+    unassigned_purpose: bool = False
+
+    @field_validator("domain_ids")
+    @classmethod
+    def validate_domain_ids(cls, value: list[str]) -> list[str]:
+        return list(normalize_domain_ids(value))
+
+    @model_validator(mode="after")
+    def validate_scope_conditions(self) -> AskScopeRequest:
+        has_filter = bool(
+            self.domain_ids or self.tag_ids or self.purposes
+            or self.unassigned_domain or self.untagged or self.unassigned_purpose
+        )
+        if self.kind == "selected" and not self.content_ids:
+            raise ValueError("selected_scope_requires_content_ids")
+        if self.kind == "filtered" and not has_filter:
+            raise ValueError("filtered_scope_requires_condition")
+        if self.kind == "all" and has_filter:
+            raise ValueError("all_scope_cannot_include_filters")
+        return self
 
 
 class AskSessionCreateRequest(BaseModel):
@@ -972,6 +1067,9 @@ class SummaryVersionCompareResponse(BaseModel):
     diff: str
 
 class AnalysisResultResponse(BaseModel):
+    xhs_video_material: XhsVideoMaterialResponse | None = None
+    has_reusable_storyboard: bool = False
+    has_summary_image: bool = False
     content: ContentResponse
     run: AnalysisRunResponse
     job: JobResponse
@@ -1052,6 +1150,62 @@ class AsrModelsResponse(BaseModel):
     message: str
     models: list[str] = Field(default_factory=list)
     models_supported: bool = True
+
+
+class ModelExtensionRequest(BaseModel):
+    provider: str | None = Field(default=None, max_length=80)
+    api_url: str = Field(min_length=1, max_length=1000)
+    api_key: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=200)
+    api_mode: SummaryApiMode | None = None
+
+
+class ModelExtensionModelsResponse(BaseModel):
+    ok: bool
+    message: str
+    models: list[str] = Field(default_factory=list)
+    models_supported: bool = True
+
+
+class ModelExtensionTestResponse(BaseModel):
+    ok: bool
+    message: str
+    result: str | None = None
+    validation_token: str | None = None
+
+
+class RetrievalConfigRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=80)
+    api_url: str = Field(min_length=1, max_length=1000)
+    model: str = Field(min_length=1, max_length=200)
+    api_key: str | None = Field(default=None, max_length=500)
+    dimension: int | None = Field(default=None, ge=1, le=4096)
+    dimensions: int | None = Field(default=None, ge=1, le=4096)
+    clear_api_key: bool = False
+
+
+class RetrievalModelsRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=80)
+    api_url: str = Field(min_length=1, max_length=1000)
+    api_key: str | None = Field(default=None, max_length=500)
+
+
+class RetrievalTestRequest(RetrievalModelsRequest):
+    model: str = Field(min_length=1, max_length=200)
+    dimension: int | None = Field(default=None, ge=1, le=4096)
+    dimensions: int | None = Field(default=None, ge=1, le=4096)
+
+
+class RetrievalModelsResponse(ModelExtensionModelsResponse):
+    pass
+
+
+class RetrievalTestResponse(ModelExtensionTestResponse):
+    dimensions: int | None = None
+
+
+class RetrievalRebuildConfirmRequest(BaseModel):
+    revision: str = Field(min_length=1, max_length=64)
 
 
 class SettingsResponse(BaseModel):
@@ -1360,13 +1514,17 @@ class CreatorBatchRequest(BaseModel):
 
 
 class ScanImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     scan_id: str = Field(min_length=1, max_length=80)
     candidate_ids: list[str] = Field(min_length=1)
     summary_style: Literal["general", "course_notes", "academic", "tutorial", "sharing", "task_oriented", "business", "meeting_minutes"] | None = None
     strength: SummaryStrength = SummaryStrength.STANDARD
+    extra_instruction: str | None = Field(default=None, max_length=2000)
     duplicate_action: Literal["reuse", "regenerate"] = "reuse"
-    favorite_folder_ids: list[str] = Field(default_factory=list, max_length=50)
     tag_ids: list[str] = Field(default_factory=list, max_length=100)
+    vision_enabled: bool = False
+    submission_item_id: UUID | None = None
 
 
 class LinksImportRequest(BaseModel):
@@ -1379,20 +1537,11 @@ class LinksImportRequest(BaseModel):
     language: str | None = None
     max_chunk_tokens: int = Field(default=800, ge=32, le=32000)
     priority: int = Field(default=0, ge=-10, le=10)
+    vision_enabled: bool = False
 
 
 class LinkImportFailure(BaseModel):
     url: str
-    reason: str
-
-
-class LinkImportAssociationFailure(BaseModel):
-    """A created task whose requested folder association can be retried alone."""
-
-    content: ContentResponse
-    run: AnalysisRunResponse
-    job: JobResponse
-    folder_ids: list[str] = Field(default_factory=list, max_length=50)
     reason: str
 
 

@@ -10,11 +10,13 @@ from collections import OrderedDict
 from functools import wraps
 import json
 import logging
+from math import isfinite
 import re
 import secrets
 import subprocess
 import sys
 import webbrowser
+from contextlib import contextmanager
 from concurrent.futures import Future, ThreadPoolExecutor
 from time import monotonic
 import zipfile
@@ -29,11 +31,19 @@ from fastapi import BackgroundTasks, Body, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from app.paths import is_packaged_runtime, resolve_product_data_dir
 from app.adapters.sources.local_text import TEXT_SUFFIXES
-from app.adapters.sources.local_media import MEDIA_SUFFIXES, AUDIO_SUFFIXES
+from app.adapters.sources.local_media import (
+    AUDIO_SUFFIXES,
+    MEDIA_SUFFIXES,
+    LocalMediaError,
+    import_media_file,
+    probe_media_duration,
+    probe_media_has_audio,
+)
 from app.archive.schema import render_markdown
 from app.archive import purge as archive_purge
 from app.archive.relocation import (
@@ -73,6 +83,11 @@ from app.adapters.asr.openai_compatible import (
     OpenAICompatibleTranscriber,
     TranscriptionSettings,
 )
+from app.adapters.asr.provider_extensions import (
+    ASR_MODEL_CANDIDATES,
+    discover_asr_models,
+    test_asr_connection,
+)
 from app.adapters.sources.bilibili import (
     clear_favorite_account_mid_cache,
     enumerate_favorite_folders,
@@ -100,7 +115,15 @@ from app.adapters.sources.link import (
     preview_link_import,
 )
 from app.adapters.sources.local import LocalImportError, prepare_local_import
-from app.adapters.sources.xiaohongshu import XiaohongshuSourceError, prepare_xhs_note, xhs_note_urls
+from app.adapters.sources.xiaohongshu import (
+    XiaohongshuSourceError,
+    XhsVideoDownloadError,
+    cleanup_xhs_video,
+    download_xhs_video,
+    normalize_xhs_video_url,
+    prepare_xhs_note,
+    xhs_note_urls,
+)
 from app.adapters.sources.zhihu import ZhihuSourceError, prepare_zhihu_text
 from app.adapters.summary.openai_compatible import (
     DEFAULT_SUMMARY_API_URL,
@@ -141,6 +164,9 @@ from app.api.schemas import (
     AsrConnectionTestResponse,
     AsrModelsRequest,
     AsrModelsResponse,
+    ModelExtensionModelsResponse,
+    ModelExtensionRequest,
+    ModelExtensionTestResponse,
     BackupCreateResponse,
     BackupRestoreRequest,
     BackupRestoreResponse,
@@ -155,8 +181,6 @@ from app.api.schemas import (
     ContentBatchRequest,
     ContentBatchDeleteRequest,
     ContentBatchDeleteResponse,
-    ContentBatchGroupsRequest,
-    ContentBatchGroupsResponse,
     ContentBatchOrganizeRequest,
     ContentBatchOrganizeResponse,
     ContentCreateRequest,
@@ -175,15 +199,11 @@ from app.api.schemas import (
     DuplicateCheckResponse,
     EnvironmentCheckResponse,
     EvidenceResponse,
-    FavoriteFolderCreateRequest,
-    FavoriteFolderResponse,
     ImportBatchMemberResponse,
     ImportBatchResponse,
-    FavoriteFolderUpdateRequest,
     HealthResponse,
     HistoryEntryResponse,
     ImportResponse,
-    LinkImportAssociationFailure,
     IntroductionBackfillItemResponse,
     IntroductionBackfillPreviewResponse,
     IntroductionBackfillResponse,
@@ -256,11 +276,15 @@ from app.api.schemas import (
     TriageSuggestResponse,
     UsageTelemetryRecordResponse,
     UsageTelemetryRequest,
+    RetrievalConfigRequest,
+    RetrievalModelsRequest,
+    RetrievalModelsResponse,
+    RetrievalRebuildConfirmRequest,
+    RetrievalTestRequest,
+    RetrievalTestResponse,
 )
 from app.db.store import (
     ContentNotFoundError,
-    FavoriteFolder,
-    FavoriteFolderNotFoundError,
     HistoryEntry,
     PlatformConnection,
     SQLiteStore,
@@ -270,6 +294,7 @@ from app.db.store import (
 from app.db.rag_store import RagStore
 from app.domain.jobs import InvalidTransitionError, JobState, stable_checkpoint_for
 from app.domain.models import AnalysisSettings, ContentItem, ContentKind, SourcePlatform, SummaryStrength, new_id
+from app.knowledge.rag_catalog import TOPIC_BY_ID
 from app.adapters.sources.prepared import PreparedSource
 from app.knowledge.transcript import transcript_to_dict
 from app.knowledge.ask_index import (
@@ -285,6 +310,16 @@ from app.knowledge.siliconflow_retrieval import (
     EMBEDDING_MODEL,
     RERANK_MODEL,
     SiliconFlowRetrieval,
+)
+from app.knowledge.retrieval_providers import (
+    ConfiguredRetrieval,
+    ConfiguredReranker,
+    RETRIEVAL_CANDIDATES,
+    RetrievalProviderError,
+    RetrievalSettings,
+    canonical_provider as canonical_retrieval_provider,
+    discover_retrieval_models,
+    test_retrieval_connection,
 )
 from app.knowledge.prompts import DEFAULT_SUMMARY_PROMPT, prompt_hash, prompt_version
 from app.knowledge.source_map import map_transcript_segments
@@ -511,9 +546,137 @@ def create_app(
     # material between the explicit “查询” and “确认提交” actions.
     app.state.link_queries = {}
     app.state.link_query_lock = Lock()
+    app.state.submission_item_locks = {}
+    app.state.submission_item_locks_guard = Lock()
     app.state.link_query_last_cleanup_at = 0.0
     app.state.link_query_store_lock = Lock()
     app.state.link_query_workers = {}
+
+    @contextmanager
+    def _serialize_submission_item(submission_item_id: str):
+        with app.state.submission_item_locks_guard:
+            entry = app.state.submission_item_locks.get(submission_item_id)
+            if entry is None:
+                entry = {"lock": Lock(), "users": 0}
+                app.state.submission_item_locks[submission_item_id] = entry
+            entry["users"] += 1
+        entry["lock"].acquire()
+        try:
+            yield
+        finally:
+            entry["lock"].release()
+            with app.state.submission_item_locks_guard:
+                entry["users"] -= 1
+                if entry["users"] == 0:
+                    app.state.submission_item_locks.pop(submission_item_id, None)
+
+    def _submission_binding(request: ScanImportRequest, candidate_id: str) -> dict[str, object]:
+        canonical_id = candidate_id.removeprefix("video:")
+        extra_instruction = request.extra_instruction
+        return {
+            "binding_version": 2,
+            "scan_id": request.scan_id,
+            "platform": "bilibili",
+            "canonical_identity": f"https://www.bilibili.com/video/{canonical_id}",
+            "duplicate_action": request.duplicate_action,
+            "tag_ids": sorted(set(request.tag_ids)),
+            "settings": {
+                "summary_style": request.summary_style,
+                "strength": request.strength.value,
+                "extra_instruction": extra_instruction.strip() if extra_instruction and extra_instruction.strip() else None,
+                "vision_enabled": bool(request.vision_enabled),
+            },
+        }
+
+    def _submission_binding_matches(
+        stored_binding: object,
+        requested_binding: dict[str, object],
+    ) -> bool:
+        if stored_binding == requested_binding:
+            return True
+        if not isinstance(stored_binding, dict) or "binding_version" in stored_binding:
+            return False
+        previous_binding = {
+            key: value
+            for key, value in requested_binding.items()
+            if key not in {"binding_version", "scan_id"}
+        }
+        if stored_binding == previous_binding:
+            return True
+        legacy_binding = {
+            key: requested_binding[key]
+            for key in ("platform", "canonical_identity", "settings")
+        }
+        return (
+            stored_binding == legacy_binding
+            and requested_binding["duplicate_action"] == "reuse"
+            and not requested_binding["tag_ids"]
+        )
+
+    def _submission_replay_response(job) -> ImportResponse:
+        run = store.get_analysis_run(job.analysis_run_id)
+        content = store.get_content(run.content_id)
+        receipt = job.metadata.get("submission_receipt")
+        receipt = receipt if isinstance(receipt, dict) else {}
+        return ImportResponse(
+            content=_content_response(
+                content,
+                tag_ids=store.tag_ids(content.id),
+                tag_names=store.tag_names(content.id),
+            ),
+            run=_run_response(run),
+            job=_job_response(job, content=content),
+            duplicate=bool(receipt.get("duplicate")),
+            duplicate_content_id=(
+                receipt.get("duplicate_content_id")
+                if isinstance(receipt.get("duplicate_content_id"), str)
+                else None
+            ),
+            reused=False,
+        )
+
+    def _submission_receipt_response(receipt: dict[str, object]) -> LinkImportResponse:
+        job_id = receipt.get("job_id")
+        if isinstance(job_id, str):
+            try:
+                job = store.get_job(job_id)
+            except LookupError:
+                response = receipt.get("response")
+                if isinstance(response, dict) and response:
+                    return LinkImportResponse.model_validate(response)
+                raise HTTPException(
+                    status_code=410, detail="submission_item_result_unavailable"
+                )
+            replay = _submission_replay_response(job)
+            return LinkImportResponse(
+                content=replay.content,
+                run=replay.run,
+                job=replay.job,
+                accepted=[replay],
+            )
+        return LinkImportResponse.model_validate(receipt["response"])
+
+    def _check_submission_replay(
+        submission_item_id: str,
+        binding: dict[str, object],
+    ) -> LinkImportResponse | None:
+        receipt = store.find_submission_item_receipt(submission_item_id)
+        if receipt is not None:
+            if not _submission_binding_matches(receipt["binding"], binding):
+                raise HTTPException(status_code=409, detail="submission_item_conflict")
+            return _submission_receipt_response(receipt)
+        job = store.find_job_by_submission_item_id(submission_item_id)
+        if job is None:
+            return None
+        if not _submission_binding_matches(job.metadata.get("submission_binding"), binding):
+            raise HTTPException(status_code=409, detail="submission_item_conflict")
+        replay = _submission_replay_response(job)
+        return LinkImportResponse(
+            content=replay.content,
+            run=replay.run,
+            job=replay.job,
+            accepted=[replay],
+        )
     # QR login progress is deliberately process-local.  It must not replace
     # the durable platform connection record used by settings and imports.
     app.state.bilibili_qr_attempts = {}
@@ -570,6 +733,10 @@ def create_app(
     app.state.ask_index_backfill_generation = 0
     app.state.ask_index_restore_lock = RLock()
     app.state.ask_index_restore_in_progress = False
+    app.state.ask_index_candidate = None
+    app.state.ask_index_candidate_future = None
+    app.state.ask_index_promotion_lock = RLock()
+    app.state.retrieval_config_lock = RLock()
     ask_index_lock = app.state.ask_index_restore_lock
     app.state.rag_service = None
     app.state.ask_workers = set()
@@ -589,14 +756,96 @@ def create_app(
     app.state.rag_tag_review_future = None
     rag_service_lock = Lock()
 
+    def read_json_setting(key: str) -> dict[str, object] | None:
+        raw = store.get_setting(key)
+        try:
+            value = json.loads(raw) if raw else None
+        except (TypeError, json.JSONDecodeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def active_embedding_selection() -> tuple[dict[str, object] | None, str | None, str]:
+        config = read_json_setting("retrieval_embedding_active_config")
+        if config is not None:
+            try:
+                key = store.get_secret_setting(
+                    "retrieval_embedding_active_api_key", purpose="嵌入模型 API Key",
+                )
+            except SecretStorageError:
+                return config, None, "invalid"
+            return config, key, "configured" if key else "unconfigured"
+        key, status_value = _read_ask_siliconflow_key(store)
+        if not key:
+            return None, None, status_value
+        return {
+            "provider": "siliconflow",
+            "api_url": "https://api.siliconflow.cn/v1",
+            "model": EMBEDDING_MODEL,
+            "dimension": 1024,
+            "legacy": True,
+        }, key, "configured"
+
+    def embedding_backend_for(
+        config: dict[str, object] | None, key: str | None,
+    ):
+        if config is None or not key:
+            return None
+        if config.get("legacy"):
+            return SiliconFlowRetrieval(key)
+        return ConfiguredRetrieval(RetrievalSettings(
+            category="embedding",
+            provider=str(config.get("provider") or ""),
+            api_url=str(config.get("api_url") or ""),
+            api_key=key,
+            model=str(config.get("model") or ""),
+            dimension=int(config.get("dimension") or 1024),
+        ))
+
+    def configured_reranker(index: AskIndex):
+        config = read_json_setting("retrieval_rerank_config")
+        if config is not None:
+            try:
+                key = store.get_secret_setting(
+                    "retrieval_rerank_api_key", purpose="重排模型 API Key",
+                )
+            except SecretStorageError:
+                return None
+            if not key:
+                return None
+            try:
+                return ConfiguredReranker(RetrievalSettings(
+                    category="rerank",
+                    provider=str(config.get("provider") or ""),
+                    api_url=str(config.get("api_url") or ""),
+                    api_key=key,
+                    model=str(config.get("model") or ""),
+                ))
+            except RetrievalProviderError:
+                return None
+        legacy_key, _status_value = _read_ask_siliconflow_key(store)
+        return SiliconFlowRetrieval(legacy_key) if legacy_key else index.rerank_backend
+
+    def require_ask_query_available() -> None:
+        state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+        if state.get("status") in {"building", "verifying"}:
+            raise HTTPException(
+                status_code=409,
+                detail="嵌入索引重建中，AI 问答暂不可用，请稍后重试。",
+            )
+        if state.get("status") == "failed":
+            raise HTTPException(
+                status_code=409,
+                detail="嵌入索引重建失败，AI 问答暂不可用。请前往设置 → 模型检查嵌入模型配置后重试重建。",
+            )
+
     def require_ask_retrieval_key() -> None:
-        key, key_status = _read_ask_siliconflow_key(store)
+        _config, key, key_status = active_embedding_selection()
         if key is None:
             detail = (
-                "已保存的硅基流动检索/重排 Key 无法读取，请在设置 → 模型重新填写；"
+                "已保存的嵌入模型 API Key 无法读取，请在设置 → 模型重新填写；"
                 "当前无法使用 AI 问答"
                 if key_status == "invalid"
-                else "尚未配置硅基流动检索/重排 Key，无法使用 AI 问答；请前往设置 → 模型配置"
+                else "尚未配置嵌入模型 API Key，无法使用 AI 问答；请前往设置 → 模型配置"
             )
             raise HTTPException(status_code=409, detail=detail)
 
@@ -607,8 +856,8 @@ def create_app(
         with ask_index_lock:
             index = app.state.ask_index
             if index is None:
-                cloud_key, _key_status = _read_ask_siliconflow_key(store)
-                backend = SiliconFlowRetrieval(cloud_key) if cloud_key else None
+                embedding_config, cloud_key, _key_status = active_embedding_selection()
+                backend = embedding_backend_for(embedding_config, cloud_key)
                 boundary_proposer = None
                 boundary_model = None
                 boundary_config: dict[str, object] = {}
@@ -684,6 +933,7 @@ def create_app(
                     chunking_model=boundary_model,
                     chunking_config=boundary_config,
                     allow_environment_fallback=False,
+                    mutation_lock=app.state.ask_index_promotion_lock,
                 )
                 app.state.ask_index = index
                 app.state.ask_index_error = index.vector_error_message
@@ -709,11 +959,15 @@ def create_app(
         with rag_service_lock:
             service = app.state.rag_service
             if service is None:
-                service = RagService(store, get_ask_index(), rag_store=RagStore(store))
+                index = get_ask_index()
+                service = RagService(
+                    store, index, rag_store=RagStore(store),
+                    reranker=configured_reranker(index),
+                )
                 app.state.rag_service = service
         return service
 
-    def start_ask_worker(query_id: str) -> None:
+    def start_ask_worker(query_id: str, service: RagService | None = None) -> None:
         with app.state.ask_workers_lock:
             if query_id in app.state.ask_workers:
                 raise HTTPException(status_code=409, detail="问答任务正在运行")
@@ -721,7 +975,7 @@ def create_app(
 
         def run() -> None:
             try:
-                get_rag_service().run_query(query_id)
+                (service or get_rag_service()).run_query(query_id)
             finally:
                 with app.state.ask_workers_lock:
                     app.state.ask_workers.discard(query_id)
@@ -985,7 +1239,7 @@ def create_app(
     def _run_content_embedding_once(
         content_id: str, job_ids: set[str], *, classify_after: bool,
     ) -> None:
-        key, _ = _read_ask_siliconflow_key(store)
+        _config, key, _key_status = active_embedding_selection()
         for job_id in job_ids:
             try:
                 j = store.get_job(job_id)
@@ -1116,7 +1370,21 @@ def create_app(
 
     def _startup_ask_and_embedding_recovery() -> None:
         start_ask_index_backfill()
-        if _read_ask_siliconflow_key(store)[0]:
+        pending_embedding = read_json_setting("retrieval_embedding_pending_config")
+        rebuild_state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+        if pending_embedding is not None and rebuild_state.get("status") == "building":
+            future = app.state.ask_index_candidate_future
+            if future is None or future.done():
+                store.set_setting("retrieval_embedding_rebuild_state", json.dumps({
+                    **rebuild_state, "status": "awaiting_confirmation",
+                }))
+                try:
+                    confirm_embedding_rebuild(RetrievalRebuildConfirmRequest(
+                        revision=str(rebuild_state.get("revision") or ""),
+                    ))
+                except HTTPException:
+                    logger.exception("Confirmed embedding rebuild could not resume after startup")
+        if active_embedding_selection()[1]:
             for j in store.list_jobs(states={JobState.COMPLETED}):
                 sr = j.metadata.get("stage_results")
                 if isinstance(sr, dict) and sr.get("embedding") in {"pending", "running"}:
@@ -1134,12 +1402,147 @@ def create_app(
         with app.state.rag_tag_workers_lock:
             app.state.rag_tag_workers.clear()
         index = app.state.ask_index
+        candidate = app.state.ask_index_candidate
         if index is not None:
             index.close()
+        if candidate is not None:
+            candidate.close()
 
     app.router.add_event_handler("shutdown", close_ask_index)
 
-    def acquire_scan_source(job):
+    def acquire_scan_source(job, current_transcript=None):
+        video_url = job.metadata.pop("xhs_video_url", None)
+        video_path_value = job.metadata.get("vision_video_path") or job.metadata.get("xhs_video_path")
+        if video_url or video_path_value or (
+            job.metadata.get("deferred_link") and job.metadata.get("xhs_video_note")
+        ):
+            # Remove the short-lived signed URL before doing network or media work.
+            store.save_job(job)
+            run = store.get_analysis_run(job.analysis_run_id)
+            content = store.get_content(run.content_id)
+            article_source = None
+            if content.kind is ContentKind.ARTICLE and not job.metadata.get("xhs_video_note"):
+                article_source = PreparedSource(
+                    kind=ContentKind.ARTICLE,
+                    title=content.title,
+                    transcript=current_transcript,
+                    content_hash=content.content_hash,
+                    source_path=None,
+                    source_url=content.source.canonical_url,
+                    acquisition_method=content.source.acquisition_method,
+                    platform=content.source.platform,
+                    author=content.source.author,
+                    duration_seconds=content.duration_seconds,
+                    thumbnail_url=content.source.thumbnail_url,
+                    access_url=content.source.access_url,
+                    source_note=job.metadata.get("source_note"),
+                    summary_image_path=job.metadata.get("summary_image_path"),
+                    summary_image_is_temp=bool(job.metadata.get("summary_image_is_temp")),
+                    summary_image_meta=job.metadata.get("summary_image_meta"),
+                    summary_image_fallback=job.metadata.get("summary_image_fallback"),
+                )
+            video_path = (
+                Path(video_path_value)
+                if isinstance(video_path_value, str) and Path(video_path_value).is_file()
+                else None
+            )
+            if video_path is None:
+                try:
+                    if not isinstance(video_url, str):
+                        raise XhsVideoDownloadError("小红书视频临时文件不可用")
+                    video_path = download_xhs_video(video_url)
+                except XhsVideoDownloadError:
+                    material = job.metadata.get("xhs_video_material")
+                    if isinstance(material, dict):
+                        material.update(video_status="failed", asr_status="unavailable")
+                        if material["vision_status"] != "off":
+                            material["vision_status"] = "unavailable"
+                    store.save_job(job)
+                    raise LocalMediaError("小红书视频下载失败，请重新导入") from None
+            material = job.metadata.get("xhs_video_material")
+            if isinstance(material, dict):
+                material["video_status"] = "acquired"
+            job.metadata["vision_video_path"] = str(video_path)
+            job.metadata["vision_video_is_temp"] = True
+            job.metadata.pop("xhs_video_path", None)
+            store.save_job(job)
+
+            duration_seconds = probe_media_duration(video_path)
+            media_source = None
+            try:
+                media_source = import_media_file(
+                    video_path,
+                    title=content.title,
+                    language=run.settings_snapshot.get("language"),
+                )
+            except LocalMediaError:
+                if isinstance(material, dict):
+                    material["asr_status"] = "no_speech" if probe_media_has_audio(video_path) is False else "failed"
+                    store.save_job(job)
+            if article_source is not None:
+                source = replace(
+                    article_source,
+                    duration_seconds=duration_seconds or (media_source.duration_seconds if media_source else None),
+                    audio_path=media_source.audio_path if media_source else None,
+                    audio_is_temp=media_source.audio_is_temp if media_source else False,
+                )
+            elif media_source is not None:
+                source = replace(
+                    media_source,
+                    kind=ContentKind.VIDEO,
+                    title=content.title,
+                    source_path=None,
+                    source_url=content.source.canonical_url,
+                    acquisition_method="xiaohongshu_video",
+                    platform=SourcePlatform.XIAOHONGSHU,
+                    author=content.source.author,
+                    thumbnail_url=content.source.thumbnail_url,
+                    duration_seconds=duration_seconds or media_source.duration_seconds,
+                    summary_image_path=job.metadata.get("summary_image_path"),
+                    summary_image_is_temp=bool(job.metadata.get("summary_image_is_temp")),
+                    summary_image_meta=job.metadata.get("summary_image_meta"),
+                    summary_image_fallback=job.metadata.get("summary_image_fallback"),
+                )
+            else:
+                source = PreparedSource(
+                    kind=ContentKind.VIDEO,
+                    title=content.title,
+                    transcript=None,
+                    content_hash=None,
+                    source_path=None,
+                    source_url=content.source.canonical_url,
+                    acquisition_method="xiaohongshu_video",
+                    platform=SourcePlatform.XIAOHONGSHU,
+                    duration_seconds=duration_seconds,
+                    thumbnail_url=content.source.thumbnail_url,
+                    summary_image_path=job.metadata.get("summary_image_path"),
+                    summary_image_is_temp=bool(job.metadata.get("summary_image_is_temp")),
+                    summary_image_meta=job.metadata.get("summary_image_meta"),
+                    summary_image_fallback=job.metadata.get("summary_image_fallback"),
+                )
+            if not run.settings_snapshot.get("vision_enabled"):
+                cleanup_xhs_video(video_path)
+                job.metadata.pop("vision_video_path", None)
+                job.metadata.pop("vision_video_is_temp", None)
+            store.refresh_source_metadata(
+                run.content_id,
+                title=source.title,
+                canonical_url=source.source_url,
+                author=source.author,
+                duration_seconds=source.duration_seconds,
+                thumbnail_url=source.thumbnail_url,
+                content_hash=source.content_hash,
+                acquisition_method=source.acquisition_method,
+                published_at=source.published_at,
+                language=source.transcript.language if source.transcript else None,
+                kind=(
+                    source.kind
+                    if source.platform is SourcePlatform.XIAOHONGSHU
+                    else None
+                ),
+            )
+            return source
+
         url = job.metadata["source_url"]
         run = store.get_analysis_run(job.analysis_run_id)
         _preflight_link_connection(store, url)
@@ -1205,7 +1608,6 @@ def create_app(
                 store.update_content(
                     content.id, category=original.category,
                     tag_ids=store.tag_ids(original.id),
-                    favorite_folder_ids=store.favorite_folder_ids(original.id),
                 )
                 if part.transcript is not None:
                     workflow._write_checkpoint(child, "transcript", transcript_to_dict(part.transcript))
@@ -1238,12 +1640,26 @@ def create_app(
             # 用户点「开始」恢复的任务排到等待区首位，当前任务让出后立刻轮到它。
             app.state.job_queue.move_to_front(job_id)
 
-    def cleanup_job_artifacts(job) -> None:
-        """Remove task-owned checkpoints and only explicitly temporary audio."""
+    def cleanup_job_artifacts(job, *, defer_vision_video_cleanup: bool = False) -> None:
+        """Remove task-owned checkpoints and explicitly temporary media."""
 
         workflow.discard_checkpoints(job)
+        metadata_changed = job.metadata.pop("xhs_video_url", None) is not None
         if job.metadata.get("audio_is_temp"):
             cleanup_temporary_audio(job.metadata.get("audio_path"))
+        if job.metadata.get("summary_image_is_temp"):
+            image_path = job.metadata.get("summary_image_path")
+            if isinstance(image_path, str):
+                try:
+                    Path(image_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            job.metadata["summary_image_is_temp"] = False
+            metadata_changed = True
+        if not defer_vision_video_cleanup:
+            metadata_changed = workflow._cleanup_vision_video(job) or metadata_changed
+        if metadata_changed:
+            store.save_job(job)
 
     def cleanup_content_artifacts(content_id: str) -> None:
         for content_job in store.list_content_jobs(content_id):
@@ -1391,6 +1807,7 @@ def create_app(
                 input_url=str(item["input_url"]),
                 source_url=source.source_url,
                 platform=source.platform.value,
+                media_type=source.kind.value if source.kind is not ContentKind.PDF else "unknown",
                 kind=str(item.get("kind") or "single"),
                 source_type=str(item.get("source_type") or "single"),
                 status=status_value,
@@ -2307,7 +2724,7 @@ def create_app(
 
 
     @app.get("/api/v1/contents/{content_id}/thumbnail")
-    def content_thumbnail(content_id: str):
+    def content_thumbnail(content_id: str, request: Request):
         """11-10 回扫 R1：代理封面，规避 B 站 CDN 对本地 Referer 的 403。"""
         import ipaddress
         import socket
@@ -2369,9 +2786,18 @@ def create_app(
         key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
         target = cache / (key + ".img")
         meta = cache / (key + ".type")
+
+        def _thumbnail_response(data: bytes, media_type: str) -> Response:
+            etag = f'"{hashlib.sha256(data).hexdigest()}"'
+            headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+            candidates = [value.strip() for value in request.headers.get("if-none-match", "").split(",")]
+            if "*" in candidates or etag in [value.removeprefix("W/") for value in candidates]:
+                return Response(status_code=304, headers=headers)
+            return Response(content=data, media_type=media_type, headers=headers)
+
         if target.is_file():
             cached_type = meta.read_text(encoding="utf-8").strip() if meta.is_file() else "image/jpeg"
-            return Response(content=target.read_bytes(), media_type=cached_type)
+            return _thumbnail_response(target.read_bytes(), cached_type)
         _validate_thumbnail_url(url, resolve_dns=True)
 
         class _SafeThumbnailRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -2382,14 +2808,14 @@ def create_app(
                 _validate_thumbnail_url(newurl, resolve_dns=True)
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-        request = urllib.request.Request(
+        fetch_request = urllib.request.Request(
             url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _SafeThumbnailRedirectHandler(),
         )
         try:
-            with opener.open(request, timeout=8) as response:
+            with opener.open(fetch_request, timeout=8) as response:
                 media_type = (response.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
                 data = response.read(5 * 1024 * 1024 + 1)
         except HTTPException:
@@ -2409,7 +2835,7 @@ def create_app(
         finally:
             meta_tmp.unlink(missing_ok=True)
             target_tmp.unlink(missing_ok=True)
-        return Response(content=data, media_type=media_type)
+        return _thumbnail_response(data, media_type)
 
     @app.post("/api/v1/contents/{content_id}/export/write")
     def write_content_export(content_id: str, request: dict = Body(...)) -> Response:
@@ -2556,44 +2982,28 @@ def create_app(
                 category=request.category,
                 tag_ids=request.tag_ids,
                 introduction=request.introduction,
-                favorite=request.favorite,
-                favorite_folder_ids=request.favorite_folder_ids,
+                starred=request.starred,
+                purposes=request.purposes,
+                domain_override_state=(
+                    "auto" if request.domain_ids is None
+                    else "manual" if request.domain_ids else "cleared"
+                ),
+                manual_domain_ids=request.domain_ids or [],
                 processing_model=request.processing_model,
             )
-        except FavoriteFolderNotFoundError as error:
-            raise HTTPException(status_code=404, detail="favorite_folder_not_found") from error
-        except TagNotFoundError as error:
-            raise HTTPException(status_code=404, detail="tag_not_found") from error
-        return _content_response(
-            content,
-            favorite_folder_ids=store.favorite_folder_ids(content.id),
-            tag_ids=store.tag_ids(content.id),
-            tag_names=store.tag_names(content.id),
-        )
-
-    @app.post(
-        "/api/v1/contents/batch-groups",
-        response_model=ContentBatchGroupsResponse,
-    )
-    def batch_content_groups(request: ContentBatchGroupsRequest) -> ContentBatchGroupsResponse:
-        try:
-            report = store.batch_groups(
-                request.content_ids,
-                mode=request.mode,
-                folder_ids=request.folder_ids,
-                tag_ids=request.tag_ids,
-            )
-        except ContentNotFoundError as error:
-            raise HTTPException(status_code=404, detail="content_not_found") from error
-        except FavoriteFolderNotFoundError as error:
-            raise HTTPException(status_code=404, detail="favorite_folder_not_found") from error
         except TagNotFoundError as error:
             raise HTTPException(status_code=404, detail="tag_not_found") from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        for content_id in report["tag_changed_ids"]:
-            _sync_content_tags(store, content_id, None)
-        return ContentBatchGroupsResponse(**report)
+        return _content_response(
+            content,
+            tag_ids=store.tag_ids(content.id),
+            tag_names=store.tag_names(content.id),
+        )
+
+    @app.post("/api/v1/contents/batch-groups", include_in_schema=False)
+    def reject_legacy_batch_groups() -> None:
+        raise HTTPException(status_code=422, detail="legacy_group_contract_removed")
 
     def triage_summarizer_factory() -> OpenAICompatibleSummarizer:
         try:
@@ -2664,7 +3074,13 @@ def create_app(
     def triage_apply(request: TriageApplyRequest) -> TriageApplyResponse:
         if any(group.kind != request.target_kind for group in request.groups):
             raise HTTPException(status_code=422, detail="分组类型与目标容器不一致")
-        tag_sync_ids: list[str] = []
+        if request.target_kind == "domain" and any(
+            group.existing_id not in TOPIC_BY_ID
+            or TOPIC_BY_ID[group.existing_id].name != group.name
+            for group in request.groups
+        ):
+            raise HTTPException(status_code=422, detail="领域必须来自固定领域目录")
+        organization_sync_ids: list[str] = []
         with app.state.triage_receipt_lock:
             receipt = app.state.triage_receipts.get(request.apply_token)
             if receipt is not None:
@@ -2675,10 +3091,12 @@ def create_app(
                     request.target_kind,
                     [item.model_dump() for item in request.groups],
                     [item.model_dump() for item in request.assignments],
+                    domain_mode=request.mode if request.target_kind == "domain" else None,
+                    confirm_override_content_ids=request.confirm_override_content_ids,
                 )
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
-            tag_sync_ids = report.pop("tag_sync_ids")
+            organization_sync_ids = report.pop("organization_sync_ids")
             receipt = {
                 "apply_token": request.apply_token,
                 "status": "completed",
@@ -2687,8 +3105,8 @@ def create_app(
             app.state.triage_receipts[request.apply_token] = receipt
             while len(app.state.triage_receipts) > 200:
                 app.state.triage_receipts.popitem(last=False)
-        for content_id in tag_sync_ids:
-            _sync_content_tags(store, content_id, None)
+        for content_id in organization_sync_ids:
+            _sync_content_organization_metadata(store, content_id)
         return TriageApplyResponse(**receipt)
 
     @app.get("/api/v1/triage/apply/{apply_token}", response_model=TriageApplyResponse)
@@ -2706,7 +3124,6 @@ def create_app(
             content = store.get_content(content_id)
             return _content_response(
                 content,
-                favorite_folder_ids=store.favorite_folder_ids(content_id),
                 tag_ids=store.tag_ids(content_id),
                 tag_names=store.tag_names(content_id),
             )
@@ -2718,24 +3135,27 @@ def create_app(
         try:
             content = store.update_content(
                 content_id,
-                category=request.category,
                 tag_ids=request.tag_ids,
                 introduction=request.introduction,
-                favorite=request.favorite,
-                favorite_folder_ids=request.favorite_folder_ids,
+                starred=request.starred,
+                purposes=request.purposes,
+                domain_ids=request.domain_ids,
+                domain_reset_to_auto=request.domain_reset_to_auto,
             )
             if request.introduction is not None:
                 _sync_content_introduction(store, content_id, None)
             if request.tag_ids is not None:
                 _sync_content_tags(store, content_id, None)
+            if (
+                request.starred is not None or request.purposes is not None
+                or request.domain_ids is not None or request.domain_reset_to_auto
+            ):
+                _sync_content_organization_metadata(store, content_id)
             return _content_response(
                 content,
-                favorite_folder_ids=store.favorite_folder_ids(content_id),
                 tag_ids=store.tag_ids(content_id),
                 tag_names=store.tag_names(content_id),
             )
-        except FavoriteFolderNotFoundError as error:
-            raise HTTPException(status_code=404, detail="favorite_folder_not_found") from error
         except TagNotFoundError as error:
             raise HTTPException(status_code=404, detail="tag_not_found") from error
         except ValueError as error:
@@ -2782,7 +3202,6 @@ def create_app(
         _sync_content_introduction(store, content_id, None)
         return _content_response(
             updated,
-            favorite_folder_ids=store.favorite_folder_ids(content_id),
             tag_ids=store.tag_ids(content_id),
             tag_names=store.tag_names(content_id),
         )
@@ -2800,7 +3219,6 @@ def create_app(
             content = soft_delete_content_with_side_effects(content_id)
             return _content_response(
                 content,
-                favorite_folder_ids=store.favorite_folder_ids(content_id),
                 tag_ids=store.tag_ids(content_id),
                 tag_names=store.tag_names(content_id),
             )
@@ -2815,7 +3233,6 @@ def create_app(
             )
             return _content_response(
                 content,
-                favorite_folder_ids=store.favorite_folder_ids(content_id),
                 tag_ids=store.tag_ids(content_id),
                 tag_names=store.tag_names(content_id),
             )
@@ -3014,77 +3431,31 @@ def create_app(
     def list_content_categories() -> list[CategoryResponse]:
         return [CategoryResponse(name=name) for name in store.list_categories()]
 
-    @app.get("/api/v1/favorite-folders", response_model=list[FavoriteFolderResponse])
-    def list_favorite_folders() -> list[FavoriteFolderResponse]:
-        folders = [
-            FavoriteFolderResponse(
-                id="all",
-                name="全部收藏",
-                parent_id=None,
-                content_count=store.count_favorites(),
-                is_system=True,
-            )
-        ]
-        folders.extend(
-            _favorite_folder_response(folder) for folder in store.list_favorite_folders()
-        )
-        return folders
+    @app.post("/api/v1/favorite-folders", include_in_schema=False)
+    def reject_legacy_favorite_folder_create() -> None:
+        raise HTTPException(status_code=422, detail="favorite_folder_contract_removed")
 
-    @app.post(
-        "/api/v1/favorite-folders",
-        response_model=FavoriteFolderResponse,
-        status_code=status.HTTP_201_CREATED,
-    )
-    def create_favorite_folder(request: FavoriteFolderCreateRequest) -> FavoriteFolderResponse:
-        try:
-            return _favorite_folder_response(
-                store.create_favorite_folder(request.name, parent_id=request.parent_id)
-            )
-        except FavoriteFolderNotFoundError as error:
-            raise HTTPException(status_code=404, detail="favorite_folder_not_found") from error
-        except ValueError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+    @app.patch("/api/v1/favorite-folders/{folder_id}", include_in_schema=False)
+    def reject_legacy_favorite_folder_update(folder_id: str) -> None:
+        raise HTTPException(status_code=422, detail="favorite_folder_contract_removed")
 
-    @app.patch("/api/v1/favorite-folders/{folder_id}", response_model=FavoriteFolderResponse)
-    def rename_favorite_folder(
-        folder_id: str,
-        request: FavoriteFolderUpdateRequest,
-    ) -> FavoriteFolderResponse:
-        if folder_id == "all":
-            raise HTTPException(status_code=400, detail="system_favorite_folder_immutable")
-        try:
-            folder = store.rename_favorite_folder(folder_id, request.name)
-            if "parent_id" in request.model_fields_set:
-                folder = store.update_favorite_folder_parent(folder_id, request.parent_id)
-            return _favorite_folder_response(folder)
-        except FavoriteFolderNotFoundError as error:
-            raise HTTPException(status_code=404, detail="favorite_folder_not_found") from error
-        except ValueError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-
-    @app.delete("/api/v1/favorite-folders/{folder_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def delete_favorite_folder(folder_id: str) -> Response:
-        if folder_id == "all":
-            raise HTTPException(status_code=400, detail="system_favorite_folder_immutable")
-        try:
-            store.delete_favorite_folder(folder_id)
-        except FavoriteFolderNotFoundError as error:
-            raise HTTPException(status_code=404, detail="favorite_folder_not_found") from error
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    @app.delete("/api/v1/favorite-folders/{folder_id}", include_in_schema=False)
+    def reject_legacy_favorite_folder_delete(folder_id: str) -> None:
+        raise HTTPException(status_code=422, detail="favorite_folder_contract_removed")
     @app.post("/api/v1/contents/batch-organize", response_model=ContentBatchOrganizeResponse)
     def batch_organize(request: ContentBatchOrganizeRequest) -> ContentBatchOrganizeResponse:
         try:
             report = store.batch_organize(
                 request.ids,
                 operation=request.operation,
-                tag_id=request.tag_id,
-                folder_ids=request.folder_ids,
+                tag_ids=request.tag_ids,
+                domain_ids=request.domain_ids,
+                purposes=request.purposes,
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        if request.operation in {"add_tag", "remove_tag"}:
-            for content_id in report["succeeded"]:
-                _sync_content_tags(store, content_id, None)
+        for content_id in report["succeeded"]:
+            _sync_content_organization_metadata(store, content_id)
         return ContentBatchOrganizeResponse(**report)
 
     @app.post(
@@ -3263,9 +3634,11 @@ def create_app(
         except LinkImportError as error:
             preview_error = str(error)
         for item in preview_items:
+            item.setdefault("media_type", "unknown")
             item["duplicate"] = store.find_duplicate_content(
                 canonical_url=str(item.get("source_url") or "")
             ) is not None
+        media_types = {item["media_type"] for item in preview_items}
         duplicate = any(bool(item.get("duplicate")) for item in preview_items)
         definition = get_platform_definition(platform.value)
         source_type = classify_source_type(url, platform)
@@ -3295,6 +3668,10 @@ def create_app(
             url=url,
             platform=platform.value,
             kind="single",
+            media_type=(
+                next(iter(media_types)) if len(media_types) == 1
+                else "unknown"
+            ),
             source_type=source_type,
             object_label=object_label(source_type),
             duplicate=duplicate,
@@ -3375,6 +3752,9 @@ def create_app(
         submitted_ids: set[str],
         *,
         collection_metadata: dict[str, object] | None = None,
+        vision_enabled: bool = False,
+        submission_item_id: str | None = None,
+        submission_binding: dict[str, object] | None = None,
     ) -> LinkImportResponse:
         duplicate_matches = [
             store.find_duplicate_content(
@@ -3397,6 +3777,7 @@ def create_app(
                     summary_style=request.summary_style,
                     strength=request.strength,
                     extra_instruction=request.extra_instruction,
+                    vision_enabled=vision_enabled,
                 )
             except SummaryConfigurationError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from error
@@ -3412,14 +3793,12 @@ def create_app(
         organization_requested = bool(
             (request.category or "").strip()
             or request.tag_ids
-            or request.favorite_folder_ids
         )
         batch_name = _archive_batch_name(sources) if organization_requested and len(sources) > 1 else None
         import_batch_id = new_id("import-batch") if len(sources) > 1 else None
         accepted: list[ImportResponse] = []
         skipped: list[str] = []
         failed: list[LinkImportFailure] = []
-        association_failures: list[LinkImportAssociationFailure] = []
         for index, (item, duplicate) in enumerate(
             zip(selected, duplicate_matches, strict=True), start=1,
         ):
@@ -3439,6 +3818,21 @@ def create_app(
                 except ContentNotFoundError:
                     duplicate = None
                 else:
+                    if submission_item_id is not None and submission_binding is not None:
+                        skipped_response = LinkImportResponse(
+                            skipped=[source.source_url or input_url]
+                        )
+                        saved_receipt = store.save_submission_item_receipt(
+                            submission_item_id,
+                            submission_binding,
+                            skipped_response.model_dump(mode="json"),
+                        )
+                        if not _submission_binding_matches(
+                            saved_receipt["binding"], submission_binding
+                        ):
+                            raise HTTPException(
+                                status_code=409, detail="submission_item_conflict"
+                            )
                     _discard_temporary_audio(source)
                     skipped.append(source.source_url or input_url)
                     submitted_ids.add(str(item["item_id"]))
@@ -3454,10 +3848,11 @@ def create_app(
                 if source.acquisition_method != "queued_link":
                     _require_asr_for_untitled_source(
                         store, source, app.state.asr_model_root, runtime_root=app.state.asr_root,
+                        vision_enabled=vision_enabled,
                     )
                 content, run, job = workflow.submit(
                     source,
-                    settings,
+                    replace(settings, vision_enabled=vision_enabled and source.kind is ContentKind.VIDEO),
                     content_id=(
                         duplicate.id
                         if duplicate and request.duplicate_action == "overwrite"
@@ -3468,41 +3863,37 @@ def create_app(
                     archive_index=index if batch_name else None,
                     archive_total=len(sources) if batch_name else None,
                     priority=request.priority,
+                    submission_item_id=submission_item_id,
+                    submission_binding=submission_binding,
+                    submission_receipt={
+                        "duplicate": duplicate is not None,
+                        "duplicate_content_id": duplicate.id if duplicate else None,
+                    },
+                    submission_season_metadata=season_metadata,
+                    content_tag_ids=(
+                        request.tag_ids
+                        if submission_item_id is not None and request.tag_ids
+                        else None
+                    ),
                 )
                 job_created = True
-                if season_metadata:
-                    _set_season_metadata(job, season_metadata)
-                if source.acquisition_method == "queued_link":
-                    job.metadata["deferred_link"] = True
-                    job.metadata["scan_import"] = True
+                if source.acquisition_method == "queued_link" or season_metadata or submission_item_id is not None:
                     store.save_job(job)
-                elif season_metadata:
-                    store.save_job(job)
-                folder_ids: list[str] = []
                 if (request.category or "").strip() or request.tag_ids:
-                    content = store.update_content(
-                        content.id,
-                        category=request.category or None,
-                        tag_ids=request.tag_ids or None,
-                    )
-                folder_association_error: Exception | None = None
-                if request.favorite_folder_ids:
-                    try:
+                    if submission_item_id is None:
                         content = store.update_content(
                             content.id,
-                            favorite_folder_ids=request.favorite_folder_ids,
+                            category=request.category or None,
+                            tag_ids=request.tag_ids or None,
                         )
-                    except Exception as error:
-                        folder_association_error = error
-                if organization_requested:
-                    folder_ids = store.favorite_folder_ids(content.id)
+                    else:
+                        content = store.get_content(content.id)
                 background_tasks.add_task(schedule_job, job.id, source.transcript)
                 job_scheduled = True
                 record_experience_event(store, "import_success", entity_id=job.id)
                 accepted_item = ImportResponse(
                     content=_content_response(
                         content,
-                        favorite_folder_ids=folder_ids,
                         tag_ids=store.tag_ids(content.id),
                         tag_names=store.tag_names(content.id),
                     ),
@@ -3512,16 +3903,6 @@ def create_app(
                     duplicate_content_id=duplicate.id if duplicate else None,
                 )
                 accepted.append(accepted_item)
-                if folder_association_error is not None:
-                    association_failures.append(
-                        LinkImportAssociationFailure(
-                            content=accepted_item.content,
-                            run=accepted_item.run,
-                            job=accepted_item.job,
-                            folder_ids=list(request.favorite_folder_ids),
-                            reason=f"收藏夹关联失败：{folder_association_error}",
-                        )
-                    )
                 submitted_ids.add(str(item["item_id"]))
             except Exception as error:
                 # 11-25 R9：任务还没建成时保留临时音频和查询条目，用户处理完失败原因
@@ -3552,7 +3933,6 @@ def create_app(
             accepted=accepted,
             skipped=skipped,
             failed=failed,
-            association_failures=association_failures,
         )
 
     def _confirm_link_query(
@@ -3560,15 +3940,12 @@ def create_app(
         background_tasks: BackgroundTasks,
         *,
         collection_metadata: dict[str, object] | None = None,
+        vision_enabled: bool = False,
+        submission_item_id: str | None = None,
+        submission_binding: dict[str, object] | None = None,
     ) -> LinkImportResponse:
         _cleanup_link_queries()
         _expire_link_query(request.query_id)
-        if request.favorite_folder_ids:
-            available_folders = {
-                folder.id for folder in store.list_favorite_folders()
-            }
-            if set(request.favorite_folder_ids) - available_folders:
-                raise HTTPException(status_code=404, detail="favorite_folder_not_found")
         if request.tag_ids:
             if set(request.tag_ids) - {tag.id for tag in store.list_tags()}:
                 raise HTTPException(status_code=404, detail="tag_not_found")
@@ -3601,6 +3978,9 @@ def create_app(
             return _confirm_link_query_claimed(
                 request, background_tasks, selected, submitted_ids,
                 collection_metadata=collection_metadata,
+                vision_enabled=vision_enabled,
+                submission_item_id=submission_item_id,
+                submission_binding=submission_binding,
             )
         finally:
             with app.state.link_query_lock:
@@ -3625,14 +4005,13 @@ def create_app(
         request: LinkQueryConfirmRequest,
         background_tasks: BackgroundTasks,
     ) -> LinkImportResponse:
-        return _confirm_link_query(request, background_tasks)
+        return _confirm_link_query(request, background_tasks, vision_enabled=request.vision_enabled)
 
-    @app.post(
-        "/api/v1/imports/bilibili/scans/confirm",
-        response_model=LinkImportResponse, status_code=status.HTTP_201_CREATED,
-    )
-    def confirm_scan_import(
+    def _confirm_scan_import_new(
         request: ScanImportRequest, background_tasks: BackgroundTasks,
+        *,
+        submission_item_id: str | None = None,
+        submission_binding: dict[str, object] | None = None,
     ) -> LinkImportResponse:
         candidates = None
         matched_scans = None
@@ -3698,12 +4077,41 @@ def create_app(
                 LinkQueryConfirmRequest(
                     query_id=query_id, item_ids=list(records),
                     summary_style=request.summary_style, strength=request.strength,
+                    extra_instruction=request.extra_instruction,
                     duplicate_action=request.duplicate_action,
-                    tag_ids=request.tag_ids, favorite_folder_ids=request.favorite_folder_ids,
+                    tag_ids=request.tag_ids,
                 ),
                 background_tasks,
                 collection_metadata=collection_metadata,
+                vision_enabled=request.vision_enabled,
+                submission_item_id=submission_item_id,
+                submission_binding=submission_binding,
             )
+            if (
+                submission_item_id is not None
+                and submission_binding is not None
+            ):
+                if result.skipped:
+                    store.save_submission_item_receipt(
+                        submission_item_id,
+                        submission_binding,
+                        result.model_dump(mode="json"),
+                    )
+                elif result.accepted:
+                    store.complete_submission_item_receipt(
+                        submission_item_id,
+                        submission_binding,
+                        result.model_dump(mode="json"),
+                    )
+                saved_receipt = store.find_submission_item_receipt(submission_item_id)
+                if saved_receipt is not None:
+                    if not _submission_binding_matches(
+                        saved_receipt["binding"], submission_binding
+                    ):
+                        raise HTTPException(
+                            status_code=409, detail="submission_item_conflict"
+                        )
+                    result = _submission_receipt_response(saved_receipt)
             failed_urls = {entry.url for entry in result.failed}
             confirmed_ids = {
                 item["candidate_id"]
@@ -3722,6 +4130,39 @@ def create_app(
         finally:
             with app.state.link_query_lock:
                 app.state.link_queries.pop(query_id, None)
+
+    @app.post(
+        "/api/v1/imports/bilibili/scans/confirm",
+        response_model=LinkImportResponse, status_code=status.HTTP_201_CREATED,
+    )
+    def confirm_scan_import(
+        request: ScanImportRequest, background_tasks: BackgroundTasks,
+    ) -> LinkImportResponse:
+        submission_item_id = str(request.submission_item_id) if request.submission_item_id else None
+        if submission_item_id is None:
+            return _confirm_scan_import_new(request, background_tasks)
+        candidate_ids = list(dict.fromkeys(request.candidate_ids))
+        if len(candidate_ids) != 1:
+            raise HTTPException(status_code=422, detail="submission_item_id_requires_one_candidate")
+        candidate_id = candidate_ids[0]
+        binding = _submission_binding(request, candidate_id)
+        with _serialize_submission_item(submission_item_id):
+            replay = _check_submission_replay(submission_item_id, binding)
+            if replay is not None:
+                return replay
+            try:
+                result = _confirm_scan_import_new(
+                    request,
+                    background_tasks,
+                    submission_item_id=submission_item_id,
+                    submission_binding=binding,
+                )
+            except HTTPException:
+                replay = _check_submission_replay(submission_item_id, binding)
+                if replay is not None:
+                    return replay
+                raise
+            return _check_submission_replay(submission_item_id, binding) or result
 
     @app.get("/api/v1/imports/query/{query_id}", response_model=LinkQueryResponse)
     def get_link_query(query_id: str) -> LinkQueryResponse:
@@ -3773,7 +4214,7 @@ def create_app(
     ) -> LocalImportResponse:
         note = request.xiaohongshu_source
         if note is None or not re.fullmatch(r"[0-9a-f]{32}", operation_id or ""):
-            return _import_local_content(request, background_tasks)
+            return _submit_local_content(request, background_tasks)
 
         note_match = re.match(
             r"https://(?:www\.)?xiaohongshu\.com/(?:explore|user/profile/[A-Za-z0-9_-]+)/([A-Za-z0-9_-]{1,80})(?:[/?#]|$)",
@@ -3783,7 +4224,7 @@ def create_app(
         started = monotonic()
         outcome, job_id = "failed", "-"
         try:
-            result = _import_local_content(request, background_tasks)
+            result = _submit_local_content(request, background_tasks)
             outcome = "reused" if result.reused else "created"
             job_id = result.job.id
             return result
@@ -3796,17 +4237,63 @@ def create_app(
                 operation_id, note_id, outcome, job_id, (monotonic() - started) * 1000,
             )
 
+    def _xhs_submission_replay(item_id: str, binding: dict[str, object]) -> LocalImportResponse | None:
+        receipt = store.find_submission_item_receipt(item_id)
+        if receipt is None:
+            return None
+        if receipt["binding"] != binding:
+            raise HTTPException(status_code=409, detail="submission_item_conflict")
+        if isinstance(receipt.get("job_id"), str):
+            try:
+                return LocalImportResponse.model_validate(
+                    _submission_replay_response(store.get_job(receipt["job_id"])).model_dump()
+                )
+            except LookupError:
+                pass
+        if receipt.get("response"):
+            return LocalImportResponse.model_validate(receipt["response"])
+        raise HTTPException(status_code=410, detail="submission_item_result_unavailable")
+
+    def _submit_local_content(request: LocalImportRequest, background_tasks: BackgroundTasks) -> LocalImportResponse:
+        if request.submission_item_id is None:
+            return _import_local_content(request, background_tasks)
+        note = request.xiaohongshu_source
+        if note is None:
+            raise HTTPException(status_code=422, detail="submission_item_id_requires_xiaohongshu")
+        try:
+            canonical_url, _ = xhs_note_urls(note.url)
+        except XiaohongshuSourceError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        settings = request.model_dump(
+            mode="json", exclude={"xiaohongshu_source", "submission_item_id"}
+        )
+        settings["tag_ids"] = sorted(set(request.tag_ids))
+        binding = {"platform": "xiaohongshu", "canonical_identity": canonical_url, "settings": settings}
+        item_id = str(request.submission_item_id)
+        with _serialize_submission_item(item_id):
+            replay = _xhs_submission_replay(item_id, binding)
+            if replay is not None:
+                return replay
+            try:
+                result = _import_local_content(
+                    request, background_tasks, submission_binding=binding,
+                )
+            except IntegrityError:
+                replay = _xhs_submission_replay(item_id, binding)
+                if replay is not None:
+                    return replay
+                raise
+            if not result.reused:
+                store.complete_submission_item_receipt(item_id, binding, result.model_dump(mode="json"))
+            return result
+
     def _import_local_content(
         request: LocalImportRequest,
         background_tasks: BackgroundTasks,
         *,
         managed_upload: bool = False,
+        submission_binding: dict[str, object] | None = None,
     ) -> LocalImportResponse:
-        if request.favorite_folder_ids:
-            available_folders = {folder.id for folder in store.list_favorite_folders()}
-            missing = set(request.favorite_folder_ids) - available_folders
-            if missing:
-                raise HTTPException(status_code=404, detail="favorite_folder_not_found")
         if request.tag_ids:
             missing_tags = set(request.tag_ids) - {tag.id for tag in store.list_tags()}
             if missing_tags:
@@ -3829,8 +4316,11 @@ def create_app(
             elif request.xiaohongshu_source is not None:
                 if request.source_path is not None or request.text is not None:
                     raise HTTPException(status_code=422, detail="小红书正文不能与本地来源同时提交")
+                note = request.xiaohongshu_source
+                if note.media_type == "video" and not normalize_xhs_video_url(note.video_url):
+                    raise HTTPException(status_code=422, detail="无法读取小红书视频，请重新导入")
                 source = prepare_xhs_note(
-                    **request.xiaohongshu_source.model_dump(),
+                    **note.model_dump(exclude={"media_type"}),
                     image_output_dir=app.state.archive_root / ".xhs_images",
                     language=request.language,
                 )
@@ -3858,41 +4348,77 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from error
         except LocalImportError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        xhs_video_url = (
+            normalize_xhs_video_url(request.xiaohongshu_source.video_url)
+            if request.xiaohongshu_source is not None
+            else None
+        )
+        xhs_video_deferred = bool(xhs_video_url)
+        vision_requested = bool(
+            request.vision_enabled
+            and (
+                source.kind is ContentKind.VIDEO
+                or (source.platform is SourcePlatform.XIAOHONGSHU and xhs_video_deferred)
+            )
+        )
         duplicate = store.find_duplicate_content(
             canonical_url=source.source_url,
             content_hash=None if source.platform is SourcePlatform.XIAOHONGSHU else source.content_hash,
         )
-        if duplicate and source.access_url and request.duplicate_action in {"reuse", "overwrite"}:
+        duplicate_action = request.duplicate_action
+        if duplicate and xhs_video_deferred and duplicate.kind is ContentKind.ARTICLE:
+            duplicate_action = "regenerate"
+        elif duplicate and xhs_video_deferred:
+            try:
+                entry = store.get_history_entry(duplicate.id)
+            except ContentNotFoundError:
+                entry = None
+            if entry is not None:
+                material = entry.job.metadata.get("xhs_video_material") or {}
+                video_in_flight = (
+                    duplicate.kind is ContentKind.VIDEO
+                    and entry.job.state not in {JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED}
+                )
+                if video_in_flight:
+                    duplicate_action = "reuse"
+                elif material.get("video_status") == "failed" and duplicate_action == "reuse":
+                    duplicate_action = "overwrite"
+                elif duplicate_action == "reuse" and (
+                    material.get("video_status") != "acquired"
+                    or (
+                        material.get("asr_status") not in {"transcribed", "no_speech"}
+                        and material.get("vision_status") != "ready"
+                    )
+                    or (vision_requested and not _load_reusable_storyboard(
+                        entry.job.metadata.get("archive_path"), vision_enabled=True,
+                    ))
+                ):
+                    duplicate_action = "regenerate"
+        if duplicate and source.access_url and duplicate_action in {"reuse", "overwrite"}:
             store.refresh_xhs_access_urls({source.source_url: source.access_url})
-        if duplicate and request.duplicate_action == "reuse":
+        if duplicate and duplicate_action == "reuse":
             try:
                 if duplicate.deleted_at is not None:
                     restore_content_with_side_effects(
                         duplicate.id, trigger_tagging=False,
                     )
-                if request.tag_ids or request.favorite_folder_ids or request.category:
+                if request.tag_ids or request.category:
                     store.update_content(
                         duplicate.id,
                         category=request.category.strip() if request.category else None,
                         tag_ids=request.tag_ids or None,
-                        favorite_folder_ids=request.favorite_folder_ids,
                     )
                 reused = _duplicate_import_response(store, duplicate.id)
                 _discard_temporary_audio(source)
                 return LocalImportResponse(**reused.model_dump())
             except ContentNotFoundError:
                 pass
-        existing_id = (
-            duplicate.id
-            if duplicate and request.duplicate_action == "overwrite"
-            else None
-        )
-        source = _source_with_duplicate_title(
-            store, source, duplicate, request.duplicate_action
-        )
+        existing_id = duplicate.id if duplicate and duplicate_action == "overwrite" else None
+        source = _source_with_duplicate_title(store, source, duplicate, duplicate_action)
         try:
             _require_asr_for_untitled_source(
                 store, source, app.state.asr_model_root, runtime_root=app.state.asr_root,
+                vision_enabled=vision_requested,
             )
             settings = _analysis_settings_from_store(
                 store,
@@ -3905,9 +4431,43 @@ def create_app(
                 summary_style=request.summary_style,
                 strength=request.strength,
                 extra_instruction=request.extra_instruction,
+                vision_enabled=vision_requested,
             )
-            content, run, job = workflow.submit(source, settings, content_id=existing_id)
+            initial_metadata = {}
+            if xhs_video_deferred:
+                initial_metadata.update(
+                    deferred_link=True,
+                    xhs_video_url=xhs_video_url,
+                    xhs_video_note=True,
+                    xhs_voiceover_available=False,
+                    xhs_video_material={
+                        "video_status": "pending",
+                        "asr_status": "pending",
+                        "vision_status": "pending" if vision_requested else "off",
+                        "caption_available": bool(source.transcript and source.transcript.segments),
+                    },
+                )
+                if source.transcript is not None:
+                    initial_metadata["xhs_caption_transcript"] = transcript_to_dict(source.transcript)
+            content, run, job = workflow.submit(
+                source, settings, content_id=existing_id,
+                initial_job_metadata=initial_metadata,
+                submission_item_id=str(request.submission_item_id) if submission_binding else None,
+                submission_binding=submission_binding,
+                submission_receipt={
+                    "duplicate": duplicate is not None,
+                    "duplicate_content_id": duplicate.id if duplicate else None,
+                },
+            )
             if managed_upload:
+                if (
+                    request.vision_enabled
+                    and source.kind is ContentKind.VIDEO
+                    and isinstance(request.source_path, str)
+                    and request.source_path
+                ):
+                    job.metadata["vision_video_path"] = request.source_path
+                    job.metadata["vision_video_is_temp"] = True
                 job.metadata["managed_upload"] = True
                 store.save_job(job)
                 if source.transcript is not None:
@@ -3917,12 +4477,11 @@ def create_app(
                         transcript_text="\n".join(segment.text for segment in source.transcript.segments),
                         source_note=source.source_note,
                     )
-            if request.tag_ids or request.favorite_folder_ids or request.category:
+            if request.tag_ids or request.category:
                 content = store.update_content(
                     content.id,
                     category=request.category.strip() if request.category else None,
                     tag_ids=request.tag_ids or None,
-                    favorite_folder_ids=request.favorite_folder_ids,
                 )
         except SummaryConfigurationError as error:
             _discard_temporary_audio(source)
@@ -3934,7 +4493,6 @@ def create_app(
         return LocalImportResponse(
             content=_content_response(
                 content,
-                favorite_folder_ids=store.favorite_folder_ids(content.id),
                 tag_ids=store.tag_ids(content.id),
                 tag_names=store.tag_names(content.id),
             ),
@@ -3958,6 +4516,7 @@ def create_app(
         strength: SummaryStrength = Query(default=SummaryStrength.STANDARD),
         extra_instruction: str | None = Query(default=None),
         duplicate_action: Literal["reuse", "overwrite", "regenerate"] = Query(default="regenerate"),
+        vision_enabled: bool = Query(default=False),
     ) -> LocalImportResponse:
         filename = Path(unquote(x_file_name or "")).name
         if not filename or Path(filename).suffix.lower() not in (TEXT_SUFFIXES | MEDIA_SUFFIXES):
@@ -4007,6 +4566,7 @@ def create_app(
             strength=strength,
             extra_instruction=extra_instruction,
             duplicate_action=duplicate_action,
+            vision_enabled=vision_enabled,
         )
         try:
             result = await run_in_threadpool(
@@ -4018,7 +4578,11 @@ def create_app(
             except OSError:
                 pass
             raise
-        if result.reused or upload_path.suffix.lower() not in AUDIO_SUFFIXES:
+        keep_for_vision = False
+        if not result.reused and vision_enabled and result.job is not None:
+            stored_job = store.get_job(result.job.id)
+            keep_for_vision = stored_job.metadata.get("vision_video_path") == str(upload_path)
+        if result.reused or (upload_path.suffix.lower() not in AUDIO_SUFFIXES and not keep_for_vision):
             try:
                 await run_in_threadpool(upload_path.unlink, missing_ok=True)
             except OSError:
@@ -4068,6 +4632,7 @@ def create_app(
                 asr_configured=_asr_is_configured(
                     store, app.state.asr_model_root, runtime_root=app.state.asr_root,
                 ),
+                vision_enabled=request.vision_enabled,
             )
         except LinkImportError as error:
             _sync_bilibili_error_status(store, request.url, error)
@@ -4076,6 +4641,7 @@ def create_app(
             for source in sources:
                 _require_asr_for_untitled_source(
                     store, source, app.state.asr_model_root, runtime_root=app.state.asr_root,
+                    vision_enabled=request.vision_enabled,
                 )
         except HTTPException:
             for source in sources:
@@ -4093,6 +4659,7 @@ def create_app(
                 summary_style=request.summary_style,
                 strength=request.strength,
                 extra_instruction=request.extra_instruction,
+                vision_enabled=request.vision_enabled,
             )
         except SummaryConfigurationError as error:
             for source in sources:
@@ -4156,7 +4723,7 @@ def create_app(
             for index, (source, duplicate_item) in enumerate(prepared_sources, start=1):
                 content, run, job = workflow.submit(
                     source,
-                    settings,
+                    replace(settings, vision_enabled=request.vision_enabled and source.kind is ContentKind.VIDEO),
                     content_id=(
                         duplicate_item.id
                         if duplicate_item and request.duplicate_action == "overwrite"
@@ -4562,6 +5129,7 @@ def create_app(
                         summary_template=request.summary_template,
                         summary_style=request.summary_style,
                         strength=request.strength,
+                        vision_enabled=request.vision_enabled,
                     )
                 except SummaryConfigurationError as error:
                     raise HTTPException(status_code=422, detail=str(error)) from error
@@ -4575,6 +5143,7 @@ def create_app(
                     asr_configured=_asr_is_configured(
                         store, app.state.asr_model_root, runtime_root=app.state.asr_root,
                     ),
+                    vision_enabled=request.vision_enabled,
                 )
             except LinkImportError as error:
                 _sync_bilibili_error_status(store, url, error)
@@ -4584,6 +5153,7 @@ def create_app(
                 for source in sources:
                     _require_asr_for_untitled_source(
                         store, source, app.state.asr_model_root, runtime_root=app.state.asr_root,
+                        vision_enabled=request.vision_enabled,
                     )
             except HTTPException as error:
                 for source in sources:
@@ -4633,7 +5203,7 @@ def create_app(
                 for index, (source, duplicate) in enumerate(new_sources, start=1):
                     content, run, job = workflow.submit(
                         source,
-                        settings,
+                        replace(settings, vision_enabled=request.vision_enabled and source.kind is ContentKind.VIDEO),
                         content_id=(
                             duplicate.id
                             if duplicate and request.duplicate_action == "overwrite"
@@ -5294,13 +5864,14 @@ def create_app(
     def cancel_job(job_id: str) -> JobResponse:
         try:
             job = store.get_job(job_id)
+            active_job = app.state.job_queue.active_job_id() == job_id
             app.state.job_queue.remove(job_id)
             job.metadata.pop("last_stable_checkpoint", None)
             job.metadata.pop("resume_checkpoint", None)
             job.transition(JobState.CANCELLED)
             store.clear_asr_checkpoints(job.id)
             store.save_job(job)
-            cleanup_job_artifacts(job)
+            cleanup_job_artifacts(job, defer_vision_video_cleanup=active_job)
             run = store.get_analysis_run(job.analysis_run_id)
             run.status = "cancelled"
             run.updated_at = datetime.now(UTC)
@@ -5320,6 +5891,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="job_not_found") from error
         if previous_job.state not in {JobState.FAILED, JobState.CANCELLED}:
             raise HTTPException(status_code=409, detail="job_not_retryable")
+        previous_material = previous_job.metadata.get("xhs_video_material")
+        if isinstance(previous_material, dict) and previous_material.get("video_status") == "failed":
+            raise HTTPException(status_code=409, detail="小红书视频下载失败，请重新导入原笔记")
         previous_run = store.get_analysis_run(previous_job.analysis_run_id)
         previous_content = store.get_content(previous_run.content_id)
         check = summary_configuration_check(store)
@@ -5366,6 +5940,8 @@ def create_app(
             summary_prompt_hash=retry_summary["summary_prompt_hash"],
             summary_skill=retry_summary["summary_skill"],
             extra_instruction=previous_run.settings_snapshot.get("extra_instruction"),
+            vision_enabled=bool(previous_run.settings_snapshot.get("vision_enabled"))
+            and previous_content.kind is ContentKind.VIDEO,
         )
         # R8：断点可用性 = 白名单 + 24 小时有效期 + 产物可读 + 配置兼容。
         # 元数据说可续跑但文件缺失时逐级降级（summary→chunks→transcript），
@@ -5392,7 +5968,7 @@ def create_app(
                 within_24h = False
             fingerprint = previous_job.metadata.get("checkpoint_config_fingerprint")
             fingerprint_ok = (
-                fingerprint is None  # 老任务无指纹，沿用其历史行为
+                (fingerprint is None and not settings.vision_enabled)
                 or fingerprint == _resume_checkpoint_fingerprint(settings)
             )
             if within_24h:
@@ -5424,6 +6000,8 @@ def create_app(
                 author=previous_content.source.author,
                 duration_seconds=previous_content.duration_seconds,
                 summary_image_path=_existing_summary_image_path(previous_job.metadata),
+                source_bvid=previous_job.metadata.get("source_bvid"),
+                source_cid=previous_job.metadata.get("source_cid"),
             )
         else:
             try:
@@ -5489,6 +6067,8 @@ def create_app(
                         asr_configured=_asr_is_configured(
                             store, app.state.asr_model_root, runtime_root=app.state.asr_root,
                         ),
+                        vision_enabled=bool(previous_run.settings_snapshot.get("vision_enabled"))
+                        and previous_content.kind is ContentKind.VIDEO,
                         page_number=page_number,
                     )
                     source = next(
@@ -5522,6 +6102,7 @@ def create_app(
                 if source.acquisition_method != "queued_link":
                     _require_asr_for_untitled_source(
                         store, source, app.state.asr_model_root, runtime_root=app.state.asr_root,
+                        vision_enabled=settings.vision_enabled,
                     )
             except (LocalImportError, LinkImportError) as error:
                 for candidate in prepared_sources:
@@ -5586,20 +6167,13 @@ def create_app(
     ) -> ImportResponse:
         """Create a brand-new content/job pair from the original source."""
 
-        if request.favorite_folder_ids and not request.classify:
-            raise HTTPException(status_code=422, detail="未选择归类时不能指定收藏夹")
         if request.classify:
             if not (request.category or "").strip() and not request.tag_ids:
                 raise HTTPException(status_code=422, detail="选择归类后必须填写分类或选择标签")
-            if not request.favorite_folder_ids:
-                raise HTTPException(status_code=422, detail="选择归类后必须选择或创建收藏夹")
             if request.tag_ids:
                 known_tags = {tag.id for tag in store.list_tags()}
                 if set(request.tag_ids) - known_tags:
                     raise HTTPException(status_code=404, detail="tag_not_found")
-            known_folders = {folder.id for folder in store.list_favorite_folders()}
-            if set(request.favorite_folder_ids) - known_folders:
-                raise HTTPException(status_code=404, detail="favorite_folder_not_found")
 
         try:
             previous = store.get_history_entry(content_id)
@@ -5616,6 +6190,23 @@ def create_app(
         source = None
         prepared_sources: list[object] = []
         source_submitted = False
+        xhs_video_note = (
+            previous.content.source.platform is SourcePlatform.XIAOHONGSHU
+            and (
+                bool(previous.job.metadata.get("xhs_video_note"))
+                or previous.content.kind is ContentKind.VIDEO
+            )
+        )
+        xhs_voiceover_available = previous.job.metadata.get("xhs_voiceover_available")
+        xhs_video_deferred = False
+        xhs_initial_metadata: dict[str, object] = {}
+        storyboard_reuse = None
+        if previous.content.source.platform is SourcePlatform.XIAOHONGSHU:
+            storyboard_reuse = _load_reusable_storyboard(
+                previous.job.metadata.get("archive_path"),
+                vision_enabled=request.vision_enabled,
+            )
+        xhs_vision_unavailable = False
         try:
             if isinstance(source_path, str) and source_path.strip() and Path(source_path).is_file():
                 source = prepare_local_import(
@@ -5626,26 +6217,174 @@ def create_app(
                 )
             elif previous.content.source.platform is SourcePlatform.XIAOHONGSHU:
                 transcript_text = store.get_transcript_text(content_id)
-                if not transcript_text or not transcript_text.strip():
-                    raise HTTPException(status_code=409, detail="resummarize_source_unavailable")
                 saved_image_path = _existing_summary_image_path(previous.job.metadata)
-                source = replace(
-                    prepare_xhs_note(
-                        url=previous.content.source.access_url or previous.content.source.canonical_url or source_url or "",
-                        title=previous.content.title,
-                        author=previous.content.source.author,
-                        text=transcript_text,
-                        thumbnail_url=previous.content.source.thumbnail_url,
+                if request.xiaohongshu_source is not None:
+                    note = request.xiaohongshu_source
+                    note_canonical, note_access = xhs_note_urls(note.url)
+                    if (
+                        previous.content.source.canonical_url
+                        and note_canonical != previous.content.source.canonical_url
+                    ):
+                        raise HTTPException(
+                            status_code=422,
+                            detail="重新读取的小红书笔记与当前内容不一致",
+                        )
+                    if note.media_type == "video" and not normalize_xhs_video_url(note.video_url):
+                        raise HTTPException(
+                            status_code=422,
+                            detail="无法读取小红书视频，请重新导入",
+                        )
+                    if note_access:
+                        store.refresh_xhs_access_urls({note_canonical: note_access})
+                    xhs_video_url = normalize_xhs_video_url(note.video_url)
+                    xhs_video_deferred = bool(xhs_video_url)
+                    if xhs_video_deferred:
+                        xhs_video_note = True
+                        xhs_voiceover_available = False
+                    note_payload = note.model_dump(exclude={"media_type"})
+                    if (
+                        not xhs_video_deferred
+                        and not (note_payload.get("text") or "").strip()
+                        and transcript_text
+                        and transcript_text.strip()
+                    ):
+                        note_payload["text"] = transcript_text
+                    prepared_xhs = prepare_xhs_note(
+                        **note_payload,
+                        image_output_dir=app.state.archive_root / ".xhs_images",
                         language=request.language or previous.content.language,
-                    ),
-                    summary_image_path=saved_image_path,
-                    summary_image_is_temp=False,
-                    summary_image_meta=(
-                        previous.job.metadata.get("summary_image_meta")
-                        if saved_image_path and isinstance(previous.job.metadata.get("summary_image_meta"), dict)
-                        else None
-                    ),
-                )
+                    )
+                    if not xhs_video_deferred and prepared_xhs.summary_image_path is None and saved_image_path:
+                        prepared_xhs = replace(
+                            prepared_xhs,
+                            summary_image_path=saved_image_path,
+                            summary_image_is_temp=False,
+                            summary_image_meta=(
+                                previous.job.metadata.get("summary_image_meta")
+                                if isinstance(previous.job.metadata.get("summary_image_meta"), dict)
+                                else None
+                            ),
+                        )
+                    if (
+                        not xhs_video_deferred
+                        and not request.vision_enabled
+                        and prepared_xhs.transcript is not None
+                    ):
+                        if prepared_xhs.summary_image_is_temp and prepared_xhs.summary_image_path:
+                            Path(prepared_xhs.summary_image_path).unlink(missing_ok=True)
+                        prepared_xhs = replace(
+                            prepared_xhs,
+                            summary_image_path=None,
+                            summary_image_is_temp=False,
+                            summary_image_meta=None,
+                        )
+                    elif (
+                        not xhs_video_deferred
+                        and request.vision_enabled
+                        and prepared_xhs.summary_image_path is None
+                    ):
+                        xhs_vision_unavailable = True
+                    source = replace(prepared_xhs, title=previous.content.title)
+                    if xhs_video_deferred:
+                        storyboard_reuse = None
+                        xhs_initial_metadata.update(
+                            deferred_link=True,
+                            xhs_video_url=xhs_video_url,
+                            xhs_video_note=True,
+                            xhs_voiceover_available=False,
+                            xhs_video_material={
+                                "video_status": "pending",
+                                "asr_status": "pending",
+                                "vision_status": "pending" if request.vision_enabled else "off",
+                                "caption_available": bool(source.transcript and source.transcript.segments),
+                            },
+                        )
+                        if source.transcript is not None:
+                            xhs_initial_metadata["xhs_caption_transcript"] = transcript_to_dict(source.transcript)
+                else:
+                    if xhs_video_note and request.vision_enabled and storyboard_reuse is None:
+                        xhs_vision_unavailable = True
+                    if not transcript_text or not transcript_text.strip():
+                        if xhs_video_note and storyboard_reuse is not None:
+                            source = PreparedSource(
+                                kind=ContentKind.VIDEO,
+                                title=previous.content.title,
+                                transcript=None,
+                                content_hash=None,
+                                source_path=None,
+                                source_url=previous.content.source.canonical_url or source_url,
+                                acquisition_method=previous.content.source.acquisition_method,
+                                platform=SourcePlatform.XIAOHONGSHU,
+                                author=previous.content.source.author,
+                                duration_seconds=previous.content.duration_seconds,
+                                thumbnail_url=previous.content.source.thumbnail_url,
+                                access_url=previous.content.source.access_url,
+                                summary_image_path=saved_image_path,
+                                summary_image_is_temp=False,
+                                summary_image_meta=(
+                                    previous.job.metadata.get("summary_image_meta")
+                                    if saved_image_path and isinstance(previous.job.metadata.get("summary_image_meta"), dict)
+                                    else None
+                                ),
+                            )
+                        elif not xhs_video_note and saved_image_path:
+                            source = PreparedSource(
+                                kind=ContentKind.IMAGE,
+                                title=previous.content.title,
+                                transcript=None,
+                                content_hash=None,
+                                source_path=None,
+                                source_url=previous.content.source.canonical_url or source_url,
+                                acquisition_method=previous.content.source.acquisition_method,
+                                platform=SourcePlatform.XIAOHONGSHU,
+                                author=previous.content.source.author,
+                                duration_seconds=previous.content.duration_seconds,
+                                thumbnail_url=previous.content.source.thumbnail_url,
+                                access_url=previous.content.source.access_url,
+                                summary_image_path=saved_image_path,
+                                summary_image_is_temp=False,
+                                summary_image_meta=(
+                                    previous.job.metadata.get("summary_image_meta")
+                                    if isinstance(previous.job.metadata.get("summary_image_meta"), dict)
+                                    else None
+                                ),
+                            )
+                        else:
+                            raise HTTPException(status_code=409, detail="resummarize_source_unavailable")
+                    else:
+                        if xhs_video_note and not isinstance(xhs_voiceover_available, bool):
+                            xhs_voiceover_available = "【视频口播】" in transcript_text
+                        prepared_xhs = prepare_xhs_note(
+                            url=previous.content.source.access_url or previous.content.source.canonical_url or source_url or "",
+                            title=previous.content.title,
+                            author=previous.content.source.author,
+                            text=transcript_text,
+                            thumbnail_url=previous.content.source.thumbnail_url,
+                            language=request.language or previous.content.language,
+                        )
+                        if xhs_video_note and prepared_xhs.transcript is not None:
+                            prepared_xhs = replace(
+                                prepared_xhs,
+                                kind=ContentKind.VIDEO,
+                                transcript=replace(prepared_xhs.transcript, source_kind="xhs_video"),
+                            )
+                        attach_saved_image = (
+                            saved_image_path
+                            if (request.vision_enabled or previous.content.kind is ContentKind.IMAGE)
+                            else None
+                        )
+                        if not xhs_video_note and request.vision_enabled and attach_saved_image is None:
+                            xhs_vision_unavailable = True
+                        source = replace(
+                            prepared_xhs,
+                            summary_image_path=attach_saved_image,
+                            summary_image_is_temp=False,
+                            summary_image_meta=(
+                                previous.job.metadata.get("summary_image_meta")
+                                if attach_saved_image and isinstance(previous.job.metadata.get("summary_image_meta"), dict)
+                                else None
+                            ),
+                        )
             elif isinstance(source_url, str) and source_url.strip() and not source_url.startswith("file:"):
                 _preflight_link_connection(store, source_url)
                 page_query = parse_qs(urlsplit(source_url).query).get("p")
@@ -5663,6 +6402,7 @@ def create_app(
                     asr_configured=_asr_is_configured(
                         store, app.state.asr_model_root, runtime_root=app.state.asr_root,
                     ),
+                    vision_enabled=request.vision_enabled and previous.content.kind is ContentKind.VIDEO,
                     page_number=page_number,
                 )
                 source = next(
@@ -5681,16 +6421,64 @@ def create_app(
                 # content, so rebuild only from that source text—not from the
                 # previous summary.
                 transcript_text = store.get_transcript_text(content_id)
+                saved_image_path = _existing_summary_image_path(previous.job.metadata)
                 if not transcript_text or not transcript_text.strip():
-                    raise HTTPException(status_code=409, detail="resummarize_source_unavailable")
-                source = prepare_local_import(
-                    source_path=None,
-                    text=transcript_text,
-                    title=previous.content.title,
-                    language=request.language or previous.content.language,
+                    if previous.content.kind is ContentKind.IMAGE and saved_image_path:
+                        source = PreparedSource(
+                            kind=ContentKind.IMAGE,
+                            title=previous.content.title,
+                            transcript=None,
+                            content_hash=previous.content.content_hash,
+                            source_path=None,
+                            source_url=previous.content.source.canonical_url,
+                            acquisition_method=previous.content.source.acquisition_method,
+                            platform=previous.content.source.platform,
+                            author=previous.content.source.author,
+                            duration_seconds=previous.content.duration_seconds,
+                            thumbnail_url=previous.content.source.thumbnail_url,
+                            access_url=previous.content.source.access_url,
+                            summary_image_path=saved_image_path,
+                            summary_image_is_temp=False,
+                            summary_image_meta=(
+                                previous.job.metadata.get("summary_image_meta")
+                                if isinstance(previous.job.metadata.get("summary_image_meta"), dict)
+                                else None
+                            ),
+                        )
+                    else:
+                        raise HTTPException(status_code=409, detail="resummarize_source_unavailable")
+                else:
+                    source = prepare_local_import(
+                        source_path=None,
+                        text=transcript_text,
+                        title=previous.content.title,
+                        language=request.language or previous.content.language,
+                    )
+                    if request.vision_enabled and saved_image_path:
+                        source = replace(
+                            source,
+                            summary_image_path=saved_image_path,
+                            summary_image_is_temp=False,
+                            summary_image_meta=(
+                                previous.job.metadata.get("summary_image_meta")
+                                if isinstance(previous.job.metadata.get("summary_image_meta"), dict)
+                                else None
+                            ),
+                        )
+            if previous.content.source.platform is SourcePlatform.XIAOHONGSHU:
+                vision_requested = (
+                    (xhs_video_deferred and request.vision_enabled)
+                    or (xhs_video_note and request.vision_enabled and storyboard_reuse is not None)
+                )
+            else:
+                vision_requested = request.vision_enabled and source.kind is ContentKind.VIDEO
+                storyboard_reuse = _load_reusable_storyboard(
+                    previous.job.metadata.get("archive_path"),
+                    vision_enabled=vision_requested,
                 )
             _require_asr_for_untitled_source(
                 store, source, app.state.asr_model_root, runtime_root=app.state.asr_root,
+                vision_enabled=vision_requested,
             )
             settings = _analysis_settings_from_store(
                 store,
@@ -5702,13 +6490,19 @@ def create_app(
                 summary_template=request.summary_template,
                 summary_style=request.summary_style,
                 strength=request.strength,
+                vision_enabled=vision_requested,
                 extra_instruction=request.extra_instruction,
             )
             if request.reuse_content:
                 # 11-23：内容详情的重新总结复用原内容，跑完在原内容下生成 V2；
                 # 仍从原始来源重建，不读上一版总结正文，也不加「（N）」副本后缀。
                 content, run, job = workflow.submit(
-                    source, settings, content_id=content_id, priority=request.priority
+                    source,
+                    settings,
+                    content_id=content_id,
+                    priority=request.priority,
+                    storyboard_reuse=storyboard_reuse,
+                    initial_job_metadata=xhs_initial_metadata or None,
                 )
             else:
                 duplicate = store.find_duplicate_content(
@@ -5717,7 +6511,35 @@ def create_app(
                 )
                 if duplicate is not None:
                     source = _source_with_duplicate_title(store, source, duplicate, "regenerate")
-                content, run, job = workflow.submit(source, settings, priority=request.priority)
+                content, run, job = workflow.submit(
+                    source,
+                    settings,
+                    priority=request.priority,
+                    storyboard_reuse=storyboard_reuse,
+                    initial_job_metadata=xhs_initial_metadata or None,
+                )
+            if xhs_video_note and not xhs_video_deferred:
+                job.metadata["xhs_video_note"] = True
+                job.metadata["xhs_voiceover_available"] = bool(xhs_voiceover_available)
+                previous_material = previous.job.metadata.get("xhs_video_material") or {}
+                job.metadata["xhs_video_material"] = {
+                    "video_status": previous_material.get("video_status", "unavailable"),
+                    "asr_status": previous_material.get("asr_status", "unavailable"),
+                    "caption_available": previous_material.get(
+                        "caption_available", bool(source.transcript and (
+                            not xhs_voiceover_available or any(
+                                "【笔记配文】" in segment.text for segment in source.transcript.segments
+                            )
+                        )),
+                    ),
+                    "vision_status": (
+                        "unavailable" if xhs_vision_unavailable else "ready" if vision_requested else "off"
+                    ),
+                }
+                store.save_job(job)
+            elif xhs_vision_unavailable:
+                job.metadata["vision"] = "unavailable"
+                store.save_job(job)
             source_submitted = True
             season_metadata = _season_metadata_for_content(store, previous.content.id)
             if season_metadata:
@@ -5728,9 +6550,8 @@ def create_app(
                     content.id,
                     category=request.category.strip() if request.category else None,
                     tag_ids=request.tag_ids or None,
-                    favorite_folder_ids=request.favorite_folder_ids,
                 )
-        except (LocalImportError, LinkImportError) as error:
+        except (LocalImportError, LinkImportError, XiaohongshuSourceError) as error:
             if not source_submitted:
                 for candidate in prepared_sources:
                     _discard_temporary_audio(candidate)
@@ -5738,6 +6559,8 @@ def create_app(
                 candidate is not source for candidate in prepared_sources
             ):
                 _discard_temporary_audio(source)
+                if getattr(source, "summary_image_is_temp", False) and getattr(source, "summary_image_path", None):
+                    Path(str(source.summary_image_path)).unlink(missing_ok=True)
             _sync_bilibili_error_status(store, source_url, error)
             raise HTTPException(status_code=422, detail=str(error)) from error
         except SummaryConfigurationError as error:
@@ -5748,6 +6571,8 @@ def create_app(
                 candidate is not source for candidate in prepared_sources
             ):
                 _discard_temporary_audio(source)
+                if getattr(source, "summary_image_is_temp", False) and getattr(source, "summary_image_path", None):
+                    Path(str(source.summary_image_path)).unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=str(error)) from error
         except Exception:
             if not source_submitted:
@@ -5757,12 +6582,13 @@ def create_app(
                 candidate is not source for candidate in prepared_sources
             ):
                 _discard_temporary_audio(source)
+                if getattr(source, "summary_image_is_temp", False) and getattr(source, "summary_image_path", None):
+                    Path(str(source.summary_image_path)).unlink(missing_ok=True)
             raise
         background_tasks.add_task(schedule_job, job.id, source.transcript)
         return ImportResponse(
             content=_content_response(
                 content,
-                favorite_folder_ids=store.favorite_folder_ids(content.id),
                 tag_ids=store.tag_ids(content.id),
                 tag_names=store.tag_names(content.id),
             ),
@@ -5790,12 +6616,13 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         compact: bool = Query(default=False),
     ) -> list[HistoryEntryResponse] | JSONResponse:
+        if favorite_folder_id is not None:
+            raise HTTPException(status_code=422, detail="favorite_folder_filter_removed")
         entries = store.list_history(
             q,
             category=category,
             platform=platform,
             author=author,
-            favorite_folder_id=favorite_folder_id,
             tag_id=tag_id,
             archived_only=archived_only,
             sort_by=sort_by,
@@ -5935,10 +6762,18 @@ def create_app(
         record_path = directory / "record.json"
         if not index_path.is_file() or not record_path.is_file():
             raise HTTPException(status_code=409, detail="archive_not_available")
+        record = json.loads(record_path.read_text(encoding="utf-8"))
         return AnalysisResultResponse(
+            xhs_video_material=record.get("xhs_video_material"),
+            has_reusable_storyboard=(
+                _load_reusable_storyboard(str(directory), vision_enabled=True) is not None
+            ),
+            has_summary_image=(
+                _existing_summary_image_path({**entry.job.metadata, "archive_path": str(directory)})
+                is not None
+            ),
             content=_content_response(
                 entry.content,
-                favorite_folder_ids=store.favorite_folder_ids(content_id),
                 tag_ids=store.tag_ids(content_id),
                 tag_names=store.tag_names(content_id),
             ),
@@ -5946,7 +6781,7 @@ def create_app(
             job=_job_response(entry.job, content=entry.content),
             archive_path=str(directory),
             markdown=index_path.read_text(encoding="utf-8"),
-            record=json.loads(record_path.read_text(encoding="utf-8")),
+            record=record,
             evidence=_result_evidence(directory),
             versions=[
                 _summary_version_response(version)
@@ -6420,9 +7255,71 @@ def create_app(
             reuse_summary_config=configured["reuse_summary_config"],
         )
 
+    @app.get("/api/v1/ask/readiness")
+    def get_ask_readiness() -> dict[str, object]:
+        ask_settings = RagService.ask_settings_for_store(store)
+        llm_configured = bool(ask_settings.get("configured"))
+        _embed_cfg, embed_key, embed_key_status = active_embedding_selection()
+        embedding_configured = bool(embed_key)
+        rebuild_state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+        rebuild_status = str(rebuild_state.get("status") or "idle")
+        if rebuild_status in {"building", "verifying"}:
+            return {
+                "ready": False,
+                "status": "rebuilding",
+                "reason": "embedding_rebuilding",
+                "detail": "嵌入索引重建中，AI 问答暂不可用，请稍后重试。",
+                "llm_configured": llm_configured,
+                "embedding_configured": embedding_configured,
+                "rebuild_status": rebuild_status,
+            }
+        if rebuild_status == "failed":
+            return {
+                "ready": False,
+                "status": "rebuild_failed",
+                "reason": "embedding_rebuild_failed",
+                "detail": "嵌入索引重建失败，AI 问答暂不可用。请前往设置 → 模型检查嵌入模型配置后重试重建。",
+                "llm_configured": llm_configured,
+                "embedding_configured": embedding_configured,
+                "rebuild_status": rebuild_status,
+            }
+        if not embedding_configured:
+            return {
+                "ready": False,
+                "status": "missing_embedding",
+                "reason": "embedding_key_invalid" if embed_key_status == "invalid" else "embedding_unconfigured",
+                "detail": (
+                    "已保存的嵌入模型 API Key 无法读取，请在设置 → 模型重新填写。"
+                    if embed_key_status == "invalid"
+                    else "尚未配置嵌入模型 API Key，请前往设置 → 模型配置。"
+                ),
+                "llm_configured": llm_configured,
+                "embedding_configured": False,
+                "rebuild_status": rebuild_status,
+            }
+        if not llm_configured:
+            return {
+                "ready": False,
+                "status": "missing_llm",
+                "reason": "llm_unconfigured",
+                "detail": "尚未配置大语言模型，请前往设置 → 模型配置。",
+                "llm_configured": False,
+                "embedding_configured": True,
+                "rebuild_status": rebuild_status,
+            }
+        return {
+            "ready": True,
+            "status": "ready",
+            "reason": None,
+            "detail": "",
+            "llm_configured": True,
+            "embedding_configured": True,
+            "rebuild_status": rebuild_status,
+        }
+
     @app.get("/api/v1/ask/index/status")
     def get_ask_index_status() -> dict[str, object]:
-        index = get_ask_index() if _read_ask_siliconflow_key(store)[0] else app.state.ask_index
+        index = get_ask_index() if active_embedding_selection()[1] else app.state.ask_index
         archived_content_ids = {
             entry.content.id
             for entry in store.list_history(archived_only=True, include_deleted=False)
@@ -6453,7 +7350,7 @@ def create_app(
             else len(archived_content_ids)
         )
         return {
-            "retrieval_configured": bool(_read_ask_siliconflow_key(store)[0]),
+            "retrieval_configured": bool(active_embedding_selection()[1]),
             "ask_enabled": (store.get_setting("enable_ai_ask") or "false").lower() == "true",
             "status": rebuild_state.get("status", "not_started" if index is not None else "not_initialized"),
             "total": total_completed,
@@ -6508,7 +7405,7 @@ def create_app(
             else RagService.ask_settings_for_store(store)
         )
         index = app.state.ask_index
-        ask_key, _ask_key_status = _read_ask_siliconflow_key(store)
+        _embedding_config, ask_key, _ask_key_status = active_embedding_selection()
         embedding_configured = (
             index.vector_configured
             if index is not None
@@ -6879,8 +7776,10 @@ def create_app(
     @app.post("/api/v1/ask/queries", response_model=AskQueryAcceptedResponse,
               status_code=status.HTTP_202_ACCEPTED)
     def submit_ask_query(request: AskQueryRequest) -> AskQueryAcceptedResponse:
-        require_ask_retrieval_key()
-        service = get_rag_service()
+        with app.state.retrieval_config_lock:
+            require_ask_query_available()
+            require_ask_retrieval_key()
+            service = get_rag_service()
         rag_store = service.rag_store
         if not service.ask_settings().get("configured"):
             raise HTTPException(status_code=409, detail="请先配置回答模型")
@@ -6893,7 +7792,7 @@ def create_app(
                 scope = (
                     service.freeze_scope(request.confirmed_scope.dict())
                     if request.confirmed_scope else
-                    service.refresh_scope_material_versions(session_data["scope"])
+                    service.freeze_scope(session_data["scope"], persisted=True)
                 )
             except (ValueError, LookupError) as error:
                 raise HTTPException(status_code=400, detail=str(error)) from error
@@ -6910,7 +7809,7 @@ def create_app(
             query = rag_store.create_query(session_id, request.question.strip(), scope)
         except LookupError as error:
             raise HTTPException(status_code=409, detail="问答会话不可用") from error
-        start_ask_worker(query["id"])
+        start_ask_worker(query["id"], service=service)
         record_experience_event(store, "ai_ask_submit", entity_id=query["id"])
         return AskQueryAcceptedResponse(session_id=session_id, query_id=query["id"], status="queued")
 
@@ -6934,8 +7833,10 @@ def create_app(
 
     @app.post("/api/v1/ask/queries/{query_id}/continue")
     def continue_ask_query(query_id: str) -> AskQueryAcceptedResponse:
-        require_ask_retrieval_key()
-        service = get_rag_service()
+        with app.state.retrieval_config_lock:
+            require_ask_query_available()
+            require_ask_retrieval_key()
+            service = get_rag_service()
         try:
             service.rag_store.resume_query(query_id)
             query = service.rag_store.get_query(query_id)
@@ -7094,6 +7995,675 @@ def create_app(
             raise HTTPException(status_code=404, detail="backup_not_found") from error
         except (OSError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+
+    def normalized_model_target(provider: str, api_url: str, category: str) -> tuple[str, str]:
+        normalized_provider = provider.strip().lower()
+        aliases = {
+            "aliyun": "bailian", "alibaba": "bailian", "dashscope": "bailian",
+            "volcengine": "ark", "doubao": "ark", "glm": "zhipu", "grok": "xai",
+        }
+        normalized_provider = aliases.get(normalized_provider, normalized_provider)
+        try:
+            parsed = urlsplit(api_url.strip())
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="模型接口地址格式不正确") from error
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise HTTPException(status_code=422, detail="模型接口地址必须是完整的 http 或 https 地址")
+        path = parsed.path.rstrip("/")
+        suffixes = {
+            "asr": ("/audio/transcriptions", "/audio/transcription", "/stt", "/chat/completions"),
+            "embedding": ("/embeddings/multimodal", "/embeddings"),
+            "rerank": ("/reranks", "/rerank"),
+        }.get(category, ("/chat/completions", "/responses"))
+        for suffix in suffixes:
+            if path.lower().endswith(suffix):
+                path = path[:-len(suffix)]
+                break
+        normalized_url = urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.query, ""))
+        return normalized_provider, normalized_url
+
+    def resolve_asr_extension_key(
+        provider: str, api_url: str, requested_key: str | None,
+    ) -> str:
+        requested = (requested_key or "").strip()
+        if requested:
+            return requested
+        saved_url, _saved_model = _configured_cloud_asr_values(store)
+        saved_provider = store.get_setting("asr_provider") or ""
+        try:
+            saved_key = (
+                store.get_secret_setting("asr_cloud_api_key", purpose="云端 ASR API Key")
+                or store.get_secret_setting("asr_api_key", purpose="云端 ASR API Key")
+            )
+        except SecretStorageError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if saved_key and saved_url and normalized_model_target(
+            provider, api_url, "asr",
+        ) == normalized_model_target(saved_provider, saved_url, "asr"):
+            return saved_key
+        if saved_key:
+            raise HTTPException(status_code=422, detail="目标地址或平台已变化，请填写该目标的新 API Key")
+        return ""
+
+    def retrieval_config_identity(
+        category: str, config: dict[str, object] | None,
+    ) -> tuple[str, str, str, int | None] | None:
+        if config is None:
+            return None
+        provider, target = normalized_model_target(
+            str(config.get("provider") or ""),
+            str(config.get("api_url") or ""),
+            category,
+        )
+        dimension = int(config["dimension"]) if category == "embedding" and config.get("dimension") else None
+        return provider, target, str(config.get("model") or "").strip(), dimension
+
+    def retrieval_saved_config_and_key(
+        category: str,
+    ) -> list[tuple[dict[str, object], str | None]]:
+        configs: list[tuple[dict[str, object], str | None]] = []
+        if category == "embedding":
+            pending = read_json_setting("retrieval_embedding_pending_config")
+            active = read_json_setting("retrieval_embedding_active_config")
+            for config, secret_name in (
+                (pending, "retrieval_embedding_pending_api_key"),
+                (active, "retrieval_embedding_active_api_key"),
+            ):
+                if config is not None:
+                    try:
+                        key = store.get_secret_setting(secret_name, purpose="嵌入模型 API Key")
+                    except SecretStorageError:
+                        key = None
+                    configs.append((config, key))
+            if active is None:
+                legacy_key, _legacy_status = _read_ask_siliconflow_key(store)
+                if legacy_key:
+                    configs.append(({
+                        "provider": "siliconflow",
+                        "api_url": "https://api.siliconflow.cn/v1",
+                        "model": EMBEDDING_MODEL,
+                        "dimension": 1024,
+                        "legacy": True,
+                    }, legacy_key))
+        else:
+            saved = read_json_setting("retrieval_rerank_config")
+            if saved is not None:
+                try:
+                    key = store.get_secret_setting(
+                        "retrieval_rerank_api_key", purpose="重排模型 API Key",
+                    )
+                except SecretStorageError:
+                    key = None
+                configs.append((saved, key))
+            else:
+                legacy_key, _legacy_status = _read_ask_siliconflow_key(store)
+                if legacy_key:
+                    configs.append(({
+                        "provider": "siliconflow",
+                        "api_url": "https://api.siliconflow.cn/v1",
+                        "model": RERANK_MODEL,
+                        "legacy": True,
+                    }, legacy_key))
+        return configs
+
+    def resolve_retrieval_key(
+        category: str, provider: str, api_url: str, requested_key: str | None,
+    ) -> str:
+        requested = (requested_key or "").strip()
+        if requested:
+            return requested
+        target_identity = retrieval_config_identity(category, {
+            "provider": provider,
+            "api_url": api_url,
+            "model": "",
+            "dimension": None,
+        })
+        saved_configs = retrieval_saved_config_and_key(category)
+        for config, saved_key in saved_configs:
+            saved_identity = retrieval_config_identity(category, {
+                **config,
+                "model": "",
+            })
+            if saved_key and saved_identity is not None and target_identity is not None \
+                    and saved_identity[:2] == target_identity[:2]:
+                return saved_key
+        if saved_configs:
+            raise HTTPException(status_code=422, detail="目标地址或平台已变化，请填写该目标的新 API Key")
+        raise HTTPException(status_code=422, detail="请先填写 API Key")
+
+    def retrieval_category_response(category: str) -> dict[str, object] | None:
+        choices = retrieval_saved_config_and_key(category)
+        if not choices:
+            return None
+        config, key = choices[0]
+        return {
+            "provider": config.get("provider"),
+            "api_url": config.get("api_url"),
+            "model": config.get("model"),
+            "dimension": config.get("dimension"),
+            "dimensions": config.get("dimension"),
+            "api_key_configured": bool(key),
+            "has_api_key": bool(key),
+            "configured": bool(key and config.get("model") and config.get("api_url")),
+            "legacy": bool(config.get("legacy")),
+        }
+
+    @app.get("/api/v1/settings/retrieval")
+    def get_retrieval_settings() -> dict[str, object]:
+        pending = read_json_setting("retrieval_embedding_pending_config")
+        state = read_json_setting("retrieval_embedding_rebuild_state") or {"status": "idle"}
+        embedding = retrieval_category_response("embedding")
+        if pending is not None:
+            try:
+                pending_key = store.get_secret_setting(
+                    "retrieval_embedding_pending_api_key", purpose="嵌入模型 API Key",
+                )
+            except SecretStorageError:
+                pending_key = None
+            embedding = {
+                "provider": pending.get("provider"),
+                "api_url": pending.get("api_url"),
+                "model": pending.get("model"),
+                "dimension": pending.get("dimension"),
+                "dimensions": pending.get("dimension"),
+                "api_key_configured": bool(pending_key),
+                "has_api_key": bool(pending_key),
+                "configured": bool(pending_key and pending.get("model") and pending.get("api_url")),
+                "status": state.get("status", "awaiting_confirmation"),
+                "pending_revision": state.get("revision"),
+            }
+        index = app.state.ask_index
+        active_config, active_key, _active_status = active_embedding_selection()
+        active_target = None
+        if active_config is not None:
+            active_target = {
+                "provider": active_config.get("provider"),
+                "api_url": active_config.get("api_url"),
+                "model": active_config.get("model"),
+                "dimensions": active_config.get("dimension"),
+            }
+        pending_target = None
+        if pending is not None:
+            pending_target = {
+                "provider": pending.get("provider"),
+                "api_url": pending.get("api_url"),
+                "model": pending.get("model"),
+                "dimensions": pending.get("dimension"),
+                "revision": state.get("revision"),
+            }
+        rebuild = {
+            **state,
+            "state": state.get("status", "idle"),
+            "active": active_target,
+            "pending": pending_target,
+        }
+        return {
+            "embedding": embedding,
+            "rerank": retrieval_category_response("rerank"),
+            "active_profile_id": index.vector_profile_id if index is not None else None,
+            "rebuild": rebuild,
+        }
+
+    @app.put("/api/v1/settings/retrieval/{category}")
+    def save_retrieval_settings(
+        category: str, request: RetrievalConfigRequest,
+    ) -> dict[str, object]:
+        with app.state.retrieval_config_lock:
+            return write_retrieval_settings(category, request)
+
+    def write_retrieval_settings(
+        category: str, request: RetrievalConfigRequest,
+    ) -> dict[str, object]:
+        if category not in {"embedding", "rerank"}:
+            raise HTTPException(status_code=404, detail="模型类别不存在")
+        try:
+            provider = canonical_retrieval_provider(request.provider)
+            api_url = request.api_url.strip().rstrip("/")
+            model = request.model.strip()
+            if not api_url or not model:
+                raise RetrievalProviderError("接口地址和模型 ID 不能为空")
+            if category == "rerank" and provider not in RETRIEVAL_CANDIDATES["rerank"] and provider != "custom":
+                raise RetrievalProviderError("该平台未接入重排模型")
+        except RetrievalProviderError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        config: dict[str, object] = {
+            "provider": provider,
+            "api_url": api_url,
+            "model": model,
+        }
+        if category == "embedding":
+            dimension = request.dimensions if request.dimensions is not None else request.dimension
+            if dimension is None:
+                raise HTTPException(status_code=422, detail="请先测试嵌入模型并保存响应维度")
+            config["dimension"] = dimension
+        config_json = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if request.clear_api_key:
+            desired_identity = retrieval_config_identity(category, config)
+            matches = [
+                saved_config
+                for saved_config, _saved_key in retrieval_saved_config_and_key(category)
+                if retrieval_config_identity(category, saved_config) == desired_identity
+            ]
+            if not matches:
+                raise HTTPException(status_code=409, detail="当前模型目标没有可清除的密钥")
+            if category == "rerank":
+                try:
+                    store.set_settings_atomically(
+                        {"retrieval_rerank_config": config_json},
+                        secrets={"retrieval_rerank_api_key": (None, "重排模型 API Key")},
+                    )
+                except SecretStorageError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
+                with rag_service_lock:
+                    app.state.rag_service = None
+                return {"status": "cleared", "category": category, "api_key_configured": False}
+            pending_config = read_json_setting("retrieval_embedding_pending_config")
+            if pending_config is not None and retrieval_config_identity(
+                "embedding", pending_config,
+            ) == desired_identity:
+                values = {
+                    "retrieval_embedding_pending_config": None,
+                    "retrieval_embedding_rebuild_state": json.dumps({"status": "idle"}),
+                }
+                secrets = {"retrieval_embedding_pending_api_key": (None, "嵌入模型 API Key")}
+            else:
+                values = {
+                    "retrieval_embedding_active_config": config_json,
+                    "retrieval_embedding_rebuild_state": json.dumps({"status": "idle"}),
+                }
+                secrets = {"retrieval_embedding_active_api_key": (None, "嵌入模型 API Key")}
+            try:
+                store.set_settings_atomically(values, secrets=secrets)
+            except SecretStorageError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            with rag_service_lock:
+                with ask_index_lock:
+                    app.state.ask_index = None
+                    app.state.rag_service = None
+            app.state.ask_index_candidate = None
+            return {"status": "cleared", "category": category, "api_key_configured": False}
+        key = resolve_retrieval_key(category, provider, api_url, request.api_key)
+        identity = retrieval_config_identity(category, config)
+        if category == "rerank":
+            try:
+                ConfiguredReranker(RetrievalSettings(
+                    category=category, provider=provider, api_url=api_url,
+                    api_key=key, model=model,
+                ))
+                store.set_settings_atomically(
+                    {"retrieval_rerank_config": config_json},
+                    secrets={"retrieval_rerank_api_key": (key, "重排模型 API Key")},
+                )
+            except (RetrievalProviderError, SecretStorageError) as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            with rag_service_lock:
+                app.state.rag_service = None
+            return {"status": "saved", "category": category, "api_key_configured": True}
+
+        active_config, active_key, _active_key_status = active_embedding_selection()
+        active_identity = retrieval_config_identity("embedding", active_config)
+        pending_future = app.state.ask_index_candidate_future
+        if pending_future is not None and not pending_future.done():
+            raise HTTPException(status_code=409, detail="嵌入索引正在重建，完成前不能替换待建配置")
+        same_as_active = identity == active_identity
+        if same_as_active:
+            values = {
+                "retrieval_embedding_active_config": config_json,
+                "retrieval_embedding_pending_config": None,
+                "retrieval_embedding_rebuild_state": json.dumps({"status": "idle"}),
+            }
+            try:
+                store.set_settings_atomically(
+                    values,
+                    secrets={
+                        "retrieval_embedding_active_api_key": (key, "嵌入模型 API Key"),
+                        "retrieval_embedding_pending_api_key": (None, "嵌入模型 API Key"),
+                    },
+                )
+            except SecretStorageError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            with rag_service_lock:
+                with ask_index_lock:
+                    app.state.ask_index = None
+                    app.state.rag_service = None
+            app.state.ask_index_candidate = None
+            return {"status": "saved", "category": category, "api_key_configured": True}
+
+        revision = uuid4().hex
+        state = {
+            "status": "awaiting_confirmation",
+            "revision": revision,
+            "active_profile_id": app.state.ask_index.vector_profile_id if app.state.ask_index else None,
+            "requested_at": datetime.now(UTC).isoformat(),
+        }
+        try:
+            store.set_settings_atomically(
+                {
+                    "retrieval_embedding_pending_config": config_json,
+                    "retrieval_embedding_rebuild_state": json.dumps(state),
+                },
+                secrets={"retrieval_embedding_pending_api_key": (key, "嵌入模型 API Key")},
+            )
+        except SecretStorageError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        app.state.ask_index_candidate = None
+        return {"status": state["status"], "category": category, "revision": revision}
+
+    @app.post(
+        "/api/v1/settings/retrieval/{category}/models",
+        response_model=RetrievalModelsResponse,
+    )
+    def list_retrieval_models(
+        category: str, request: RetrievalModelsRequest,
+    ) -> RetrievalModelsResponse:
+        if category not in {"embedding", "rerank"}:
+            raise HTTPException(status_code=404, detail="模型类别不存在")
+        try:
+            key = resolve_retrieval_key(category, request.provider, request.api_url, request.api_key)
+            models, supported, message = discover_retrieval_models(
+                category, request.provider, request.api_url, key,
+            )
+        except RetrievalProviderError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return RetrievalModelsResponse(
+            ok=True, message=message, models=models, models_supported=supported,
+        )
+
+    @app.post(
+        "/api/v1/settings/retrieval/{category}/test",
+        response_model=RetrievalTestResponse,
+    )
+    def test_retrieval_model(
+        category: str, request: RetrievalTestRequest,
+    ) -> RetrievalTestResponse:
+        if category not in {"embedding", "rerank"}:
+            raise HTTPException(status_code=404, detail="模型类别不存在")
+        try:
+            key = resolve_retrieval_key(category, request.provider, request.api_url, request.api_key)
+            settings = RetrievalSettings(
+                category=category,
+                provider=request.provider,
+                api_url=request.api_url,
+                api_key=key,
+                model=request.model,
+                dimension=(request.dimensions if request.dimensions is not None else request.dimension),
+            )
+            message, dimension = test_retrieval_connection(settings)
+        except RetrievalProviderError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return RetrievalTestResponse(ok=True, message=message, result=message, dimensions=dimension)
+
+    @app.post(
+        "/api/v1/settings/retrieval/embedding/rebuild/confirm",
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    def confirm_embedding_rebuild(
+        request: RetrievalRebuildConfirmRequest,
+    ) -> dict[str, object]:
+        with app.state.retrieval_config_lock:
+            pending = read_json_setting("retrieval_embedding_pending_config")
+            state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+            revision = str(state.get("revision") or "")
+            if pending is None:
+                raise HTTPException(status_code=409, detail="没有待确认的嵌入配置")
+            if not request.revision or request.revision != revision:
+                raise HTTPException(status_code=409, detail="待建配置已变化，请刷新后重新确认")
+            if state.get("status") not in {"awaiting_confirmation", "failed"}:
+                raise HTTPException(status_code=409, detail="当前配置不处于待确认状态")
+            future = app.state.ask_index_candidate_future
+            if future is not None and not future.done():
+                raise HTTPException(status_code=409, detail="嵌入索引正在重建")
+            try:
+                pending_key = store.get_secret_setting(
+                    "retrieval_embedding_pending_api_key", purpose="嵌入模型 API Key",
+                ) or ""
+                backend = ConfiguredRetrieval(RetrievalSettings(
+                    category="embedding",
+                    provider=str(pending.get("provider") or ""),
+                    api_url=str(pending.get("api_url") or ""),
+                    api_key=pending_key,
+                    model=str(pending.get("model") or ""),
+                    dimension=int(pending.get("dimension") or 0),
+                ))
+            except (SecretStorageError, RetrievalProviderError, ValueError) as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            rebuild_state = {
+                **state,
+                "status": "building",
+                "started_at": datetime.now(UTC).isoformat(),
+            }
+            store.set_setting("retrieval_embedding_rebuild_state", json.dumps(rebuild_state))
+
+            def build_and_promote_embedding_index() -> None:
+                candidate = None
+                try:
+                    active_index = get_ask_index()
+                    candidate = AskIndex(
+                        store,
+                        app.state.archive_root,
+                        embedding_backend=backend,
+                        chunk_boundary_proposer=active_index._chunk_boundary_proposer,
+                        chunking_model=active_index.chunking_model,
+                        chunking_config=active_index.chunking_config,
+                        allow_environment_fallback=False,
+                    )
+                    app.state.ask_index_candidate = candidate
+                    with app.state.retrieval_config_lock:
+                        current_state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+                        if current_state.get("revision") != revision or current_state.get("status") != "building":
+                            raise AskEmbeddingUnavailableError("待建配置已变化，取消旧索引构建")
+                        rebuild_state.update({
+                            "candidate_profile_id": candidate.vector_profile_id,
+                            "text_profile_id": candidate.profile_id,
+                        })
+                        store.set_setting("retrieval_embedding_rebuild_state", json.dumps(rebuild_state))
+                    candidate.backfill_vectors_from_index(active_index)
+                    if candidate.vector_error_message:
+                        raise AskEmbeddingUnavailableError(candidate.vector_error_message)
+                    with app.state.ask_index_promotion_lock:
+                        # Reconcile the shared text profile, then build vectors from its committed spans.
+                        active_index.backfill()
+                        live_ids = {
+                            entry.content.id
+                            for entry in store.list_history(archived_only=True, include_deleted=False)
+                        }
+                        candidate.backfill_vectors_from_index(active_index, content_ids=live_ids)
+                        coverage = candidate.vector_rebuild_coverage_snapshot(content_ids=live_ids)
+                        if not coverage.get("ready"):
+                            raise AskEmbeddingUnavailableError("新嵌入索引未完整覆盖当前归档")
+                        promoted_state = {
+                            **rebuild_state,
+                            "status": "complete",
+                            "finished_at": datetime.now(UTC).isoformat(),
+                            "coverage": {
+                                "expected_chunks": coverage["expected_chunks"],
+                                "covered_chunks": coverage["covered_chunks"],
+                            },
+                        }
+                        active_config_json = json.dumps(
+                            pending, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                        )
+                        with app.state.retrieval_config_lock:
+                            current_state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+                            current_pending = read_json_setting("retrieval_embedding_pending_config")
+                            if current_state.get("revision") != revision or current_state.get("status") != "building" or current_pending != pending:
+                                raise AskEmbeddingUnavailableError("待建配置已变化，取消旧索引晋升")
+                            with rag_service_lock:
+                                with ask_index_lock:
+                                    store.set_settings_atomically(
+                                        {
+                                            "retrieval_embedding_active_config": active_config_json,
+                                            "retrieval_embedding_pending_config": None,
+                                            "retrieval_embedding_rebuild_state": json.dumps(promoted_state),
+                                            ask_index_backfill_setting: json.dumps({
+                                                "profile_id": candidate.profile_id,
+                                                "status": "complete",
+                                                "manual_required": False,
+                                                "finished_at": datetime.now(UTC).isoformat(),
+                                            }),
+                                        },
+                                        secrets={
+                                            "retrieval_embedding_active_api_key": (pending_key, "嵌入模型 API Key"),
+                                            "retrieval_embedding_pending_api_key": (None, "嵌入模型 API Key"),
+                                        },
+                                    )
+                                    candidate._mutation_lock = app.state.ask_index_promotion_lock
+                                    app.state.ask_index = candidate
+                                    app.state.ask_index_error = candidate.vector_error_message
+                                    app.state.ask_index_backfill_status = {
+                                        "profile_id": candidate.profile_id,
+                                        "status": "complete",
+                                        "manual_required": False,
+                                    }
+                                    app.state.rag_service = None
+                                    app.state.ask_index_candidate = None
+                    logger.info("Embedding index profile promoted after verified backfill")
+                except Exception:
+                    failed_state = {
+                        **rebuild_state,
+                        "status": "failed",
+                        "finished_at": datetime.now(UTC).isoformat(),
+                        "error_code": "embedding_index_rebuild_failed",
+                    }
+                    with app.state.retrieval_config_lock:
+                        current_state = read_json_setting("retrieval_embedding_rebuild_state") or {}
+                        if current_state.get("revision") == revision:
+                            store.set_setting("retrieval_embedding_rebuild_state", json.dumps(failed_state))
+                    app.state.ask_index_candidate = None
+                    logger.exception("Embedding index rebuild failed; active profile remains unchanged")
+                    if candidate is not None:
+                        candidate.close()
+
+            app.state.ask_index_candidate_future = app.state.ask_index_backfill_executor.submit(
+                build_and_promote_embedding_index,
+            )
+        return {"status": "building", "revision": revision}
+
+    @app.post(
+        "/api/v1/settings/model-extensions/{category}/{provider}/models",
+        response_model=ModelExtensionModelsResponse,
+    )
+    def list_model_extension_models(
+        category: str, provider: str, request: ModelExtensionRequest,
+    ) -> ModelExtensionModelsResponse:
+        if category not in {"asr", "summary"}:
+            raise HTTPException(status_code=404, detail="模型类别未接入该扩展接口")
+        if request.provider and request.provider.strip().lower() != provider.strip().lower():
+            raise HTTPException(status_code=422, detail="平台参数与接口路径不一致")
+        if category == "summary":
+            try:
+                api_key = _summary_api_key_for_request(
+                    store,
+                    provider=provider,
+                    api_url=request.api_url,
+                    requested_key=request.api_key,
+                )
+            except SecretStorageError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            if not api_key:
+                raise HTTPException(status_code=422, detail="请为当前大语言模型目标填写 API Key")
+            api_mode = request.api_mode or store.get_setting("summary_api_mode")
+            try:
+                _validate_summary_api_url(request.api_url, api_mode)
+                models = OpenAICompatibleSummarizer(SummarySettings(
+                    api_url=request.api_url,
+                    api_key=api_key,
+                    model=request.model or DEFAULT_SUMMARY_MODEL,
+                    timeout_seconds=MODEL_DISCOVERY_TIMEOUT_SECONDS,
+                    api_mode=api_mode,
+                    provider=provider,
+                )).list_models()
+            except SummaryModelsUnavailable as error:
+                return ModelExtensionModelsResponse(
+                    ok=True, message=str(error), models=[], models_supported=False,
+                )
+            except (SummaryProviderError, SummaryConfigurationError) as error:
+                raise HTTPException(status_code=422, detail=f"大语言模型目录读取失败：{error}") from error
+            return ModelExtensionModelsResponse(
+                ok=True, message="已获取大语言模型目录", models=list(models), models_supported=True,
+            )
+        api_key = resolve_asr_extension_key(provider, request.api_url, request.api_key)
+        settings = TranscriptionSettings(
+            api_url=request.api_url,
+            api_key=api_key,
+            model=request.model or DEFAULT_ASR_MODEL,
+            provider=provider,
+            timeout_seconds=MODEL_DISCOVERY_TIMEOUT_SECONDS,
+        )
+        try:
+            models, supported, message = discover_asr_models(settings)
+        except AsrProviderError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return ModelExtensionModelsResponse(
+            ok=True, message=message, models=models, models_supported=supported,
+        )
+
+    @app.post(
+        "/api/v1/settings/model-extensions/{category}/{provider}/test",
+        response_model=ModelExtensionTestResponse,
+    )
+    def test_model_extension(
+        category: str, provider: str, request: ModelExtensionRequest,
+    ) -> ModelExtensionTestResponse:
+        if category not in {"asr", "summary"}:
+            raise HTTPException(status_code=404, detail="模型类别未接入该扩展接口")
+        if request.provider and request.provider.strip().lower() != provider.strip().lower():
+            raise HTTPException(status_code=422, detail="平台参数与接口路径不一致")
+        if category == "summary":
+            try:
+                api_key = _summary_api_key_for_request(
+                    store,
+                    provider=provider,
+                    api_url=request.api_url,
+                    requested_key=request.api_key,
+                )
+            except SecretStorageError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            model = (request.model or "").strip()
+            if not api_key:
+                raise HTTPException(status_code=422, detail="请为当前大语言模型目标填写 API Key")
+            if not model:
+                raise HTTPException(status_code=422, detail="请填写大语言模型 ID")
+            api_mode = request.api_mode or store.get_setting("summary_api_mode")
+            try:
+                _validate_summary_api_url(request.api_url, api_mode)
+                OpenAICompatibleSummarizer(SummarySettings(
+                    api_url=request.api_url,
+                    api_key=api_key,
+                    model=model,
+                    timeout_seconds=CONNECTION_TEST_TIMEOUT_SECONDS,
+                    api_mode=api_mode,
+                    provider=provider,
+                )).test_connection()
+                validation_token = _issue_summary_validation_token(
+                    app,
+                    provider=provider,
+                    api_url=request.api_url,
+                    api_mode=api_mode,
+                    model=model,
+                    api_key=api_key,
+                )
+            except (SummaryProviderError, SummaryConfigurationError) as error:
+                raise HTTPException(status_code=422, detail=f"大语言模型连接失败：{error}") from error
+            return ModelExtensionTestResponse(
+                ok=True,
+                message="大语言模型连接成功",
+                result="已收到模型响应",
+                validation_token=validation_token,
+            )
+        api_key = resolve_asr_extension_key(provider, request.api_url, request.api_key)
+        settings = TranscriptionSettings(
+            api_url=request.api_url,
+            api_key=api_key,
+            model=request.model or "",
+            provider=provider,
+            timeout_seconds=CONNECTION_TEST_TIMEOUT_SECONDS,
+        )
+        try:
+            result = test_asr_connection(settings)
+        except AsrProviderError as error:
+            raise HTTPException(status_code=422, detail=f"语音模型连接失败：{error}") from error
+        return ModelExtensionTestResponse(ok=True, message=result, result=result)
 
     @app.get(
         "/api/v1/settings/summary/skills",
@@ -8016,7 +9586,7 @@ def create_app(
                 app.state.ask_index = None
             with rag_service_lock:
                 app.state.rag_service = None
-        if values.get("enable_ai_ask") == "true" and _read_ask_siliconflow_key(store)[0]:
+        if values.get("enable_ai_ask") == "true" and active_embedding_selection()[1]:
             record_experience_event(store, "ai_ask_enable")
             start_ask_index_backfill()
         if summary_group_written:
@@ -8040,7 +9610,6 @@ def _duplicate_import_response(store: SQLiteStore, content_id: str) -> ImportRes
     return ImportResponse(
         content=_content_response(
             entry.content,
-            favorite_folder_ids=store.favorite_folder_ids(content_id),
             tag_ids=store.tag_ids(content_id),
             tag_names=store.tag_names(content_id),
         ),
@@ -8050,17 +9619,6 @@ def _duplicate_import_response(store: SQLiteStore, content_id: str) -> ImportRes
         duplicate_content_id=content_id,
         reused=True,
     )
-
-def _favorite_folder_response(folder: FavoriteFolder) -> FavoriteFolderResponse:
-    return FavoriteFolderResponse(
-        id=folder.id,
-        name=folder.name,
-        parent_id=folder.parent_id,
-        content_count=folder.content_count,
-        created_at=folder.created_at,
-        updated_at=folder.updated_at,
-    )
-
 
 def _import_batch_response(store: SQLiteStore, batch_id: str, jobs: list) -> ImportBatchResponse:
     members: list[ImportBatchMemberResponse] = []
@@ -8081,7 +9639,6 @@ def _import_batch_response(store: SQLiteStore, batch_id: str, jobs: list) -> Imp
                 content=(
                     _content_response(
                         content,
-                        favorite_folder_ids=store.favorite_folder_ids(content.id),
                         tag_ids=store.tag_ids(content.id),
                         tag_names=store.tag_names(content.id),
                     )
@@ -8108,7 +9665,6 @@ def _import_batch_response(store: SQLiteStore, batch_id: str, jobs: list) -> Imp
 def _content_response(
     content,
     *,
-    favorite_folder_ids: list[str] | None = None,
     tag_ids: list[str] | None = None,
     tag_names: list[str] | None = None,
 ) -> ContentResponse:
@@ -8131,8 +9687,11 @@ def _content_response(
         tag_ids=list(tag_ids if tag_ids is not None else getattr(content, "tags", ()) or ()),
         tag_names=list(tag_names or ()),
         introduction=getattr(content, "introduction", "") or "",
-        favorite=content.favorite,
-        favorite_folder_ids=list(favorite_folder_ids or []),
+        starred=content.starred,
+        purposes=list(content.purposes),
+        domain_ids=list(content.domain_ids),
+        domain_names=[TOPIC_BY_ID[item].name for item in content.domain_ids if item in TOPIC_BY_ID],
+        domain_override_state=content.domain_override_state,
         deleted_at=content.deleted_at,
         processing_model=content.processing_model,
         created_at=content.created_at,
@@ -8325,6 +9884,18 @@ def _job_response(job, *, content=None) -> JobResponse:
         failure_reason=failure.get("reason"),
         failure_suggestion=failure.get("suggestion"),
         stage_results=job.metadata.get("stage_results") or {},
+        vision_status=(
+            job.metadata.get("vision")
+            if isinstance(job.metadata.get("vision"), str)
+            else None
+        ),
+        xhs_video_note=bool(job.metadata.get("xhs_video_note")),
+        xhs_video_material=job.metadata.get("xhs_video_material"),
+        xhs_voiceover_available=(
+            bool(job.metadata.get("xhs_voiceover_available"))
+            if isinstance(job.metadata.get("xhs_voiceover_available"), bool)
+            else None
+        ),
         error_ref=(
             job.metadata.get("error_ref")
             if isinstance(job.metadata.get("error_ref"), str)
@@ -8531,14 +10102,12 @@ def _dump_compact_history_entry(entry_resp: HistoryEntryResponse) -> dict[str, A
 def _history_response(
     entry: HistoryEntry,
     *,
-    favorite_folder_ids: list[str] | None = None,
     tag_ids: list[str] | None = None,
     tag_names: list[str] | None = None,
 ) -> HistoryEntryResponse:
     return HistoryEntryResponse(
         content=_content_response(
             entry.content,
-            favorite_folder_ids=favorite_folder_ids,
             tag_ids=tag_ids,
             tag_names=tag_names,
         ),
@@ -8829,19 +10398,27 @@ def _write_content_introduction_archive(
 def _sync_content_tags(
     store: SQLiteStore, content_id: str, tag_names: list[str] | None,
 ) -> None:
+    _sync_content_organization_metadata(store, content_id, tag_names)
+
+
+def _sync_content_organization_metadata(
+    store: SQLiteStore,
+    content_id: str,
+    tag_names: list[str] | None = None,
+) -> None:
     with _content_archive_lock(content_id):
         if tag_names is None:
             try:
                 tag_names = store.tag_names(content_id)
             except ContentNotFoundError:
                 return
-        _write_content_tags_archive(store, content_id, tag_names)
+        _write_content_organization_archive(store, content_id, tag_names)
 
 
-def _write_content_tags_archive(
+def _write_content_organization_archive(
     store: SQLiteStore, content_id: str, tag_names: list[str],
 ) -> None:
-    """Update tag metadata in an existing portable archive when relations change."""
+    """Write editable knowledge organization metadata to an existing archive."""
 
     try:
         entry = store.get_history_entry(content_id)
@@ -8859,6 +10436,7 @@ def _write_content_tags_archive(
         record = json.loads(record_path.read_text(encoding="utf-8"))
         if not isinstance(record, dict):
             return
+        content = store.get_content(content_id)
         index_body: str | None = None
         if index_path.is_file():
             _restore_archive_index_rollback(record_path, index_path)
@@ -8866,6 +10444,12 @@ def _write_content_tags_archive(
                 index_path.read_text(encoding="utf-8"), record,
             )
         record["tags"] = list(dict.fromkeys(name.strip() for name in tag_names if name.strip()))
+        record["starred"] = content.starred
+        record["purposes"] = list(content.purposes)
+        record["domains"] = {
+            "state": content.domain_override_state,
+            "ids": list(content.manual_domain_ids),
+        }
         if index_body is not None:
             _write_archive_record_and_index(
                 record_path,
@@ -9463,6 +11047,7 @@ def _asr_settings_snapshot(store: SQLiteStore) -> dict[str, str]:
     cloud_api_url, cloud_model = _configured_cloud_asr_values(store)
     return {
         "engine": store.get_setting("asr_engine") or "cloud",
+        "cloud_provider": store.get_setting("asr_provider") or "",
         "cloud_api_url": cloud_api_url or "",
         "cloud_model": cloud_model or "",
         "local_model": _local_asr_model(store) or "",
@@ -9585,12 +11170,15 @@ def _checkpoint_files_readable(checkpoint_dir: str | None, checkpoint: str) -> b
 def _resume_checkpoint_fingerprint(settings: "AnalysisSettings") -> str:
     """R8：与断点写入共用的配置指纹算法。"""
     from app.domain.jobs import checkpoint_config_fingerprint
+    from app.adapters.vision.sheet import VISION_ALGO_VERSION
 
     return checkpoint_config_fingerprint(
         model=settings.model,
         prompt_hash=settings.summary_prompt_hash,
         max_chunk_tokens=settings.max_chunk_tokens,
         language=settings.language,
+        vision_enabled=settings.vision_enabled,
+        algo_ver=VISION_ALGO_VERSION if settings.vision_enabled else None,
     )
 
 
@@ -9768,6 +11356,7 @@ def _analysis_settings_from_store(
     summary_style: str | None = None,
     extra_instruction: str | None = None,
     requested_prompt_version: str | None = None,
+    vision_enabled: bool = False,
 ) -> AnalysisSettings:
     del requested_prompt_version
     check = summary_configuration_check(store, model)
@@ -9806,6 +11395,7 @@ def _analysis_settings_from_store(
         summary_prompt_hash=str(summary["summary_prompt_hash"]),
         summary_skill=summary["summary_skill"],
         extra_instruction=extra_instruction.strip() if extra_instruction and extra_instruction.strip() else None,
+        vision_enabled=vision_enabled,
     )
 
 
@@ -9820,6 +11410,24 @@ def _read_ask_siliconflow_key(store) -> tuple[str | None, str]:
     if normalized is None:
         normalized = os.environ.get(API_KEY_ENV, "").strip() or None
     return normalized, "configured" if normalized else "unconfigured"
+
+
+def _read_effective_ask_embedding_key(store) -> tuple[str | None, str]:
+    raw_config = store.get_setting("retrieval_embedding_active_config")
+    try:
+        parsed_config = json.loads(raw_config) if raw_config else None
+    except (TypeError, json.JSONDecodeError):
+        parsed_config = None
+    if isinstance(parsed_config, dict):
+        try:
+            active_key = store.get_secret_setting(
+                "retrieval_embedding_active_api_key", purpose="嵌入模型 API Key",
+            )
+        except SecretStorageError:
+            return None, "invalid"
+        normalized = active_key.strip() if active_key and active_key.strip() else None
+        return normalized, "configured" if normalized else "unconfigured"
+    return _read_ask_siliconflow_key(store)
 
 
 def _settings_response(
@@ -9859,7 +11467,7 @@ def _settings_response(
         bilibili_session_available = bool(store.get_bilibili_session_cookie())
     except SecretStorageError:
         bilibili_session_available = False
-    ask_key, ask_key_status = _read_ask_siliconflow_key(store)
+    ask_key, ask_key_status = _read_effective_ask_embedding_key(store)
 
     return SettingsResponse(
         archive_root=str(archive_root),
@@ -9984,6 +11592,7 @@ def _prepare_link_sources(
     language: str | None,
     bilibili_cookie: str | None,
     asr_configured: bool,
+    vision_enabled: bool = False,
     page_number: int | None = None,
 ):
     # Keep the old API-level seam usable for tests and integrations that inject
@@ -9996,6 +11605,7 @@ def _prepare_link_sources(
                 language=language,
                 bilibili_cookie=bilibili_cookie,
                 asr_configured=asr_configured,
+                vision_enabled=vision_enabled,
             )
         ]
     return prepare_link_imports(
@@ -10004,6 +11614,7 @@ def _prepare_link_sources(
         language=language,
         bilibili_cookie=bilibili_cookie,
         asr_configured=asr_configured,
+        vision_enabled=vision_enabled,
         **({"page_number": page_number} if page_number is not None else {}),
     )
 
@@ -10045,12 +11656,15 @@ def _require_asr_for_untitled_source(
     *,
     configured: bool | None = None,
     runtime_root: Path | None = None,
+    vision_enabled: bool = False,
 ) -> None:
     """Videos without subtitles need the configured public ASR before queuing."""
 
     if source.transcript is not None:
         return
     if source.audio_path is None:
+        return
+    if vision_enabled and source.kind is ContentKind.VIDEO:
         return
     if configured is None:
         configured = _asr_is_configured(store, model_root, runtime_root=runtime_root)
@@ -10084,6 +11698,83 @@ def _existing_summary_image_path(metadata: dict[str, object]) -> str | None:
     return None
 
 
+def _load_reusable_storyboard(
+    archive_path: str | None, *, vision_enabled: bool
+) -> dict[str, object] | None:
+    if not vision_enabled or not isinstance(archive_path, str) or not archive_path.strip():
+        return None
+    archive_directory = Path(archive_path).resolve()
+    manifest_path = archive_directory / "storyboard.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        from app.adapters.vision.sheet import VISION_ALGO_VERSION, current_visual_config
+
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("algo_ver") != VISION_ALGO_VERSION
+            or manifest.get("visual_config") != current_visual_config()
+        ):
+            return None
+        sheets = manifest.get("sheets")
+        if not isinstance(sheets, list) or not 1 <= len(sheets) <= 12:
+            return None
+        files: dict[str, str] = {}
+        seen_sheet_numbers: set[int] = set()
+        for sheet in sheets:
+            if not isinstance(sheet, dict):
+                return None
+            sheet_no = sheet.get("sheet_no")
+            relative_name = sheet.get("file")
+            frames = sheet.get("frames")
+            if (
+                not isinstance(sheet_no, int)
+                or isinstance(sheet_no, bool)
+                or not 1 <= sheet_no <= 12
+                or sheet_no in seen_sheet_numbers
+                or not isinstance(relative_name, str)
+                or not relative_name.startswith("storyboard/")
+                or not isinstance(frames, list)
+                or not frames
+            ):
+                return None
+            relative_path = Path(relative_name)
+            if relative_path.is_absolute() or ".." in relative_path.parts:
+                return None
+            image_path = (archive_directory / relative_path).resolve()
+            if archive_directory not in image_path.parents or not image_path.is_file() or image_path.stat().st_size <= 0:
+                return None
+            seen_cells: set[int] = set()
+            for frame in frames:
+                if (
+                    not isinstance(frame, dict)
+                    or frame.get("sheet_no") != sheet_no
+                    or not isinstance(frame.get("cell_no"), int)
+                    or isinstance(frame.get("cell_no"), bool)
+                    or frame.get("cell_no") < 1
+                    or frame.get("cell_no") in seen_cells
+                    or any(
+                        not isinstance(frame.get(field), (int, float))
+                        or isinstance(frame.get(field), bool)
+                        or not isfinite(float(frame.get(field)))
+                        for field in ("start_seconds", "end_seconds", "capture_seconds")
+                    )
+                ):
+                    return None
+                start = float(frame["start_seconds"])
+                end = float(frame["end_seconds"])
+                capture = float(frame["capture_seconds"])
+                if start < 0 or end < start or not start <= capture <= end:
+                    return None
+                seen_cells.add(frame["cell_no"])
+            seen_sheet_numbers.add(sheet_no)
+            files[relative_path.name] = str(image_path)
+        return {"manifest": manifest, "files": files}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _discard_temporary_audio(source) -> None:
     if source.audio_is_temp:
         cleanup_temporary_audio(source.audio_path)
@@ -10092,6 +11783,41 @@ def _discard_temporary_audio(source) -> None:
             Path(source.summary_image_path).unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _apply_packaged_seed_settings(store: SQLiteStore) -> None:
+    """Apply an optional packaged seed-config.json once on first startup."""
+    candidates = [
+        Path(__file__).resolve().parents[2] / "seed-config.json",
+    ]
+    if len(Path(__file__).resolve().parents) > 5:
+        candidates.insert(0, Path(__file__).resolve().parents[5] / "seed-config.json")
+    seed_path = next((p for p in candidates if p.is_file()), None)
+    if seed_path is None:
+        return
+    try:
+        raw = seed_path.read_text(encoding="utf-8")
+        seed_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        if store.get_setting("packaged_seed_applied") == seed_hash:
+            return
+        payload = json.loads(raw)
+        values = {
+            str(k): str(v)
+            for k, v in (payload.get("values") or {}).items()
+            if v is not None and not store.get_setting(str(k))
+        }
+        secrets: dict[str, tuple[str | None, str]] = {}
+        for k, entry in (payload.get("secrets") or {}).items():
+            if not isinstance(entry, list) or len(entry) < 2:
+                continue
+            secret_val, purpose = str(entry[0]), str(entry[1])
+            if secret_val and not store.get_setting(str(k)):
+                secrets[str(k)] = (secret_val, purpose)
+        values["packaged_seed_applied"] = seed_hash
+        store.set_settings_atomically(values, secrets=secrets)
+        logger.info("Applied packaged seed-config.json (%s)", seed_hash)
+    except Exception as error:
+        logger.warning("Skipped packaged seed-config.json: %s", error)
 
 
 def create_local_app() -> FastAPI:
@@ -10105,6 +11831,7 @@ def create_local_app() -> FastAPI:
     log_path = configure_logging(resolve_log_dir())
     install_sentry_reporting()
     app = create_app()
+    _apply_packaged_seed_settings(app.state.store)
     app.state.log_dir = log_path.parent
     install_access_control(app)
     install_error_reporting(app)

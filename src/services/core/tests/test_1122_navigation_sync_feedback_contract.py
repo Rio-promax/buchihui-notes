@@ -11,7 +11,7 @@ CSS = (APP / "ui" / "style.css").read_text(encoding="utf-8")
 def test_settings_and_task_content_returns_restore_their_origin():
     assert "settingsReturnRoute" in JS
     assert "S.settingsReturnRoute = S.route" in JS
-    assert 'case "settings-back": return go(S.settingsReturnRoute || "intake")' in JS
+    assert 'case "settings-back":\n        return go(S.settingsReturnRoute || "intake");' in JS
     assert 'route: "tasks", jobFilter: S.jobFilter, scrollTop: $("#jobs-list").scrollTop' in JS
     assert "function returnFromContent()" in JS
     assert 'case "doc-back": case "doc-back-bottom": return returnFromContent()' in JS
@@ -40,10 +40,10 @@ def test_task_and_library_entry_and_manual_refresh_cover_their_data_sets():
     assert 'if (route === "tasks") { renderJobs(); void syncJobsAfterMutation(); }' in route
     assert 'if (route === "library") {' in route and "void syncLibraryData();" in route
     library_sync = JS.split("async function syncLibraryData", 1)[1].split("/* ------------------------- 路由", 1)[0]
-    for key in ('refresh("history"', 'refresh("tags"', 'refresh("folders"'):
+    for key in ('refresh("history"', 'refresh("tags"', 'refresh("catalog"'):
         assert key in library_sync
     assert 'case "jobs-refresh":' in JS and 'toast("任务列表已刷新")' in JS
-    assert 'case "lib-refresh":' in JS and 'toast("知识库已刷新")' in JS
+    assert 'case "lib-refresh":' in JS and 'toast(refreshed ? "知识库已刷新"' in JS
     assert 'id="jobs-refresh-btn"' in HTML and 'id="lib-refresh-btn"' in HTML
     assert 'S.jobsRefreshing' in JS and 'S.libraryRefreshing' in JS
 

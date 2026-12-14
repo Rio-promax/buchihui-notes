@@ -38,6 +38,27 @@ def test_environment_report_redacts_secrets_and_exposes_blocking_checks(tmp_path
     assert "disk" in {item["code"] for item in payload["checks"]}
 
 
+def test_missing_ffmpeg_or_ffprobe_warns_for_vision_without_blocking(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client = _client(tmp_path)
+    monkeypatch.setattr(preflight, "resolve_ffmpeg_binary", lambda _name: None)
+
+    report = preflight.environment_report(
+        client.app.state.store,
+        tmp_path / "archive",
+        tmp_path / "models",
+        check_network=False,
+    )
+    checks = {item["code"]: item for item in report["checks"]}
+
+    assert checks["ffmpeg"]["status"] == "warning"
+    assert checks["ffprobe"]["status"] == "warning"
+    assert checks["vision"]["status"] == "warning"
+    assert checks["vision"]["blocking"] is False
+    assert report["status"] != "error"
+
+
 def test_settings_response_reports_secret_status_without_exposing_secret(tmp_path: Path) -> None:
     client = _client(tmp_path)
     client.app.state.store.set_setting("summary_api_key", "dpapi:not-a-usable-secret")

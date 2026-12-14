@@ -45,9 +45,9 @@ test("R5 scope presets filter titles with collection prefixes and preserve selec
   const context = {
     S: {
       history: [
-        { content: { id: "a", title: "剪辑流程", tag_ids: ["t1"], favorite_folder_ids: ["f1"] } },
-        { content: { id: "b", title: "检索方法", tag_ids: [], favorite_folder_ids: ["f1"] } },
-        { content: { id: "c", title: "镜头复盘", tag_ids: ["t1"], favorite_folder_ids: [] } },
+        { content: { id: "a", title: "剪辑流程", tag_ids: ["t1"], domain_ids: ["T01"] } },
+        { content: { id: "b", title: "检索方法", tag_ids: [], domain_ids: ["T01"] } },
+        { content: { id: "c", title: "镜头复盘", tag_ids: ["t1"], domain_ids: [] } },
       ],
       aiTriage: {
         scopeMode: "all", scopeGroupIds: new Set(), scopeTitleFilter: "",
@@ -63,10 +63,10 @@ test("R5 scope presets filter titles with collection prefixes and preserve selec
   assert.deepEqual(Array.from(context.ids()), ["a", "b", "c"]);
   context.S.aiTriage.scopeMode = "without-tag";
   assert.deepEqual(Array.from(context.ids()), ["b"]);
-  context.S.aiTriage.scopeMode = "without-folder";
+  context.S.aiTriage.scopeMode = "without-domain";
   assert.deepEqual(Array.from(context.ids()), ["c"]);
-  context.S.aiTriage.scopeMode = "folder";
-  context.S.aiTriage.scopeGroupIds = new Set(["f1"]);
+  context.S.aiTriage.scopeMode = "domain";
+  context.S.aiTriage.scopeGroupIds = new Set(["T01"]);
   assert.deepEqual(Array.from(context.ids()), ["a", "b"]);
   context.S.aiTriage.scopeMode = "tag";
   context.S.aiTriage.scopeGroupIds = new Set(["t1"]);
@@ -88,7 +88,7 @@ test("R5 candidate and target selection stay linked in both directions", () => {
     ],
   };
   const context = {
-    S: { aiTriage: { activeKind: "tag", manualSequence: 0, byKind: { tag: tagDraft, folder: {
+    S: { aiTriage: { activeKind: "tag", manualSequence: 0, byKind: { tag: tagDraft, domain: {
       existingIds: new Set(), newGroups: [], candidates: [],
     } } } },
     renderAiTriage: () => {},
@@ -114,8 +114,8 @@ test("R5 candidate and target selection stay linked in both directions", () => {
   assert.equal(tagDraft.newGroups.length, 0);
   context.createGroup();
   assert.deepEqual(tagDraft.newGroups.map((group) => group.name), ["人工分组"]);
-  context.switchKind("folder");
-  context.S.aiTriage.byKind.folder.existingIds.add("folder-1");
+  context.switchKind("domain");
+  context.S.aiTriage.byKind.domain.existingIds.add("T01");
   context.switchKind("tag");
   assert.equal(tagDraft.existingIds.has("tag-1"), true);
   assert.equal(tagDraft.newGroups[0].name, "人工分组");
@@ -132,7 +132,7 @@ test("R5 suggestion retry preserves checked cards and cancellation clears only i
   };
   const triage = {
     activeKind: "tag", scopeContents: new Set(["content-1"]), scopeMode: "all",
-    byKind: { tag: draft, folder: {} },
+    byKind: { tag: draft, domain: {} },
   };
   const context = {
     S: { aiTriage: triage },
@@ -248,19 +248,25 @@ test("preview reports missing scope and groups from an enabled button", async ()
   const context = {
     S: { aiTriage: { stage: "setup", scopeContents: new Set() }, history: [{ id: "a" }] },
     idOf: (item) => item.id,
+    renderAiTriageSetup: () => {},
     aiTriageTargetGroups: () => [],
     aiTriageRequireModel: () => { throw new Error("invalid input reached model setup"); },
     toast: (message) => messages.push(message),
   };
   const messages = [];
   vm.createContext(context);
-  vm.runInContext(`${functionSource("aiTriageStartPreview")}\nglobalThis.start = aiTriageStartPreview;`, context);
+  vm.runInContext(`${functionSource("pruneAiTriageSelection")}\n${functionSource("aiTriageStartPreview")}\nglobalThis.start = aiTriageStartPreview;`, context);
   await context.start();
   context.S.aiTriage.scopeContents.add("a");
   await context.start();
 
+  context.S.aiTriage.scopeContents.add("gone");
+  await context.start();
+  assert.deepEqual([...context.S.aiTriage.scopeContents], ["a"]);
+  assert.match(messages[2], /移除 1 条失效/);
+
   assert.match(messages[0], /选择.*内容/);
-  assert.match(messages[1], /选择.*标签.*收藏夹/);
+  assert.match(messages[1], /请先选择或新建标签/);
   assert.doesNotMatch(html.match(/<button[^>]+id="ai-triage-preview-start"[^>]*>/)[0], /\bdisabled\b/);
   assert.doesNotMatch(functionSource("renderAiTriageSetup"), /ai-triage-preview-start.*\.disabled/);
 });
@@ -912,6 +918,8 @@ test("aiTriageSuggest renders readable error and supports retry for AbortError t
     ["#ai-triage-new-groups", { innerHTML: "" }],
     ["#ai-triage-create", { hidden: true }],
     ["#ai-triage-create-open", { textContent: "" }],
+    ["#ai-triage-domain-mode", { hidden: true }],
+    ["#ai-triage-candidates", { innerHTML: "" }],
     ["#ai-triage-create-name", { value: "" }],
     ["#ai-triage-goal", { value: "" }],
     ["#ai-triage-suggest", { disabled: false, textContent: "让 AI 建议" }],
@@ -975,7 +983,7 @@ test("aiTriageSuggest renders readable error and supports retry for AbortError t
       scopeGroupIds: new Set(),
       scopeTitleFilter: "",
       scopeContents: new Set(["c1", "c2"]),
-      byKind: { tag: draft, folder: { ...draft, existingIds: new Set(), newGroups: [], candidates: [] } },
+      byKind: { tag: draft, domain: { ...draft, existingIds: new Set(), newGroups: [], candidates: [] } },
     };
     let shouldFail = true;
     const context = {
@@ -1168,7 +1176,7 @@ test("maybe bucket excludes items already resolved as high or assigned in anothe
   assert.equal(review.maybeRowByPair.has("g2\u0000c-both"), false);
 });
 
-test("aiTriageSuggest includes concrete selected folder or tag names in scope_label", async () => {
+test("aiTriageSuggest includes concrete selected domain or tag names in scope_label", async () => {
   const body = functionSource("aiTriageSuggest");
   let capturedBody = null;
   const draft = {
@@ -1176,9 +1184,9 @@ test("aiTriageSuggest includes concrete selected folder or tag names in scope_la
     goal: "", candidates: [], existingIds: new Set(),
   };
   const triage = {
-    activeKind: "folder",
-    scopeMode: "folder",
-    scopeGroupIds: new Set(["f1", "f2"]),
+    activeKind: "domain",
+    scopeMode: "domain",
+    scopeGroupIds: new Set(["T01", "T02"]),
     scopeContents: new Set(["c1"]),
   };
   const context = {
@@ -1188,9 +1196,9 @@ test("aiTriageSuggest includes concrete selected folder or tag names in scope_la
     aiTriageRequireModel: () => true,
     aiTriageTargetGroups: () => [],
     aiTriageExistingGroups: () => [
-      { id: "f1", name: "研究资料" },
-      { id: "f2", name: "产品设计" },
-      { id: "f3", name: "未选中组" },
+      { id: "T01", name: "研究资料" },
+      { id: "T02", name: "产品设计" },
+      { id: "T03", name: "未选中组" },
     ],
     aiTriageRequest: async (_path, payload) => {
       capturedBody = payload;
@@ -1203,5 +1211,219 @@ test("aiTriageSuggest includes concrete selected folder or tag names in scope_la
   vm.runInContext(`${body}\nglobalThis.runSuggest = aiTriageSuggest;`, context);
 
   await context.runSuggest();
-  assert.equal(capturedBody.scope_label, "收藏夹：研究资料、产品设计");
+  assert.equal(capturedBody.scope_label, "领域：研究资料、产品设计");
+});
+
+test("aiTriageSelectAllExistingGroups selects all existing groups for active kind and syncs matching candidates", () => {
+  assert.match(html, /data-act="ai-triage-targets-all"/);
+  assert.match(source, /case "ai-triage-targets-all":\s*return aiTriageSelectAllExistingGroups\(\);/);
+
+  const bodies = [
+    "aiTriageCurrentDraft", "aiTriageExistingGroups", "aiTriageSelectAllExistingGroups",
+  ].map(functionSource).join("\n");
+
+  const tagDraft = {
+    existingIds: new Set(["tag-1"]),
+    newGroups: [{ client_id: "new-1", name: "新增标签" }],
+    candidates: [
+      { id: "cand-existing", existing_group_id: "tag-2", selected: false },
+      { id: "cand-new", existing_group_id: null, selected: false },
+    ],
+  };
+  const domainDraft = {
+    existingIds: new Set(),
+    newGroups: [],
+    candidates: [
+      { id: "cand-domain", existing_group_id: "T01", selected: false },
+    ],
+  };
+  let renderCount = 0;
+  const context = {
+    S: {
+      tags: [{ id: "tag-1", name: "标签1" }, { id: "tag-2", name: "标签2" }],
+      topics: [{ id: "T01", name: "影视综艺" }, { id: "T02", name: "游戏" }],
+      aiTriage: { activeKind: "domain", byKind: { tag: tagDraft, domain: domainDraft } },
+    },
+    renderAiTriage: () => { renderCount += 1; },
+  };
+  vm.createContext(context);
+  vm.runInContext(`${bodies}\nglobalThis.selectAll = aiTriageSelectAllExistingGroups;`, context);
+
+  context.selectAll();
+  assert.deepEqual(Array.from(domainDraft.existingIds), ["T01", "T02"]);
+  assert.equal(domainDraft.candidates[0].selected, true);
+  assert.deepEqual(Array.from(tagDraft.existingIds), ["tag-1"]);
+  assert.equal(renderCount, 1);
+
+  context.S.aiTriage.activeKind = "tag";
+  context.selectAll();
+  assert.deepEqual(Array.from(tagDraft.existingIds), ["tag-1", "tag-2"]);
+  assert.equal(tagDraft.candidates[0].selected, true);
+  assert.equal(tagDraft.candidates[1].selected, false);
+  assert.equal(tagDraft.newGroups.length, 1);
+  assert.equal(renderCount, 2);
+});
+
+test("triage preview and refine strip forbidden kind field from groups and review list prevents horizontal overflow", async () => {
+  const bodies = [
+    "aiTriageCurrentDraft", "aiTriageExistingGroups", "aiTriageTargetGroups",
+    "aiTriagePreviewGroups", "aiTriageStartPool", "runAiTriageBatchPool",
+    "aiTriageRunPreviewBatches", "aiTriageRunRefine",
+  ].map(functionSource).join("\n");
+  const sent = [];
+  const review = {
+    targetGroups: [],
+    matchesByGroup: new Map(),
+    assignments: new Map(),
+    needsRefineIds: new Set(["c1"]),
+    failedBatches: [],
+    failedIds: new Map(),
+    processedIds: new Set(),
+    analyzing: false,
+    refining: false,
+    retrying: false,
+    refineDone: 0,
+    refineTotal: 0,
+    retryIds: new Set(),
+    retryDone: new Set(),
+    activeRun: null,
+  };
+  const triage = {
+    activeKind: "domain",
+    byKind: {
+      domain: { existingIds: new Set(["T01"]), newGroups: [], candidates: [] },
+      tag: { existingIds: new Set(), newGroups: [], candidates: [] },
+    },
+    review,
+  };
+  const context = {
+    AbortController,
+    aiTriageRunSeq: 0,
+    S: {
+      topics: [{ id: "T01", name: "人工智能" }],
+      tags: [],
+      aiTriage: triage,
+    },
+    aiTriageRequest: async (path, payload) => {
+      sent.push({ path, payload });
+      return path === "/triage/preview" ? { matches: [] } : { updates: [] };
+    },
+    aiTriageMergePreview: () => {},
+    aiTriageApplyRefine: () => {},
+    aiTriagePriorMaybe: () => [{ group_id: "existing-T01", content_id: "c1", evidence: "匹配" }],
+    aiTriageRecordFailedBatch: () => {},
+    aiTriageIsAuthFailure: () => false,
+    renderAiTriageReviewStats: () => {},
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    `${bodies}\nglobalThis.getTargetGroups = aiTriageTargetGroups;\nglobalThis.runPreview = aiTriageRunPreviewBatches;\nglobalThis.runRefine = aiTriageRunRefine;`,
+    context,
+  );
+  review.targetGroups = context.getTargetGroups();
+  assert.equal(review.targetGroups[0].kind, "domain");
+
+  await context.runPreview([["c1"]]);
+  await context.runRefine(false, [["c1"]]);
+
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].path, "/triage/preview");
+  assert.equal(sent[1].path, "/triage/refine-maybe");
+  for (const call of sent) {
+    assert.deepEqual(JSON.parse(JSON.stringify(call.payload.groups)), [
+      { id: "existing-T01", existing_id: "T01", name: "人工智能", criterion: "" },
+    ]);
+    assert.equal("kind" in call.payload.groups[0], false);
+  }
+  assert.match(css, /\.ai-triage-review__list\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.ai-triage-review__row\s*\{[^}]*min-width:\s*0/);
+});
+
+test("triage scope_label, candidate edits, and extra-instruction inputs stay within backend schema limits", async () => {
+  const bodies = [
+    "aiTriageCurrentDraft", "aiTriageExistingGroups", "aiTriageTargetGroups",
+    "aiTriagePreviewGroups", "renderAiTriageCandidates", "aiTriageSuggest", "summaryConfig",
+  ].map(functionSource).join("\n");
+  const longTags = Array.from({ length: 25 }, (_, i) => ({
+    id: `tag-${i}`,
+    name: `很长的标签名称编号${String(i).padStart(2, "0")}测试超长拼接`,
+  }));
+  const sent = [];
+  const candidateBox = { innerHTML: "" };
+  const draft = {
+    existingIds: new Set(),
+    newGroups: [
+      { id: "cand-1", client_id: "cand-1", name: "   ", _savedName: "原组名", criterion: "x".repeat(150), selected: true },
+      { id: "cand-2", client_id: "cand-2", name: "y".repeat(150), criterion: "z".repeat(150), selected: true },
+      { id: "cand-3", client_id: "cand-3", name: "   ", criterion: "无名应跳过", selected: true },
+    ],
+    candidates: [
+      { id: "cand-1", name: "原组名", criterion: "条件", existing_group_id: null, rep_ids: [], selected: true },
+    ],
+    editingCandidateId: "cand-1",
+    goal: "g".repeat(520),
+    suggesting: false,
+    suggestError: "",
+    suggestController: null,
+    suggestSeq: 0,
+  };
+  const triage = {
+    activeKind: "tag",
+    scopeMode: "tag",
+    scopeGroupIds: new Set(longTags.map((t) => t.id)),
+    scopeContents: new Set(["c1"]),
+    contentById: new Map(),
+    byKind: { tag: draft, domain: { ...draft, existingIds: new Set(), newGroups: [], candidates: [] } },
+  };
+  const elements = new Map([
+    ["#ai-triage-candidates", candidateBox],
+    ["#import-settings-style", { value: "general" }],
+    ["#import-settings-strength", { value: "standard" }],
+    ["#import-settings-extra-instruction", { value: "e".repeat(2050) }],
+    ["#import-settings-vision-row", { hidden: false }],
+    ["#import-settings-vision-enabled", { checked: false }],
+  ]);
+  const context = {
+    AbortController,
+    S: { aiTriage: triage, tags: longTags, topics: [], history: [] },
+    esc: (v) => String(v ?? ""),
+    $: (sel) => elements.get(sel),
+    aiTriageRequireModel: () => true,
+    renderAiTriage: () => {},
+    aiTriageRequest: async (path, body) => {
+      sent.push({ path, body });
+      return { groups: [] };
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(
+    `${bodies}\nglobalThis.renderCands = renderAiTriageCandidates;\nglobalThis.suggest = aiTriageSuggest;\nglobalThis.getTargets = aiTriageTargetGroups;\nglobalThis.toPreview = aiTriagePreviewGroups;\nglobalThis.getSummaryConfig = summaryConfig;`,
+    context,
+  );
+
+  context.renderCands();
+  assert.match(candidateBox.innerHTML, /maxlength="120"[^>]*data-ai-triage-candidate-field="name"/);
+  assert.match(candidateBox.innerHTML, /maxlength="120"[^>]*data-ai-triage-candidate-field="criterion"/);
+
+  const targets = context.getTargets();
+  assert.equal(targets.length, 2);
+  assert.equal(targets[0].name, "原组名");
+  assert.equal(targets[0].criterion.length, 120);
+  assert.equal(targets[1].name.length, 120);
+  assert.equal(targets[1].criterion.length, 120);
+  const preview = context.toPreview([{ id: "g1", name: "  ", criterion: "a" }, targets[1]]);
+  assert.equal(preview.length, 1);
+  assert.equal(preview[0].name.length, 120);
+
+  await context.suggest();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].path, "/triage/suggest");
+  assert.ok(sent[0].body.scope_label.length <= 200, `scope_label too long: ${sent[0].body.scope_label.length}`);
+  assert.ok(sent[0].body.scope_label.endsWith("…"));
+  assert.equal(sent[0].body.goal.length, 500);
+  assert.equal(sent[0].body.selected_groups.length, 2);
+
+  assert.equal(context.getSummaryConfig().extra_instruction.length, 2000);
+  assert.match(html, /id="import-settings-extra-instruction"[^>]*maxlength="2000"/);
+  assert.match(html, /id="restyle-extra-instruction"[^>]*maxlength="2000"/);
 });

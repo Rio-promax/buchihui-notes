@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../app/ui/app.js", import.meta.url), "utf8");
+const markup = await readFile(new URL("../app/ui/index.html", import.meta.url), "utf8");
 
 function runSettingsSave({ section, fields, saved, responseSettings, selectedAsrEngine = null }) {
   const start = source.indexOf('case "settings-save":');
@@ -13,7 +14,12 @@ function runSettingsSave({ section, fields, saved, responseSettings, selectedAsr
   const notices = [];
   const pane = {};
   const context = {
-    S: { settingsSection: section, settings: saved },
+    S: {
+      settingsSection: section === "asr" ? "model" : section,
+      modelTab: section === "asr" ? "speech" : "llm",
+      modelDrafts: { speech: {}, llm: {}, rerank: {}, embedding: {} },
+      settings: saved,
+    },
     $: (selector) => {
       if (selector === "#set-pane") return pane;
       const setting = selector.match(/^\[data-setting-key='([^']+)'\]$/)?.[1];
@@ -33,6 +39,12 @@ function runSettingsSave({ section, fields, saved, responseSettings, selectedAsr
     syncSetupGuide() {},
     isSummaryModelReady: () => false,
     summaryValidationIdentity: () => "identity",
+    modelProvider: () => "",
+    providerForUrl: () => "",
+    canonicalModelProvider: (_category, provider) => provider || "",
+    requireModelApiKey: () => true,
+    modelExtensionProvider: () => "",
+    resetModelDrafts() {},
     requestConfirmation: (_message, _label, action) => action(),
     withSettingsBusy: (_action, action) => action(),
   };
@@ -144,7 +156,7 @@ test("connection checks run concurrently and update each platform as it complete
 });
 
 test("summary validation cache binds the complete target and expires conservatively", () => {
-  const start = source.indexOf("  function summaryValidationIdentity(");
+  const start = source.indexOf("  const MODEL_PROVIDER_ALIASES");
   const end = source.indexOf("\n  function platformPane()", start);
   assert.ok(start >= 0 && end > start, "summary validation helpers must remain a direct settings boundary");
   const context = {
@@ -216,11 +228,7 @@ test("model and storage saves submit no ASR fields", async () => {
   for (const [section, fields, expectedBody] of [
     ["model", {
       summary_prompt: { value: "新提示词" },
-      ai_ask_siliconflow_api_key: { value: "" },
     }, { summary_prompt: "新提示词" }],
-    ["model", {
-      ai_ask_siliconflow_api_key: { value: "synthetic-test-key" },
-    }, { ai_ask_siliconflow_api_key: "synthetic-test-key" }],
     ["storage", { archive_root: { value: "new-root" } }, { archive_root: "new-root" }],
   ]) {
     const { requests } = await runSettingsSave({
@@ -232,31 +240,16 @@ test("model and storage saves submit no ASR fields", async () => {
   }
 });
 
-test("model pane renders the SF retrieval key as a non-clearing password field", () => {
-  const start = source.indexOf("  function modelPane() {");
-  const end = source.indexOf("  function storagePane()", start);
-  assert.ok(start >= 0 && end > start);
-  const context = {
-    S: { settings: {
-      summary_api_url: "", summary_api_key_configured: false, summary_model: "",
-      summary_prompt_editable: false, ai_ask_cloud_configured: false,
-      ai_ask_cloud_key_status: "invalid",
-    } },
-    SUMMARY_PROVIDER_PRESETS: [],
-    setField: (label, html) => `<label>${label}${html}</label>`,
-    providerPresetsHtml: () => "",
-    settingInput: () => "",
-    secretInput: () => "",
-    modelPickerInput: () => "",
-    esc: (value) => String(value),
-  };
-  vm.createContext(context);
-  vm.runInContext(`${source.slice(start, end)}\nglobalThis.modelPane = modelPane;`, context);
-  const html = context.modelPane();
-  assert.match(html, /硅基流动检索\/重排密钥/);
-  assert.match(html, /type="password"[^>]*data-setting-key="ai_ask_siliconflow_api_key"/);
-  assert.match(html, /placeholder="密钥读取失败，请重新填写"/);
-  assert.doesNotMatch(html, /data-act="clear-secret"/);
+test("model navigation has four tabs and retrieval credentials are outside the LLM pane", () => {
+  const html = source.slice(source.indexOf("  function modelPane() {"), source.indexOf("  function storagePane()"));
+  assert.match(markup, /<button class="set-nav__item" type="button" data-section="model">模型<\/button>/);
+  for (const label of ["语音模型", "大语言模型", "重排模型", "嵌入模型"]) assert.ok(source.includes(`label: "${label}"`));
+  const llmStart = source.indexOf("  function llmPane() {");
+  const llmEnd = source.indexOf("  function retrievalPane(", llmStart);
+  assert.ok(llmStart >= 0 && llmEnd > llmStart);
+  assert.doesNotMatch(source.slice(llmStart, llmEnd), /ai_ask_siliconflow_api_key/);
+  assert.match(source.slice(llmEnd, source.indexOf("  function modelPane()", llmEnd)), /data-setting-key="api_key"/);
+  assert.match(html, /data-model-tab="\$\{item.id\}"/);
 });
 
 test("send without a retrieval key preserves the composer draft", async () => {
@@ -364,6 +357,8 @@ test("local file upload sends the selected strength under the API parameter name
         return { ok: true };
       },
       renderIntakeControls() {}, renderLocalFileList() {}, trackUsage() {},
+      localFilesSnapshot: JSON.stringify, isVideoFile: () => false,
+      requestImportSettings: async () => ({ summary_style: "general", strength, extra_instruction: "Use English" }),
       refresh: async () => {}, toast() {},
     };
     vm.createContext(context);

@@ -159,7 +159,7 @@ def test_no_platform_specific_endpoints_for_non_bilibili() -> None:
     client = _client()
     paths = {getattr(route, "path", "") for route in client.app.routes}
     for platform in NON_BILIBILI_PLATFORMS:
-        offending = [p for p in paths if platform in p]
+        offending = [p for p in paths if p.startswith("/api/v1/platform-connections/") and platform in p]
         assert offending == [], (platform, offending)
     # B站 专属二维码端点维持现状
     assert any("bilibili/qrcode" in p for p in paths)

@@ -39,7 +39,11 @@ def task_failure(job, error: BaseException, error_code: str | None = None) -> di
     raw = str(error)
     code = error_code or getattr(getattr(error, "code", None), "value", None)
     reason, suggestion, action = "暂时无法确定失败原因", "请查看诊断详情", "diagnostics"
-    if stage == "source" and "不允许访问本地或内网地址" in raw:
+    material = job.metadata.get("xhs_video_material")
+    if isinstance(material, dict) and material.get("video_status") == "failed":
+        stage, kind, reason = "source", "xhs_video_download_failed", "小红书视频下载失败"
+        suggestion, action = "请重新导入原笔记", "change_source"
+    elif stage == "source" and "不允许访问本地或内网地址" in raw:
         kind = "private_address_blocked"
         reason = "来源地址解析到了本地或内网地址，已出于安全原因拦截"
         suggestion, action = "请检查网络代理或虚拟网卡分流规则，关闭域名劫持或更换直连网络后重试", "retry"

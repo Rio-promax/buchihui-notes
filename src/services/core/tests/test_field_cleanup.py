@@ -23,7 +23,7 @@ def install_fake_summary(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(analyze, "OpenAICompatibleSummarizer", FakeSummarizer)
 
 
-def test_removed_title_is_ignored_and_import_summary_strength_is_applied(
+def test_removed_title_is_rejected_and_import_summary_strength_is_applied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fake_summary(monkeypatch)
@@ -36,14 +36,22 @@ def test_removed_title_is_ignored_and_import_summary_strength_is_applied(
     assert "title" not in LinkImportRequest.model_fields
     assert "title" not in LinksImportRequest.model_fields
     assert 'id="title"' not in page.text
-    assert 'id="summary-strength"' in page.text
+    assert 'id="import-settings-strength"' in page.text
     assert "总结强度" in page.text
 
+    store = client.app.state.store
+    store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    store.set_setting("summary_api_key", "test-key")
+    store.set_setting("summary_model", "test-model")
+    rejected = client.post(
+        "/api/v1/imports/local", json={"text": "正文", "title": "旧标题"},
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"][0]["loc"] == ["body", "title"]
     response = client.post(
         "/api/v1/imports/local",
         json={
             "text": "旧接口仍然可以提交的正文。",
-            "title": "旧标题应被忽略",
             "strength": "deep",
         },
     )

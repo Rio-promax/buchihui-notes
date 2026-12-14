@@ -171,7 +171,7 @@ def test_r5_restyle_dialog_wired():
     assert "if (S.restyleSubmitting || !S.contentId) return;" in JS, "R5：提交中阻止重复提交"
     assert 'errorLine.textContent = `提交失败：${error.message}`;' in JS, "R5：失败显示原因"
     assert '$("#restyle-sheet").hidden = true;' in JS, "R5：取消只关弹窗，不建任务"
-    assert "post(`/contents/${S.contentId}/resummarize`" in JS, "R5：复用原重新总结接口"
+    assert "post(`/contents/${contentId}/resummarize`" in JS, "R5：复用原重新总结接口"
 
 
 # ---------------- R6：运行过程展示 ----------------
@@ -180,7 +180,7 @@ def test_r6_stages_come_from_real_events():
     assert "/jobs/${encodeURIComponent(jobId)}/events" in JS, "R6：阶段取真实事件接口"
     assert "function jobStagesHtml(job)" in JS
     assert "job-stage-list" in CSS and "job-stage__bar" in CSS, "R6：阶段进度条"
-    assert 'JOB_STAGE_ORDER = ["source", "transcription", "chunking", "summary", "archive"]' in JS, \
+    assert 'JOB_STAGE_ORDER = ["source", "transcription", "chunking", "summary", "archive", "embedding"]' in JS, \
         "R6：阶段轴与 /jobs/{id}/events 返回的真实 stage 名一致"
     assert 'queue: "排队", source: "取材", transcription: "转写",' in JS, "R6：阶段文字"
 
@@ -200,17 +200,16 @@ def test_r6_no_fake_percentage_and_real_pause_feedback():
     assert 'note = job.error_ref ? `错误编号 ${job.error_ref}` : "诊断详情";' in JS, "失败原因在卡片显示，展开只显示诊断"
     assert "job.error_message || \"该阶段执行失败\"" not in JS, "11-17 R1：旧英文原文直显已移除"
     assert 'toast("已暂停")' not in JS, "R6：暂停提示按接口返回状态，不写死"
-    assert 'toast(key === "paused" ? "已暂停" : ' in JS
+    assert '({ state }) => state === "paused" ? "已暂停" :' in JS
 
 
 # ---------------- R7：内容接入布局 ----------------
 
-def test_r7_account_strip_moved_below_options():
+def test_r7_account_strip_remains_above_submit_actions():
     strip = HTML.find('class="account-import-strip account-import-strip--compact"')
-    options = HTML.find('class="intake-card__options"')
     foot = HTML.find('class="intake-card__foot"')
-    assert strip > -1 and options > -1 and foot > -1
-    assert options < strip < foot, "R7：快捷导入须在表达风格/强度之后、底部操作之前"
+    assert strip > -1 and foot > -1
+    assert strip < foot, "R7：快捷导入须在底部操作之前"
     assert "account-import-strip--compact .account-import-strip__actions { display: flex; flex-wrap: wrap;" in CSS, \
         "R7：窄窗换行不遮挡"
 
@@ -223,8 +222,8 @@ def test_r8_restores_valid_enums_and_really_sends_them():
     for strength in STRENGTH_VALUES:
         assert f'value="{strength}"' in HTML, f"R8：缺合法强度 {strength}"
     assert 'value="concise"' not in HTML and 'value="brief"' not in HTML, "R8：不得保留非法枚举"
-    assert 'summary_style: $("#intake-style").value' in JS, "R8：导入真实发送风格"
-    assert 'strength: $("#intake-strength").value' in JS, "R8：导入真实发送强度"
+    assert 'summary_style: $("#import-settings-style").value' in JS, "R8：导入弹窗真实发送风格"
+    assert 'strength: $("#import-settings-strength").value' in JS, "R8：导入弹窗真实发送强度"
     assert 'summary_style: $("#restyle-style").value' in JS, "R8：重新总结用同一组风格"
     assert 'strength: $("#restyle-strength").value' in JS, "R8：重新总结用同一组强度"
 

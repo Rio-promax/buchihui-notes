@@ -14,7 +14,12 @@ from sqlalchemy import inspect
 
 
 def make_client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app("sqlite:///:memory:", tmp_path / "knowledge-root"))
+    app = create_app("sqlite:///:memory:", tmp_path / "knowledge-root")
+    store = app.state.store
+    store.set_setting("summary_api_url", "https://example.test/v1/chat/completions")
+    store.set_setting("summary_model", "test-model")
+    store.set_secret_setting("summary_api_key", "test-key", purpose="总结模型 API Key")
+    return TestClient(app)
 
 
 def install_fake_summary(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -123,11 +128,10 @@ def test_content_delete_restore_categories_and_batch_actions(tmp_path: Path) -> 
 
     updated = client.patch(
         f"/api/v1/contents/{first['id']}",
-        json={"category": "稍后阅读", "favorite": True},
+        json={"starred": True},
     )
     assert updated.status_code == 200
-    assert updated.json()["favorite"] is True
-    assert client.get("/api/v1/history", params={"category": "稍后阅读"}).json()[0]["content"]["id"] == first["id"]
+    assert updated.json()["starred"] is True
 
     moved = client.post(
         "/api/v1/contents/batch",
@@ -135,6 +139,7 @@ def test_content_delete_restore_categories_and_batch_actions(tmp_path: Path) -> 
     )
     assert moved.status_code == 200
     assert moved.json()[0]["category"] == "稍后阅读"
+    assert client.get("/api/v1/history", params={"category": "稍后阅读"}).json()[0]["content"]["id"] == second["id"]
 
     deleted = client.delete(f"/api/v1/contents/{first['id']}")
     assert deleted.status_code == 200
@@ -160,7 +165,7 @@ def test_content_delete_restore_categories_and_batch_actions(tmp_path: Path) -> 
 def test_duplicate_actions_and_content_exports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_summary(monkeypatch)
     client = make_client(tmp_path)
-    payload = {"title": "重复文本", "text": "字幕唯一词：保留原始内容。", "max_chunk_tokens": 32}
+    payload = {"text": "字幕唯一词：保留原始内容。", "max_chunk_tokens": 32}
 
     first = client.post("/api/v1/imports/local", json=payload)
     assert first.status_code == 201
@@ -220,113 +225,59 @@ def test_duplicate_actions_and_content_exports(tmp_path: Path, monkeypatch: pyte
 
 
 
-def test_favorite_folders_support_create_assign_filter_and_delete(tmp_path: Path) -> None:
+def test_product_favorite_folder_contract_is_removed(tmp_path: Path) -> None:
     client = make_client(tmp_path)
-    first = create_content(client, "收藏夹内容一")
-    second = create_content(client, "收藏夹内容二")
-    complete_content_job(client, first["id"])
-    complete_content_job(client, second["id"])
-
-    created = client.post("/api/v1/favorite-folders", json={"name": "课程重点"})
-    assert created.status_code == 201
-    folder = created.json()
-    assert folder["name"] == "课程重点"
-    assert folder["content_count"] == 0
-
-    assigned = client.patch(
-        f"/api/v1/contents/{first['id']}",
-        json={"favorite_folder_ids": [folder["id"]]},
-    )
-    assert assigned.status_code == 200
-    assert assigned.json()["favorite"] is True
-    assert assigned.json()["favorite_folder_ids"] == [folder["id"]]
-
-    all_favorites = client.get(
-        "/api/v1/history",
-        params={"favorite_folder_id": "all", "archived_only": "true"},
-    )
-    assert [item["content"]["id"] for item in all_favorites.json()] == [first["id"]]
-    scoped = client.get(
-        "/api/v1/history",
-        params={"favorite_folder_id": folder["id"], "archived_only": "true"},
-    )
-    assert [item["content"]["id"] for item in scoped.json()] == [first["id"]]
-
-    second_assigned = client.patch(
-        f"/api/v1/contents/{second['id']}",
-        json={"favorite": True, "favorite_folder_ids": [folder["id"]]},
-    )
-    assert second_assigned.status_code == 200
-    folders = client.get("/api/v1/favorite-folders").json()
-    assert folders[0]["id"] == "all"
-    assert folders[0]["content_count"] == 2
-    assert folders[1]["content_count"] == 2
-
-    renamed = client.patch(
-        f"/api/v1/favorite-folders/{folder['id']}",
-        json={"name": "重点课程"},
-    )
-    assert renamed.status_code == 200
-    assert renamed.json()["name"] == "重点课程"
-
-    deleted = client.delete(f"/api/v1/favorite-folders/{folder['id']}")
-    assert deleted.status_code == 204
-    assert client.get(f"/api/v1/contents/{first['id']}").json()["favorite_folder_ids"] == []
-    assert client.get("/api/v1/history", params={"favorite_folder_id": "all"}).status_code == 200
+    content = create_content(client, "不应保留产品收藏夹关系")
+    assert client.post("/api/v1/favorite-folders", json={"name": "旧收藏夹"}).status_code == 422
+    assert client.patch("/api/v1/favorite-folders/legacy", json={"name": "旧名称"}).status_code == 422
+    assert client.delete("/api/v1/favorite-folders/legacy").status_code == 422
+    assert client.patch(
+        f"/api/v1/contents/{content['id']}", json={"favorite_folder_ids": ["legacy"]},
+    ).status_code == 422
+    assert client.post(
+        "/api/v1/contents/batch-groups",
+        json={"content_ids": [content["id"]], "mode": "append", "folder_ids": ["legacy"]},
+    ).status_code == 422
+    current = client.get(f"/api/v1/contents/{content['id']}").json()
+    assert "favorite_folder_ids" not in current
+    assert "favorite" not in current
 
 
-def test_library_tags_and_folders_share_completed_content_set(tmp_path: Path) -> None:
+def test_library_tags_and_stars_share_completed_content_set(tmp_path: Path) -> None:
     client = make_client(tmp_path)
-    tagged_and_favorited = create_content(client, "完成且多关系")
+    tagged_and_starred = create_content(client, "完成且多关系")
     tagged_only = create_content(client, "完成仅标签")
-    favorited_only = create_content(client, "完成仅收藏夹")
+    starred_only = create_content(client, "完成仅星标")
     unfinished = create_content(client, "未完成关系")
     deleted = create_content(client, "已删除关系")
-    for content in (tagged_and_favorited, tagged_only, favorited_only, deleted):
+    for content in (tagged_and_starred, tagged_only, starred_only, deleted):
         complete_content_job(client, content["id"])
 
     primary_tag = client.post("/api/v1/tags", json={"name": "主标签"}).json()
     secondary_tag = client.post("/api/v1/tags", json={"name": "副标签"}).json()
-    primary_folder = client.post("/api/v1/favorite-folders", json={"name": "主收藏夹"}).json()
-    secondary_folder = client.post("/api/v1/favorite-folders", json={"name": "副收藏夹"}).json()
 
     client.patch(
-        f"/api/v1/contents/{tagged_and_favorited['id']}",
-        json={
-            "tag_ids": [primary_tag["id"], secondary_tag["id"]],
-            "favorite_folder_ids": [primary_folder["id"], secondary_folder["id"]],
-        },
+        f"/api/v1/contents/{tagged_and_starred['id']}",
+        json={"tag_ids": [primary_tag["id"], secondary_tag["id"]], "starred": True},
     )
     client.patch(
         f"/api/v1/contents/{tagged_only['id']}",
         json={"tag_ids": [primary_tag["id"]]},
     )
-    client.patch(
-        f"/api/v1/contents/{favorited_only['id']}",
-        json={"favorite_folder_ids": [primary_folder["id"]]},
-    )
-    client.patch(
-        f"/api/v1/contents/{unfinished['id']}",
-        json={
-            "tag_ids": [primary_tag["id"]],
-            "favorite_folder_ids": [primary_folder["id"]],
-        },
-    )
+    client.patch(f"/api/v1/contents/{starred_only['id']}", json={"starred": True})
+    client.patch(f"/api/v1/contents/{unfinished['id']}", json={"tag_ids": [primary_tag["id"]]})
     client.patch(
         f"/api/v1/contents/{deleted['id']}",
-        json={
-            "tag_ids": [primary_tag["id"]],
-            "favorite_folder_ids": [primary_folder["id"]],
-        },
+        json={"tag_ids": [primary_tag["id"]]},
     )
     assert client.delete(f"/api/v1/contents/{deleted['id']}").status_code == 200
 
     library = client.get("/api/v1/history", params={"archived_only": "true"}).json()
     library_ids = {item["content"]["id"] for item in library}
     assert library_ids == {
-        tagged_and_favorited["id"],
+        tagged_and_starred["id"],
         tagged_only["id"],
-        favorited_only["id"],
+        starred_only["id"],
     }
 
     tags = {item["id"]: item for item in client.get("/api/v1/tags").json()}
@@ -339,7 +290,7 @@ def test_library_tags_and_folders_share_completed_content_set(tmp_path: Path) ->
             params={"tag_id": primary_tag["id"], "archived_only": "true"},
         ).json()
     }
-    assert tagged_ids == {tagged_and_favorited["id"], tagged_only["id"]}
+    assert tagged_ids == {tagged_and_starred["id"], tagged_only["id"]}
     assert len(tagged_ids) == tags[primary_tag["id"]]["content_count"]
     secondary_tag_ids = {
         item["content"]["id"]
@@ -348,46 +299,16 @@ def test_library_tags_and_folders_share_completed_content_set(tmp_path: Path) ->
             params={"tag_id": secondary_tag["id"], "archived_only": "true"},
         ).json()
     }
-    assert secondary_tag_ids == {tagged_and_favorited["id"]}
+    assert secondary_tag_ids == {tagged_and_starred["id"]}
     assert len(secondary_tag_ids) == tags[secondary_tag["id"]]["content_count"]
-
-    folders = {item["id"]: item for item in client.get("/api/v1/favorite-folders").json()}
-    assert folders["all"]["content_count"] == 2
-    assert folders[primary_folder["id"]]["content_count"] == 2
-    assert folders[secondary_folder["id"]]["content_count"] == 1
-    favorited_ids = {
-        item["content"]["id"]
-        for item in client.get(
-            "/api/v1/history",
-            params={"favorite_folder_id": primary_folder["id"], "archived_only": "true"},
-        ).json()
-    }
-    assert favorited_ids == {tagged_and_favorited["id"], favorited_only["id"]}
-    assert len(favorited_ids) == folders[primary_folder["id"]]["content_count"]
-    secondary_folder_ids = {
-        item["content"]["id"]
-        for item in client.get(
-            "/api/v1/history",
-            params={"favorite_folder_id": secondary_folder["id"], "archived_only": "true"},
-        ).json()
-    }
-    assert secondary_folder_ids == {tagged_and_favorited["id"]}
-    assert len(secondary_folder_ids) == folders[secondary_folder["id"]]["content_count"]
-    all_favorite_ids = {
-        item["content"]["id"]
-        for item in client.get(
-            "/api/v1/history",
-            params={"favorite_folder_id": "all", "archived_only": "true"},
-        ).json()
-    }
-    assert all_favorite_ids == {tagged_and_favorited["id"], favorited_only["id"]}
-    assert len(all_favorite_ids) == folders["all"]["content_count"]
+    starred_ids = {item["content"]["id"] for item in library if item["content"]["starred"]}
+    assert starred_ids == {tagged_and_starred["id"], starred_only["id"]}
 
     cleared_tag = client.get("/api/v1/history", params={"archived_only": "true"}).json()
     assert {item["content"]["id"] for item in cleared_tag} == library_ids
 
 
-def test_tags_nested_folders_introduction_batch_and_job_retention(tmp_path: Path) -> None:
+def test_tags_introduction_batch_and_job_retention(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     first = create_content(client, "标签内容一")
     second = create_content(client, "标签内容二")
@@ -405,16 +326,6 @@ def test_tags_nested_folders_introduction_batch_and_job_retention(tmp_path: Path
     assert updated.json()["introduction"] == "三十字以内的内容简介"
     assert client.get("/api/v1/history", params={"tag_id": tag_id, "archived_only": "false"}).json()[0]["content"]["id"] == first["id"]
 
-    root = client.post("/api/v1/favorite-folders", json={"name": "课程", "parent_id": None})
-    child = client.post("/api/v1/favorite-folders", json={"name": "重点", "parent_id": root.json()["id"]})
-    assert root.status_code == child.status_code == 201
-    assert child.json()["parent_id"] == root.json()["id"]
-    assigned = client.patch(
-        f"/api/v1/contents/{first['id']}",
-        json={"favorite_folder_ids": [child.json()["id"]]},
-    )
-    assert assigned.status_code == 200
-
     introduction = "《书名》" + "一" * 96
     assert len(introduction) == 100
     long_introduction = client.patch(
@@ -426,7 +337,7 @@ def test_tags_nested_folders_introduction_batch_and_job_retention(tmp_path: Path
 
     batch = client.post(
         "/api/v1/contents/batch-organize",
-        json={"ids": [first["id"], second["id"], "missing"], "operation": "add_tag", "tag_id": tag_id},
+        json={"ids": [first["id"], second["id"], "missing"], "operation": "add_tags", "tag_ids": [tag_id]},
     )
     assert batch.status_code == 200
     assert first["id"] in batch.json()["skipped"]
@@ -461,7 +372,7 @@ def test_tags_nested_folders_introduction_batch_and_job_retention(tmp_path: Path
     assert client.delete(f"/api/v1/contents/{first['id']}").status_code == 200
     deleted_batch = client.post(
         "/api/v1/contents/batch-organize",
-        json={"ids": [first["id"]], "operation": "add_tag", "tag_id": tag_id},
+        json={"ids": [first["id"]], "operation": "add_tags", "tag_ids": [tag_id]},
     )
     assert deleted_batch.status_code == 200
     assert deleted_batch.json()["skipped"] == [first["id"]]
@@ -566,8 +477,8 @@ def test_tag_batch_rename_delete_sync_archives_without_losing_unparsed_body(
         "/api/v1/contents/batch-organize",
         json={
             "ids": [content["id"] for content in contents],
-            "operation": "add_tag",
-            "tag_id": tag["id"],
+            "operation": "add_tags",
+            "tag_ids": [tag["id"]],
         },
     )
     assert assigned.status_code == 200
@@ -603,8 +514,8 @@ def test_tag_batch_rename_delete_sync_archives_without_losing_unparsed_body(
         "/api/v1/contents/batch-organize",
         json={
             "ids": [content["id"] for content in contents],
-            "operation": "remove_tag",
-            "tag_id": tag["id"],
+            "operation": "remove_tags",
+            "tag_ids": [tag["id"]],
         },
     )
     assert removed.status_code == 200
@@ -625,8 +536,8 @@ def test_tag_batch_rename_delete_sync_archives_without_losing_unparsed_body(
         "/api/v1/contents/batch-organize",
         json={
             "ids": [content["id"] for content in contents],
-            "operation": "add_tag",
-            "tag_id": tag["id"],
+            "operation": "add_tags",
+            "tag_ids": [tag["id"]],
         },
     )
     assert reassigned.status_code == 200
@@ -659,41 +570,252 @@ def test_tag_batch_rename_delete_sync_archives_without_losing_unparsed_body(
     assert archive_files[contents[2]["id"]][1].read_text(encoding="utf-8") == original_unparsed_index
 
 
-def test_tag_and_folder_save_failures_leave_existing_content_unchanged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sync_kind", ["introduction", "tags"])
+@pytest.mark.parametrize(
+    "failed_file",
+    ["record-stage", "index-stage", "backup-stage", "index-commit", "record-commit"],
+)
+def test_archive_metadata_sync_recovers_after_staged_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_kind: str,
+    failed_file: str,
+) -> None:
+    from app.api import main as main_module
+    from app.archive.schema import render_markdown
+
+    client = make_client(tmp_path)
+    response = client.post(
+        "/api/v1/contents",
+        json={
+            "kind": "video",
+            "title": f"归档同步失败-{sync_kind}-{failed_file}",
+            "platform": "bilibili",
+            "canonical_url": f"https://www.bilibili.com/video/archive-sync-{sync_kind}-{failed_file}",
+        },
+    )
+    assert response.status_code == 201
+    content = response.json()
+    store = client.app.state.store
+    store.create_analysis_run(content["id"], AnalysisSettings(model="test-model"))
+    directory = tmp_path / "archive-sync" / content["id"]
+    directory.mkdir(parents=True)
+    record_path = directory / "record.json"
+    index_path = directory / "index.md"
+    record = {
+        "schema_version": "archive-v1",
+        "content_id": content["id"],
+        "title": content["title"],
+        "source_url": content["canonical_url"],
+        "source_platform": "bilibili",
+        "analyzed_at": "2026-11-30T00:00:00+00:00",
+        "model": "test-model",
+        "prompt_version": "test-prompt",
+        "transcript_source": "subtitle",
+        "content_hash": f"hash-{content['id']}",
+        "tags": [],
+        "introduction": "",
+    }
+    body = "正文第一行\n\n---\n\n正文分隔符之后仍是正文"
+    record_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    index_path.write_text(render_markdown(record, body), encoding="utf-8")
+    entry = store.get_history_entry(content["id"])
+    entry.job.metadata["archive_path"] = str(directory)
+    store.save_job(entry.job)
+    original_record = record_path.read_text(encoding="utf-8")
+    original_index = index_path.read_text(encoding="utf-8")
+    expected_record = dict(record)
+    if sync_kind == "introduction":
+        introduction = "更新简介第一行\n\n更新简介第二行"
+        expected_record["introduction"] = introduction
+        sync = lambda: main_module._sync_content_introduction(
+            store, content["id"], introduction,
+        )
+    else:
+        expected_record["tags"] = ["新标签"]
+        expected_record.update({
+            "starred": False,
+            "purposes": [],
+            "domains": {"ids": [], "state": "auto"},
+        })
+        sync = lambda: main_module._sync_content_tags(store, content["id"], ["新标签"])
+
+    failure_used = False
+    if failed_file.endswith("-commit"):
+        original_replace = main_module.os.replace
+        target_path = index_path if failed_file == "index-commit" else record_path
+
+        def fail_commit_replace(source, destination):
+            nonlocal failure_used
+            if not failure_used and Path(destination) == target_path:
+                failure_used = True
+                raise OSError("injected archive file replace failure")
+            return original_replace(source, destination)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(main_module.os, "replace", fail_commit_replace)
+            sync()
+    else:
+        original_write_bytes = Path.write_bytes
+
+        def fail_staged_write(path: Path, payload: bytes) -> int:
+            nonlocal failure_used
+            target_prefix = {
+                "record-stage": ".r",
+                "index-stage": ".i",
+                "backup-stage": ".b",
+            }[failed_file]
+            if not failure_used and path.name.startswith(target_prefix):
+                failure_used = True
+                original_write_bytes(path, payload[: max(1, len(payload) // 2)])
+                raise OSError("injected partial archive file write failure")
+            return original_write_bytes(path, payload)
+
+        with monkeypatch.context() as injected:
+            injected.setattr(Path, "write_bytes", fail_staged_write)
+            sync()
+    assert failure_used
+    assert record_path.read_text(encoding="utf-8") == original_record
+    assert index_path.read_text(encoding="utf-8") == original_index
+
+    sync()
+    assert json.loads(record_path.read_text(encoding="utf-8")) == expected_record
+    assert index_path.read_text(encoding="utf-8") == render_markdown(expected_record, body)
+
+    original_unlink = Path.unlink
+    cleanup_failed = False
+
+    def fail_rollback_cleanup(path: Path, *args, **kwargs) -> None:
+        nonlocal cleanup_failed
+        if not cleanup_failed and path.name.startswith(".b") and path.name.endswith("r"):
+            cleanup_failed = True
+            raise OSError("injected archive rollback cleanup failure")
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as injected:
+        injected.setattr(Path, "unlink", fail_rollback_cleanup)
+        sync()
+    assert cleanup_failed
+    rollback_files = list(directory.glob(".b*r"))
+    assert len(rollback_files) == 1
+    assert json.loads(record_path.read_text(encoding="utf-8")) == expected_record
+    assert index_path.read_text(encoding="utf-8") == render_markdown(expected_record, body)
+
+    sync()
+    assert list(directory.glob(".b*r")) == []
+    assert json.loads(record_path.read_text(encoding="utf-8")) == expected_record
+    assert index_path.read_text(encoding="utf-8") == render_markdown(expected_record, body)
+
+
+def test_archive_sync_does_not_restore_backup_over_a_different_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api import main as main_module
+    from app.archive.schema import render_markdown
+
+    client = make_client(tmp_path)
+    response = client.post(
+        "/api/v1/contents",
+        json={
+            "kind": "video",
+            "title": "归档未知身份不回滚",
+            "platform": "bilibili",
+            "canonical_url": "https://www.bilibili.com/video/archive-unknown-record",
+        },
+    )
+    assert response.status_code == 201
+    content = response.json()
+    store = client.app.state.store
+    store.create_analysis_run(content["id"], AnalysisSettings(model="test-model"))
+    directory = tmp_path / "a" / content["id"]
+    directory.mkdir(parents=True)
+    record_path = directory / "record.json"
+    index_path = directory / "index.md"
+    record = {
+        "schema_version": "archive-v1",
+        "content_id": content["id"],
+        "title": content["title"],
+        "source_url": content["canonical_url"],
+        "source_platform": "bilibili",
+        "analyzed_at": "2026-11-30T00:00:00+00:00",
+        "model": "test-model",
+        "prompt_version": "test-prompt",
+        "transcript_source": "subtitle",
+        "content_hash": f"hash-{content['id']}",
+        "tags": [],
+        "introduction": "",
+    }
+    body = "原始归档正文\n\n---\n\n正文分隔符之后仍是正文"
+    record_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    index_path.write_text(render_markdown(record, body), encoding="utf-8")
+    entry = store.get_history_entry(content["id"])
+    entry.job.metadata["archive_path"] = str(directory)
+    store.save_job(entry.job)
+
+    original_replace = main_module.os.replace
+    index_replacements = 0
+
+    def fail_record_and_rollback_replace(source, destination):
+        nonlocal index_replacements
+        if Path(destination) == record_path:
+            raise OSError("injected archive record commit failure")
+        if Path(destination) == index_path:
+            index_replacements += 1
+            if index_replacements == 2:
+                raise OSError("injected archive rollback replace failure")
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as injected:
+        injected.setattr(main_module.os, "replace", fail_record_and_rollback_replace)
+        main_module._sync_content_tags(store, content["id"], ["本轮标签"])
+
+    assert index_replacements == 2
+    assert len(list(directory.glob(".b*r"))) == 1
+    external_record = dict(record, tags=["其他归档路径更新的标签"])
+    external_body = "另一条归档路径写入的正文\n\n---\n\n后续内容保留"
+    record_path.write_text(
+        json.dumps(external_record, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    external_index = render_markdown(external_record, external_body)
+    index_path.write_text(external_index, encoding="utf-8")
+    record_before_retry = record_path.read_text(encoding="utf-8")
+    index_before_retry = index_path.read_text(encoding="utf-8")
+
+    main_module._sync_content_tags(store, content["id"], ["后续标签"])
+
+    assert record_path.read_text(encoding="utf-8") == record_before_retry
+    assert index_path.read_text(encoding="utf-8") == index_before_retry
+    assert index_path.read_text(encoding="utf-8") == external_index
+    assert index_path.read_text(encoding="utf-8").endswith(f"{external_body}\n")
+    assert len(list(directory.glob(".b*r"))) == 1
+
+
+def test_tag_save_failure_leaves_existing_content_unchanged(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     content = create_content(client, "归类失败回归")
 
-    missing_folder = client.patch(
-        f"/api/v1/contents/{content['id']}",
-        json={"favorite_folder_ids": ["missing-folder"]},
-    )
     missing_tag = client.patch(
         f"/api/v1/contents/{content['id']}",
         json={"tag_ids": ["missing-tag"]},
     )
 
-    assert missing_folder.status_code == 404
     assert missing_tag.status_code == 404
     unchanged = client.get(f"/api/v1/contents/{content['id']}")
     assert unchanged.status_code == 200
-    assert unchanged.json()["favorite_folder_ids"] == []
+    assert "favorite_folder_ids" not in unchanged.json()
     assert unchanged.json()["tag_ids"] == []
 
 
-def test_runtime_indexes_and_nested_folder_cycle_guard() -> None:
+def test_runtime_schema_keeps_empty_legacy_folder_tables() -> None:
     store = SQLiteStore("sqlite:///:memory:")
-    index_names = {
-        index["name"]
-        for table in ("content_tags", "content_favorite_folders")
-        for index in inspect(store.engine).get_indexes(table)
+    assert "ix_content_tags_tag_id" in {
+        index["name"] for index in inspect(store.engine).get_indexes("content_tags")
     }
-    assert "ix_content_tags_tag_id" in index_names
-    assert "ix_content_favorite_folders_folder_id" in index_names
-
-    root = store.create_favorite_folder("根目录")
-    child = store.create_favorite_folder("子目录", parent_id=root.id)
-    with pytest.raises(ValueError, match="favorite_folder_parent_conflicts"):
-        store.update_favorite_folder_parent(root.id, child.id)
+    for table in ("favorite_folders", "content_favorite_folders"):
+        assert table in inspect(store.engine).get_table_names()
+        with store.engine.connect() as connection:
+            assert connection.exec_driver_sql(f"SELECT COUNT(*) FROM {table}").scalar_one() == 0
 
 
 def test_non_archived_history_is_deduplicated_by_content(tmp_path: Path) -> None:

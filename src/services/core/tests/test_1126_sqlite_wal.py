@@ -9,12 +9,12 @@ def _pragma(store: SQLiteStore, name: str):
         return connection.exec_driver_sql(f"PRAGMA {name}").scalar_one()
 
 
-def test_disk_database_uses_wal_full_and_keeps_commit_rollback_after_reopen(tmp_path):
+def test_disk_database_uses_wal_normal_and_keeps_commit_rollback_after_reopen(tmp_path):
     database_url = f"sqlite:///{(tmp_path / 'knowledge.db').as_posix()}"
     store = SQLiteStore(database_url)
 
     assert _pragma(store, "journal_mode").lower() == "wal"
-    assert _pragma(store, "synchronous") == 2
+    assert _pragma(store, "synchronous") == 1
     assert _pragma(store, "busy_timeout") == 5000
 
     store.set_setting("committed", "visible")
@@ -35,7 +35,7 @@ def test_disk_database_uses_wal_full_and_keeps_commit_rollback_after_reopen(tmp_
     reopened = SQLiteStore(database_url)
 
     assert _pragma(reopened, "journal_mode").lower() == "wal"
-    assert _pragma(reopened, "synchronous") == 2
+    assert _pragma(reopened, "synchronous") == 1
     assert _pragma(reopened, "busy_timeout") == 5000
     assert reopened.get_setting("committed") == "visible"
     assert reopened.get_setting("rolled-back") is None

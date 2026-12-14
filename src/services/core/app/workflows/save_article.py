@@ -4,34 +4,13 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
-from sqlalchemy import select, text
+from sqlalchemy import text
 
 from app.archive.schema import build_record
 from app.archive.writer import ArchiveBundle, write_archive
-from app.db.models import AnalysisRunRow, ContentRow, ContentSummaryRow, FavoriteFolderRow, JobRow
+from app.db.models import AnalysisRunRow, ContentRow, ContentSummaryRow, JobRow
 from app.db.store import _get_or_create_tag
 from app.domain.models import ContentKind, SourcePlatform
-
-
-def resolve_folder(folders, location):
-    clean = location.strip()
-    if not clean:
-        raise ValueError("收藏夹名称不能为空")
-    if clean in folders:
-        return folders[clean]
-    if "/" in clean:
-        parent_id = None
-        for name in clean.split("/"):
-            matches = [row for row in folders.values()
-                       if row.parent_id == parent_id and row.name.casefold() == name.strip().casefold()]
-            if len(matches) != 1:
-                raise ValueError(f"无法唯一定位收藏夹：{clean}")
-            parent_id = matches[0].id
-        return folders[parent_id]
-    matches = [row for row in folders.values() if row.name.casefold() == clean.casefold()]
-    if len(matches) != 1:
-        raise ValueError(f"无法唯一定位收藏夹：{clean}")
-    return matches[0]
 
 
 def save_article(store, index, *, query_id, scope, args):
@@ -55,21 +34,6 @@ def save_article(store, index, *, query_id, scope, args):
                 body = args["markdown"].strip()
                 if not title or not body:
                     raise ValueError("文章标题和正文不能为空")
-                folders = {row.id: row for row in session.scalars(select(FavoriteFolderRow))}
-                folder = None
-                if args.get("folder") in {"收藏根目录", "根目录"}:
-                    pass
-                elif args.get("folder"):
-                    folder = resolve_folder(folders, args["folder"])
-                elif len(scope.get("favorite_folder_ids", [])) == 1:
-                    folder = resolve_folder(folders, scope["favorite_folder_ids"][0])
-                if args.get("new_folder"):
-                    folder = store.create_favorite_folder(
-                        args["new_folder"], parent_id=folder.id if folder else None, _session=session,
-                    )
-                    session.flush()
-                    folder = session.get(FavoriteFolderRow, folder.id)
-                    folders[folder.id] = folder
                 sources = []
                 for source_id in dict.fromkeys(args["source_ids"]):
                     source = session.get(ContentRow, source_id)
@@ -92,18 +56,11 @@ def save_article(store, index, *, query_id, scope, args):
                         tags[tag.id] = tag.name
                 content = store.create_content(
                     kind=ContentKind.ARTICLE, platform=SourcePlatform.LOCAL, title=title,
-                    thumbnail_url=thumbnail, acquisition_method="ai_authored", favorite=True,
-                    favorite_folder_ids=[folder.id] if folder else [], tag_ids=list(tags),
+                    thumbnail_url=thumbnail, acquisition_method="ai_authored", tag_ids=list(tags),
                     _session=session, _content_id=content_id,
                 )
                 session.flush()
-                folder_path = []
-                folder_id = folder.id if folder else None
-                while folder:
-                    folder_path.append(folder.name)
-                    folder = folders.get(folder.parent_id)
-                result = {"content_id": content_id, "title": title, "folder_id": folder_id,
-                          "folder_path": list(reversed(folder_path)), "tags": list(tags.values())}
+                result = {"content_id": content_id, "title": title, "tags": list(tags.values())}
                 now = datetime.now(UTC)
                 summary = body
                 if sources:

@@ -8,7 +8,7 @@ const cssSource = await readFile(new URL("../app/ui/style.css", import.meta.url)
 
 function loadAdaptiveHelpers() {
   const start = jsSource.indexOf("  function libraryCoverOrientation(platform) {");
-  const end = jsSource.indexOf("\n  function tileHtml(entry) {", start);
+  const end = jsSource.indexOf("\n  function readCoverLayout(value) {", start);
   assert.ok(start >= 0 && end > start, "adaptive row helpers must exist in app.js");
   const context = {};
   vm.createContext(context);

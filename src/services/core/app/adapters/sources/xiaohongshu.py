@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shutil
 import tempfile
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -30,6 +31,8 @@ XHS_IMAGE_JPEG_QUALITY = 80
 XHS_IMAGE_GRID_GAP = 12
 XHS_IMAGE_DOWNLOAD_TIMEOUT_SECONDS = 15.0
 XHS_IMAGE_MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024
+XHS_VIDEO_MAX_DOWNLOAD_BYTES = 262_144_000
+XHS_VIDEO_DOWNLOAD_TIMEOUT_SECONDS = 600.0
 _ALLOWED_XHS_IMAGE_HOST_SUFFIXES = ("xhscdn.com", "xiaohongshu.com")
 _XHS_IMAGE_HEADERS = {
     "User-Agent": (
@@ -41,6 +44,10 @@ _XHS_IMAGE_HEADERS = {
 
 
 class XiaohongshuSourceError(ValueError):
+    pass
+
+
+class XhsVideoDownloadError(ValueError):
     pass
 
 
@@ -102,6 +109,98 @@ def normalize_xhs_image_urls(
         if len(result) >= max_images:
             break
     return result
+
+
+def normalize_xhs_video_url(url: str | None) -> str | None:
+    candidate = (url or "").strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return None
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or not any(
+        host == suffix or host.endswith(f".{suffix}")
+        for suffix in _ALLOWED_XHS_IMAGE_HOST_SUFFIXES
+    ):
+        return None
+    return candidate
+
+
+def download_xhs_video(
+    url: str,
+    *,
+    output_dir: Path | None = None,
+    timeout_seconds: float = XHS_VIDEO_DOWNLOAD_TIMEOUT_SECONDS,
+) -> Path:
+    current_url = normalize_xhs_video_url(url)
+    if current_url is None:
+        raise XhsVideoDownloadError("小红书视频地址不在允许范围")
+
+    output_root = Path(tempfile.mkdtemp(prefix="knowledge-xhs-video-", dir=output_dir))
+    target = output_root / "source.mp4"
+    total = 0
+    try:
+        client = get_shared_http_client()
+        for redirect_count in range(6):
+            with client.stream(
+                "GET",
+                current_url,
+                headers=_XHS_IMAGE_HEADERS,
+                timeout=timeout_seconds,
+                follow_redirects=False,
+            ) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    redirected_url = normalize_xhs_video_url(
+                        urljoin(current_url, response.headers.get("location", ""))
+                    )
+                    if redirected_url is None:
+                        raise XhsVideoDownloadError("小红书视频重定向地址不在允许范围")
+                    if redirect_count == 5:
+                        raise XhsVideoDownloadError("小红书视频重定向次数过多")
+                    current_url = redirected_url
+                    continue
+
+                response.raise_for_status()
+                content_length = response.headers.get("content-length")
+                try:
+                    declared_size = int(content_length) if content_length else 0
+                except ValueError:
+                    declared_size = 0
+                if declared_size > XHS_VIDEO_MAX_DOWNLOAD_BYTES:
+                    raise XhsVideoDownloadError("小红书视频超过 250 MiB 上限")
+                with target.open("wb") as handle:
+                    for chunk in response.iter_bytes():
+                        total += len(chunk)
+                        if total > XHS_VIDEO_MAX_DOWNLOAD_BYTES:
+                            raise XhsVideoDownloadError("小红书视频超过 250 MiB 上限")
+                        handle.write(chunk)
+                break
+        else:
+            raise XhsVideoDownloadError("小红书视频重定向次数过多")
+        if total == 0:
+            raise XhsVideoDownloadError("小红书视频内容为空")
+        return target
+    except XhsVideoDownloadError:
+        shutil.rmtree(output_root, ignore_errors=True)
+        raise
+    except (httpx.HTTPError, OSError, ValueError) as error:
+        shutil.rmtree(output_root, ignore_errors=True)
+        raise XhsVideoDownloadError("小红书视频下载失败，请重新导入") from None
+
+
+def cleanup_xhs_video(path: str | Path | None) -> None:
+    if not path:
+        return
+    try:
+        target = Path(path)
+        if target.parent.name.startswith("knowledge-xhs-video-"):
+            shutil.rmtree(target.parent, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _fetch_xhs_image_bytes(url: str, timeout_seconds: float) -> bytes:
@@ -221,9 +320,9 @@ def download_and_prepare_xhs_image(
             raw = fetch(url, timeout_seconds)
             downscaled.append(downscale_xhs_image(raw))
         except (httpx.HTTPError, TimeoutError, OSError, ValueError) as error:
-            logger.warning("xhs-image download/decode failed for %s: %s", url, error)
+            logger.warning("xhs-image download/decode failed type=%s", type(error).__name__)
         except Exception as error:
-            logger.warning("xhs-image unexpected error for %s: %s", url, error)
+            logger.warning("xhs-image unexpected error type=%s", type(error).__name__)
 
     if not downscaled:
         return None, "image_download_failed"
@@ -299,26 +398,43 @@ def prepare_xhs_note(
 ) -> PreparedSource:
     canonical_url, access_url = xhs_note_urls(url)
     normalized_text = (text or "").strip()
-    if not normalized_text:
-        raise XiaohongshuSourceError("小红书笔记正文为空")
-    normalized_title = (title or "").strip() or normalized_text.splitlines()[0][:200]
+    normalized_video_url = normalize_xhs_video_url(video_url)
+    normalized_images = normalize_xhs_image_urls(image_urls)
+    if not normalized_text and not normalized_video_url and not normalized_images and not normalize_xhs_image_urls([thumbnail_url]):
+        raise XiaohongshuSourceError("小红书笔记正文和媒体均为空")
+    is_video_note = bool(normalized_video_url)
+    is_media_only = not normalized_text
+    normalized_title = (title or "").strip() or (
+        normalized_text.splitlines()[0][:200]
+        if normalized_text
+        else "小红书视频" if is_video_note else "小红书图片"
+    )
 
     prepared_image: XhsPreparedImage | None = None
     fallback_reason: str | None = None
-    # 仅小红书图文笔记走配图下载与拼接；视频笔记不走图文配图。
-    is_video_note = bool((video_url or "").strip())
-    if not is_video_note and image_urls and image_output_dir is not None:
+    image_sources: Sequence[str] | None = image_urls
+    if is_media_only and is_video_note:
+        image_sources = [thumbnail_url] if normalize_xhs_image_urls([thumbnail_url]) else normalized_images[:1]
+    elif is_media_only and not normalized_images:
+        image_sources = [thumbnail_url]
+    if (not is_video_note or is_media_only) and image_sources and image_output_dir is not None:
         prepared_image, fallback_reason = download_and_prepare_xhs_image(
-            image_urls,
+            image_sources,
             output_dir=image_output_dir,
             fetcher=image_fetcher,
         )
+    elif is_media_only:
+        fallback_reason = "cover_unavailable" if is_video_note else "image_unavailable"
 
     return PreparedSource(
-        kind=ContentKind.ARTICLE,
+        kind=(
+            ContentKind.VIDEO if is_video_note
+            else ContentKind.ARTICLE if normalized_text
+            else ContentKind.IMAGE
+        ),
         title=normalized_title,
-        transcript=transcript_from_text(normalized_text, language=language),
-        content_hash=hashlib.sha256(normalized_text.encode("utf-8")).hexdigest(),
+        transcript=transcript_from_text(normalized_text, language=language) if normalized_text else None,
+        content_hash=hashlib.sha256(normalized_text.encode("utf-8")).hexdigest() if normalized_text else None,
         source_path=None,
         source_url=canonical_url,
         access_url=access_url,

@@ -50,7 +50,7 @@ def test_bilibili_duplicate_identity_is_bvid_and_p_number():
 def test_link_query_preserves_requested_bilibili_part(monkeypatch, tmp_path):
     selected_pages = []
 
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None, vision_enabled=None):
         selected_pages.append(page_number)
         pages = [1, 2]
         if page_number is not None:
@@ -95,8 +95,8 @@ def test_link_query_preserves_requested_bilibili_part(monkeypatch, tmp_path):
 def test_light_link_preview_returns_only_requested_part_metadata(monkeypatch):
     url = "https://www.bilibili.com/video/BV1vF4F64EsW/?p=2"
     pages = (
-        SimpleNamespace(number=1, part="第一部分", duration_seconds=60),
-        SimpleNamespace(number=2, part="第二部分", duration_seconds=90),
+        SimpleNamespace(number=1, part="第一部分", duration_seconds=60, bvid="BV1vF4F64EsW", cid=101),
+        SimpleNamespace(number=2, part="第二部分", duration_seconds=90, bvid="BV1vF4F64EsW", cid=102),
     )
     material = SimpleNamespace(
         title="示例视频",
@@ -127,8 +127,8 @@ def test_b23_redirected_p2_preview_and_query_import_only_p2(monkeypatch, tmp_pat
     short_url = "https://b23.tv/redirected-video"
     final_url = "https://www.bilibili.com/video/BV1vF4F64EsW/?p=2"
     pages = (
-        SimpleNamespace(number=1, part="第一部分", duration_seconds=60),
-        SimpleNamespace(number=2, part="第二部分", duration_seconds=90),
+        SimpleNamespace(number=1, part="第一部分", duration_seconds=60, cid=201),
+        SimpleNamespace(number=2, part="第二部分", duration_seconds=90, cid=202),
     )
     material = SimpleNamespace(
         title="系列总标题",
@@ -138,6 +138,7 @@ def test_b23_redirected_p2_preview_and_query_import_only_p2(monkeypatch, tmp_pat
         published_at=None,
         text="多P简介",
         pages=pages,
+        bvid="BV1vF4F64EsW",
     )
     monkeypatch.setattr(
         link,
@@ -189,7 +190,7 @@ def test_duplicate_link_reuses_existing_content_without_creating_job(
 ):
     source_url = "https://www.bilibili.com/video/BV1vF4F64EsW?p=1"
 
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None, vision_enabled=None):
         return [
             PreparedSource(
                 kind=ContentKind.VIDEO,
@@ -217,17 +218,19 @@ def test_duplicate_link_reuses_existing_content_without_creating_job(
         content_hash="old-p1-hash",
     )
     tag = store.create_tag("已有标签")
-    folder = store.create_favorite_folder("已有收藏夹")
     store.update_content(
         existing.id,
         tag_ids=[tag.id],
         favorite=True,
-        favorite_folder_ids=[folder.id],
     )
     if soft_deleted:
         store.soft_delete_content(existing.id)
     index_syncs = []
-    client.app.state.ask_index = SimpleNamespace(sync_latest=lambda content_id: index_syncs.append(content_id))
+    def restore_deleted(content_id):
+        index_syncs.append(content_id)
+        return SimpleNamespace(needs_backfill=False)
+
+    client.app.state.ask_index = SimpleNamespace(restore_deleted=restore_deleted)
     monkeypatch.setattr(client.app.state.job_queue, "submit", lambda *args, **kwargs: None)
 
     query = client.post("/api/v1/imports/query", json={"urls": [source_url]})
@@ -253,14 +256,13 @@ def test_duplicate_link_reuses_existing_content_without_creating_job(
     assert restored.deleted_at is None
     assert index_syncs == ([existing.id] if soft_deleted else [])
     assert store.tag_ids(existing.id) == [tag.id]
-    assert store.favorite_folder_ids(existing.id) == [folder.id]
 
 
 def test_trusted_season_survives_duplicate_reuse_resummary_and_retry(monkeypatch, tmp_path):
     source_url = "https://www.bilibili.com/video/BV1vF4F64EsW/?p=1"
     transcript = Transcript("zh-CN", "test", "test", (TranscriptSegment(0, 2, "已有字幕。"),))
 
-    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None):
+    def fake_prepare(*, url, title, language, bilibili_cookie, asr_configured, page_number=None, vision_enabled=None):
         return [PreparedSource(
             kind=ContentKind.VIDEO,
             title=title or "原始标题",

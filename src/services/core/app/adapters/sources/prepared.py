@@ -13,7 +13,7 @@ class PreparedSource:
     kind: ContentKind
     title: str
     transcript: Transcript | None
-    content_hash: str
+    content_hash: str | None
     source_path: str | None
     source_url: str | None
     acquisition_method: str
@@ -31,3 +31,5 @@ class PreparedSource:
     summary_image_is_temp: bool = False
     summary_image_meta: dict[str, object] | None = None
     summary_image_fallback: str | None = None
+    source_bvid: str | None = None
+    source_cid: int | None = None

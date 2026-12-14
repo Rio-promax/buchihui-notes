@@ -12,7 +12,7 @@ exit /b %errorlevel%
 set "PRODUCT_DIR=%~dp0"
 set "PRODUCT_LOG_DIR=%PRODUCT_DIR%local\logs"
 set "STARTUP_LOG=%PRODUCT_LOG_DIR%\startup.log"
-set "EXPECTED_API_CONTRACT_VERSION=2026-11-29.1"
+set "EXPECTED_API_CONTRACT_VERSION=2026-12-10.1"
 if not exist "%PRODUCT_LOG_DIR%" mkdir "%PRODUCT_LOG_DIR%" >nul 2>&1
 cd /d "%PRODUCT_DIR%"
 if errorlevel 1 goto :error_directory

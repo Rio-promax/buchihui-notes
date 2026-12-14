@@ -159,7 +159,8 @@ def test_r1_job_stages_no_longer_shows_raw_error_message():
 
 
 def test_r1_api_errors_are_humanized_for_the_whole_series():
-    assert "throw new Error(humanizeApiError(detail));" in JS
+    assert "const error = new Error(humanizeApiError(detail));" in JS
+    assert "error.detail = detail;\n      throw error;" in JS
     assert "function humanizeApiError(detail)" in JS
     assert "throw new Error(detail);" not in JS
     # 机器错误码与纯英文原文都有中文兜底

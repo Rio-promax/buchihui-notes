@@ -32,16 +32,14 @@ test("library search finds content by introduction text", () => {
   assert.equal(context.visible[0].id, "intro-match");
 });
 
-test("detail page exposes intro edit and refresh controls without custom SVG symbols", async () => {
+test("detail page exposes one intro edit control without custom SVG symbols", async () => {
   const html = await readFile(new URL("../app/ui/index.html", import.meta.url), "utf8");
-  assert.match(html, /id="doc-intro-regen-btn"[^>]*data-act="doc-intro-regen"/);
-  assert.match(html, /<use href="#i-refresh"\/>/);
+  assert.doesNotMatch(html, /doc-intro-regen-btn|重新生成简介/);
   assert.match(html, /id="doc-edit-btn"[^>]*data-act="doc-edit"/);
   assert.match(source, /case "doc-edit":/);
   assert.match(source, /case "doc-edit-cancel":/);
   assert.match(source, /case "doc-save":/);
-  assert.match(source, /case "doc-intro-regen":/);
-  assert.match(source, /introduction_generating:\s*"summary"/);
+  assert.match(source, /case "doc-regenerate": return openRestyle\(\)/);
   assert.match(source, /暂无简介/);
   assert.doesNotMatch(source, /可点击「编辑标签」补充内容信息/);
 });

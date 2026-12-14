@@ -63,6 +63,7 @@ namespace LoginShell
         private bool _recheckInProgress;
 
         public event EventHandler UserRequestedClose;
+        public event Action<ZhihuLoginForm, ZhihuOperationResult> SessionConfirmed;
 
         public ZhihuLoginForm(CoreWebView2Environment environment, string browserProfile)
         {
@@ -161,6 +162,10 @@ namespace LoginShell
                 if (!_closeRequested && !_shuttingDown && !IsDisposed && !Disposing)
                 {
                     _status.Text = result.Message;
+                    if (result.Status == "CONNECTED")
+                    {
+                        SessionConfirmed?.Invoke(this, result);
+                    }
                 }
             }
             catch
@@ -409,7 +414,7 @@ namespace LoginShell
 
         private async void OnFormClosing(object sender, FormClosingEventArgs args)
         {
-            if (_shuttingDown) return;
+            if (_shuttingDown || args.CloseReason == CloseReason.FormOwnerClosing) return;
             args.Cancel = true;
             _closeRequested = true;
             Hide();

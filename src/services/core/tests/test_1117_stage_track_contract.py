@@ -8,10 +8,10 @@ CSS = (UI_DIR / "style.css").read_text(encoding="utf-8")
 
 
 def test_stage_axis_is_one_track_not_five_rows() -> None:
-    """R1：五段合成一条轨道，标签独立成行，旧的独立百分比列已移除。"""
+    """R1：六段合成一条轨道，标签独立成行，旧的独立百分比列已移除。"""
     assert 'class="job-stage-labels"' in JS
     assert "job-stage__pct" not in JS and "job-stage__pct" not in CSS
-    assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in CSS
+    assert "grid-template-columns: repeat(6, minmax(0, 1fr))" in CSS
 
 
 def test_current_stage_has_one_mark() -> None:

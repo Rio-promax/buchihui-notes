@@ -225,8 +225,11 @@ def test_two_draft_responses_fail_before_saving_or_indexing(tmp_path: Path, monk
 
     monkeypatch.setattr(OpenAICompatibleSummarizer, "_request", respond)
     app = create_app("sqlite:///:memory:", tmp_path / "knowledge-root")
+    app.state.store.set_setting("summary_api_url", "https://summary.example.test/v1/chat/completions")
+    app.state.store.set_setting("summary_model", "test-model")
+    app.state.store.set_setting("summary_api_key", "test-key")
     client = TestClient(app)
-    response = client.post("/api/v1/imports/local", json={"title": "复盘", "text": "团队进行复盘。"})
+    response = client.post("/api/v1/imports/local", json={"text": "团队进行复盘。"})
     assert response.status_code == 201
     created = response.json()
     job = client.get(f"/api/v1/jobs/{created['job']['id']}").json()

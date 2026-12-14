@@ -11,6 +11,7 @@ import struct
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from threading import Condition, RLock
 from time import monotonic
@@ -52,6 +53,14 @@ _PROFILE_CONFIG = {
     "source_map": "archive-transcript-v1",
     "span_rule": "model-advised-ordered-chunks-v1",
 }
+
+
+def _serialized_index_mutation(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._mutation_lock:
+            return method(self, *args, **kwargs)
+    return run
 
 
 def _chunked(values: list[str] | tuple[str, ...], size: int = _SQLITE_ID_CHUNK_SIZE) -> list[tuple[str, ...]]:
@@ -132,10 +141,12 @@ class AskIndex:
         self, store, archive_root: str | Path, *, embedding_backend=None,
         chunk_boundary_proposer: Callable | None = None, chunking_model: str | None = None,
         chunking_config: dict[str, Any] | None = None, allow_environment_fallback: bool = True,
+        mutation_lock: RLock | None = None,
     ) -> None:
         self.store = store
         self.archive_root = Path(archive_root).expanduser().resolve()
         self._content_locks = tuple(RLock() for _ in range(64))
+        self._mutation_lock = mutation_lock or RLock()
         self._generation_lock = RLock()
         self._content_generations: dict[str, int] = {}
         self._write_condition = Condition(RLock())
@@ -232,8 +243,9 @@ class AskIndex:
                 self._write_condition.wait()
             self._active_write_transactions += 1
         try:
-            with self.store.session_factory.begin() as session:
-                yield session
+            with self._mutation_lock:
+                with self.store.session_factory.begin() as session:
+                    yield session
         finally:
             with self._write_condition:
                 self._active_write_transactions -= 1
@@ -272,11 +284,11 @@ class AskIndex:
         return self._vector_requested
 
     @property
-    def rerank_backend(self) -> SiliconFlowRetrieval | None:
-        """The configured cloud backend also serves reranking; test fakes do not."""
+    def rerank_backend(self):
+        """Return the embedding client's rerank capability for legacy profiles."""
 
         backend = self._embedding_backend
-        return backend if isinstance(backend, SiliconFlowRetrieval) else None
+        return backend if callable(getattr(backend, "rerank", None)) else None
 
     @property
     def vector_error_message(self) -> str | None:
@@ -1478,6 +1490,63 @@ class AskIndex:
             results[result.status] = results.get(result.status, 0) + 1
         return results
 
+    def backfill_vectors_from_index(
+        self, source_index: AskIndex, *, content_ids: set[str] | None = None,
+    ) -> dict[str, int]:
+        """Build this vector profile from the matching text profile without rewriting it."""
+        if not self._vector_requested:
+            raise AskEmbeddingUnavailableError("新嵌入配置不可用")
+        if source_index.profile_id != self.profile_id:
+            raise AskEmbeddingUnavailableError("新嵌入配置与当前文本索引不匹配")
+        if content_ids is None:
+            entries = self.store.list_history(archived_only=True, include_deleted=False)
+            content_ids = {entry.content.id for entry in entries}
+
+        results = {"indexed": 0, "partial": 0, "failed": 0, "skipped": 0}
+        for content_id in sorted(content_ids):
+            generation = self._next_generation(content_id)
+            if generation is None:
+                results["skipped"] += 1
+                continue
+            with self.store.session_factory() as session:
+                state = session.get(
+                    AskIndexContentRow, (source_index.profile_id, content_id),
+                )
+                if state is None or state.status not in {"indexed", "partial"}:
+                    results["skipped"] += 1
+                    continue
+                source_hash = state.source_hash
+                fts_status = state.status
+                rows = session.scalars(
+                    select(AskIndexChunkRow).where(
+                        AskIndexChunkRow.profile_id == source_index.profile_id,
+                        AskIndexChunkRow.content_id == content_id,
+                    ).order_by(AskIndexChunkRow.chunk_ordinal)
+                ).all()
+                spans = [{
+                    "stable_id": row.stable_id,
+                    "source_kind": row.source_kind,
+                    "location_kind": row.location_kind,
+                    "source_ref": row.source_ref,
+                    "source_refs": list(row.source_refs or [row.source_ref]),
+                    "start_seconds": row.start_seconds,
+                    "end_seconds": row.end_seconds,
+                    "text_hash": row.text_hash,
+                    "chunk_ordinal": row.chunk_ordinal,
+                    "text": row.content_text,
+                } for row in rows]
+            if len(spans) != state.chunk_count or not spans:
+                results["failed"] += 1
+                continue
+            status, _error_code = self._sync_vector_content(
+                content_id, spans, source_hash, fts_status, generation,
+            )
+            if status in {"indexed", "partial"}:
+                results[status] += 1
+            else:
+                results["failed"] += 1
+        return results
+
     def _latest_completed_archive(self, content_id: str) -> tuple[bool, Path | None]:
         """Return the newest completed job's archive path by run creation order."""
 
@@ -1583,6 +1652,89 @@ class AskIndex:
         """Report persisted vector state counts without checking active vector rows."""
 
         return self._vector_coverage_snapshot(verify_points=False, content_ids=content_ids)
+
+    def vector_rebuild_coverage_snapshot(
+        self, *, content_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Verify every expected chunk ID and active vector before profile promotion."""
+
+        self._require_vector()
+        assert self.vector_profile_id is not None and self.vector_table_name is not None
+        if content_ids is None:
+            entries = self.store.list_history(archived_only=True, include_deleted=False)
+            content_ids = {entry.content.id for entry in entries}
+        issues: list[dict[str, str]] = []
+        expected_total = 0
+        covered_total = 0
+        for content_id in sorted(content_ids):
+            with self.store.session_factory() as session:
+                fts_state = session.get(AskIndexContentRow, (self.profile_id, content_id))
+                if fts_state is None:
+                    issues.append({"content_id": content_id, "reason": "fts_state_missing"})
+                    continue
+                if fts_state.status == "failed" and fts_state.error_code == "no_searchable_source":
+                    continue
+                if fts_state.status not in {"indexed", "partial"}:
+                    issues.append({"content_id": content_id, "reason": "fts_not_ready"})
+                    continue
+                fts_chunks = session.execute(
+                    select(AskIndexChunkRow).where(
+                        AskIndexChunkRow.profile_id == self.profile_id,
+                        AskIndexChunkRow.content_id == content_id,
+                    )
+                ).scalars().all()
+                spans = [{
+                    "source_kind": row.source_kind,
+                    "location_kind": row.location_kind,
+                    "source_ref": row.source_ref,
+                    "source_refs": list(row.source_refs or [row.source_ref]),
+                    "start_seconds": row.start_seconds,
+                    "end_seconds": row.end_seconds,
+                    "text_hash": row.text_hash,
+                    "chunk_ordinal": row.chunk_ordinal,
+                } for row in fts_chunks]
+                expected_ids = {
+                    _span_for_profile(span, content_id, self.vector_profile_id)["stable_id"]
+                    for span in spans
+                }
+                expected_total += len(expected_ids)
+                vector_state = session.get(
+                    AskIndexContentRow, (self.vector_profile_id, content_id),
+                )
+                vector_chunks = session.execute(
+                    select(AskIndexChunkRow.stable_id).where(
+                        AskIndexChunkRow.profile_id == self.vector_profile_id,
+                        AskIndexChunkRow.content_id == content_id,
+                    )
+                ).scalars().all()
+                if (
+                    vector_state is None
+                    or vector_state.status not in {"indexed", "partial"}
+                    or vector_state.source_hash != fts_state.source_hash
+                    or vector_state.chunk_count != len(expected_ids)
+                    or set(vector_chunks) != expected_ids
+                ):
+                    issues.append({"content_id": content_id, "reason": "vector_state_mismatch"})
+                    continue
+                connection = session.connection()
+                self._load_vector_extension(connection)
+                rows = connection.exec_driver_sql(
+                    f"SELECT stable_id, active FROM {self.vector_table_name} "
+                    "WHERE profile_id = ? AND content_id = ?",
+                    (self.vector_profile_id, content_id),
+                ).all()
+                actual_ids = {str(stable_id) for stable_id, _active in rows}
+                if actual_ids != expected_ids or any(not active for _stable_id, active in rows):
+                    issues.append({"content_id": content_id, "reason": "vector_points_mismatch"})
+                    continue
+                covered_total += len(expected_ids)
+        return {
+            "profile_id": self.vector_profile_id,
+            "expected_chunks": expected_total,
+            "covered_chunks": covered_total,
+            "ready": not issues,
+            "issues": issues[:20],
+        }
 
     def _vector_coverage_snapshot(
         self, *, verify_points: bool, content_ids: set[str] | None = None,
@@ -2076,7 +2228,7 @@ class AskIndex:
         content_ids: list[str] | tuple[str, ...] | None = None,
         evidence_kind: Literal["summary", "original"] | None = None,
         rerank: bool = False,
-        rerank_backend: SiliconFlowRetrieval | None = None,
+        rerank_backend=None,
         ranking_trace: dict[str, Any] | None = None,
         timeout: float = 60,
         query_vector: list[float] | tuple[float, ...] | None = None,
@@ -2121,7 +2273,7 @@ class AskIndex:
         if ranking_trace is not None:
             ranking_trace["rrf_ids"] = [hit.stable_id for hit in candidates]
         backend = rerank_backend or self._embedding_backend
-        if rerank and isinstance(backend, SiliconFlowRetrieval) and candidates:
+        if rerank and callable(getattr(backend, "rerank", None)) and candidates:
             with self.store.session_factory() as session:
                 titles = dict(session.execute(
                     select(ContentRow.id, ContentRow.title).where(

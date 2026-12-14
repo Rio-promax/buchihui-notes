@@ -59,7 +59,6 @@ def test_pasted_text_runs_to_archive_and_history(
     response = client.post(
         "/api/v1/imports/local",
         json={
-            "title": "本地学习笔记",
             "text": "第一段说明项目目标。\n\n第二段说明如何保存和检索知识。",
             "strength": "standard",
             "max_chunk_tokens": 32,
@@ -90,7 +89,7 @@ def test_resummarize_pasted_text_creates_new_content_from_saved_source(
     client = make_client(tmp_path)
     first = client.post(
         "/api/v1/imports/local",
-        json={"title": "原始笔记", "text": "重新总结应读取的原始转写。"},
+        json={"text": "重新总结应读取的原始转写。"},
     )
     assert first.status_code == 201
     first_id = first.json()["content"]["id"]
@@ -117,7 +116,7 @@ def test_resummarize_pasted_text_creates_new_content_from_saved_source(
     ).json()["markdown"]
 
 
-def test_local_import_applies_optional_tags_and_favorite_folder(
+def test_local_import_applies_optional_tags_without_product_favorite_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fake_summary(monkeypatch)
@@ -125,29 +124,24 @@ def test_local_import_applies_optional_tags_and_favorite_folder(
     tag = client.post("/api/v1/tags", json={"name": "课程"})
     assert tag.status_code == 201
     tag_id = tag.json()["id"]
-    folder = client.post("/api/v1/favorite-folders", json={"name": "课程资料"})
-    assert folder.status_code == 201
-    folder_id = folder.json()["id"]
-
     response = client.post(
         "/api/v1/imports/local",
         json={
             "text": "这是一份需要归类的本地学习材料。",
             "tag_ids": [tag_id],
-            "favorite_folder_ids": [folder_id],
         },
     )
 
     assert response.status_code == 201
     assert response.json()["content"]["tag_ids"] == [tag_id]
-    assert response.json()["content"]["favorite_folder_ids"] == [folder_id]
+    assert "favorite_folder_ids" not in response.json()["content"]
+    assert response.json()["content"]["starred"] is False
 
     regenerated = client.post(
         "/api/v1/imports/local",
         json={
             "text": "这是一份需要归类的本地学习材料。",
             "category": "复习",
-            "favorite_folder_ids": [folder_id],
         },
     )
     assert regenerated.status_code == 201
@@ -156,27 +150,27 @@ def test_local_import_applies_optional_tags_and_favorite_folder(
     assert regenerated.json()["content"]["id"] != response.json()["content"]["id"]
     assert regenerated.json()["content"]["title"].endswith("（1）")
     assert regenerated.json()["content"]["category"] == "复习"
-    assert regenerated.json()["content"]["favorite_folder_ids"] == [folder_id]
+    assert regenerated.json()["content"]["starred"] is False
 
-    no_folder = client.post(
+    with_tag = client.post(
         "/api/v1/imports/local",
         json={
             "text": "这是一份缺少收藏夹的归类材料。",
             "tag_ids": [tag_id],
         },
     )
-    assert no_folder.status_code == 201
-    assert no_folder.json()["content"]["tag_ids"] == [tag_id]
+    assert with_tag.status_code == 201
+    assert with_tag.json()["content"]["tag_ids"] == [tag_id]
 
     no_classification = client.post(
         "/api/v1/imports/local",
         json={
-            "text": "这是一份不选择标签和收藏夹也能归档的材料。",
+            "text": "这是一份不选择标签也能归档的材料。",
         },
     )
     assert no_classification.status_code == 201
     assert no_classification.json()["content"]["tag_ids"] == []
-    assert no_classification.json()["content"]["favorite_folder_ids"] == []
+    assert "favorite_folder_ids" not in no_classification.json()["content"]
 
 
 def test_local_media_without_known_duration_fails_even_with_subtitle(tmp_path: Path) -> None:
@@ -359,7 +353,7 @@ def test_local_audio_runs_asr_when_configured(
 
     response = client.post(
         "/api/v1/imports/local",
-        json={"source_path": str(audio), "title": "语音测试", "strength": "quick"},
+        json={"source_path": str(audio), "strength": "quick"},
     )
 
     assert response.status_code == 201
@@ -409,7 +403,7 @@ def test_summary_failure_does_not_create_a_transcript_result(
     monkeypatch.setattr(analyze, "OpenAICompatibleSummarizer", FailingSummarizer)
     response = client.post(
         "/api/v1/imports/local",
-        json={"title": "总结失败", "text": "这是一段不能被当成总结保存的转写文本。"},
+        json={"text": "这是一段不能被当成总结保存的转写文本。"},
     )
 
     assert response.status_code == 201
@@ -439,7 +433,7 @@ def test_freeform_summary_without_overview_is_archived(
 
     response = client.post(
         "/api/v1/imports/local",
-        json={"title": "自由格式总结", "text": "这是一段转写文本。"},
+        json={"text": "这是一段转写文本。"},
     )
 
     assert response.status_code == 201
